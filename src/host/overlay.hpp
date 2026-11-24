@@ -12,6 +12,7 @@ struct Look {
   int mipmaps = 0;
   int stereo = 0;     // pn_window_set_stereo
   int scale = 1;      // pn_set_resolution_scale, 1 to 4
+  int upscale = 1;    // pn_set_texture_upscale: 1, 2 or 4
 };
 
 // true when F1 was just pressed over the game's window (Windows; false elsewhere)

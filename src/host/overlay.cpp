@@ -32,6 +32,8 @@ const Row kRows[] = {
    L"L'écran du haut en relief, quand le jeu dessine les deux yeux : lunettes rouge et cyan, ou télévision 3D."},
   {L"Échelle de rendu", 4, {L"1×", L"2×", L"3×", L"4×"},
    L"La résolution interne du rendu (1× : les pixels de la console). Appliquée à la reprise, après un court rechargement."},
+  {L"Agrandir les textures", 3, {L"Désactivé", L"2×", L"4×"},
+   L"Textures et interface agrandies avec un lissage net au lieu d'être étirées. Appliqué à la reprise."},
 };
 constexpr int kCount = sizeof kRows / sizeof kRows[0];
 constexpr int kAniso[5] = {0, 2, 4, 8, 16};
@@ -40,6 +42,7 @@ int get(const Look& l, int row) {
   if (row == 0) return l.filter;
   if (row <= 4) return l.effects >> (row - 1) & 1; // PN_EFFECT_FXAA, SHARPEN, LCD_COLORS, SCANLINES: bits 0-3
   if (row == 5) return int(std::find(kAniso, kAniso + 5, l.anisotropy) - kAniso) % 5;
+  if (row == 9) return l.upscale >= 4 ? 2 : l.upscale >= 2 ? 1 : 0;
   return row == 6 ? l.mipmaps : row == 7 ? l.stereo : l.scale - 1;
 }
 void set(Look& l, int row, int v) {
@@ -48,6 +51,7 @@ void set(Look& l, int row, int v) {
   else if (row == 5) l.anisotropy = kAniso[v];
   else if (row == 6) l.mipmaps = v;
   else if (row == 7) l.stereo = v;
+  else if (row == 9) l.upscale = v == 2 ? 4 : v + 1;
   else l.scale = v + 1;
 }
 

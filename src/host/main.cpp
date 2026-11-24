@@ -369,12 +369,15 @@ int main(int argc, char** argv) {
       if (anisotropy >= n) settings_look.anisotropy = n;
     settings_look.mipmaps = std::getenv("PN_MIPMAPS") != nullptr;
     settings_look.scale = std::clamp(scale_env ? std::atoi(scale_env) : 1, 1, 4);
+    const int upscale = std::getenv("PN_TEXTURE_UPSCALE") ? std::atoi(std::getenv("PN_TEXTURE_UPSCALE")) : 1;
+    settings_look.upscale = upscale >= 4 ? 4 : upscale >= 2 ? 2 : 1; // the menu's steps
   }
   const auto apply_look = [&](const host::Look& l) {
     for (pn_window* target : {window, look})
       if (target) pn_window_set_filter(target, static_cast<uint32_t>(l.filter), static_cast<uint32_t>(l.effects)),
                   pn_window_set_stereo(target, l.stereo);
     pn_set_texture_options(engine, l.anisotropy, l.mipmaps);
+    pn_set_texture_upscale(engine, l.upscale);
     pn_set_resolution_scale(engine, static_cast<uint32_t>(l.scale)); // during a game: a short reload
   };
   apply_look(settings_look);
