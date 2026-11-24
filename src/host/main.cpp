@@ -34,6 +34,9 @@
 #include <windows.h>
 #include <timeapi.h>
 #pragma comment(lib, "winmm.lib")
+#else
+#include <csignal>
+#include <sys/mman.h>
 #endif
 
 namespace {
@@ -122,6 +125,7 @@ LONG WINAPI report_crash(EXCEPTION_POINTERS* e) {
   std::fflush(stderr);
   return EXCEPTION_CONTINUE_SEARCH;
 }
+#endif
 
 // The console's GPU writes its pictures into memory as it draws; picanative keeps them on the host's GPU and
 // writes them when the range is read. Where that is the linear heap, the game may meanwhile reuse the memory
@@ -138,9 +142,27 @@ struct Guard {
 } g_guard;
 
 void guard_protect(uint32_t page, bool guarded) { // page: of the linear heap
+  uint8_t* at = g_guard.memory->fastmem() + g_guard.kLinear + (uint64_t{page} << 12);
+#if defined(_WIN32)
   DWORD old;
-  VirtualProtect(g_guard.memory->fastmem() + g_guard.kLinear + (uint64_t{page} << 12), 0x1000,
-                 guarded ? PAGE_READONLY : PAGE_READWRITE, &old);
+  VirtualProtect(at, 0x1000, guarded ? PAGE_READONLY : PAGE_READWRITE, &old);
+#else
+  mprotect(at, 0x1000, guarded ? PROT_READ : PROT_READ | PROT_WRITE);
+#endif
+}
+
+// the game wrote to a guarded page (at: in the game's view): the drawing pending there written first, the page
+// the game's again; false when the page is not one of ours
+bool guard_hit(uintptr_t at) {
+  const uintptr_t linear = reinterpret_cast<uintptr_t>(g_guard.memory->fastmem()) + g_guard.kLinear;
+  if (at < linear || at >= linear + host::Memory::kFcramSize) return false;
+  const uint32_t page = static_cast<uint32_t>((at - linear) >> 12);
+  auto lock = g_guard.kernel->lock();
+  if (!g_guard.count[page]) return false; // released meanwhile (the caller checks), or never guarded
+  ++g_guard.faults;
+  pn_cpu_wrote(g_guard.engine, host::Memory::kFcram + (page << 12), 0x1000);
+  if (g_guard.count[page]) g_guard.count[page] = 0, guard_protect(page, false); // whatever is left: the game's now
+  return true;
 }
 
 // picanative's pending ranges (physical), under the kernel's lock
@@ -160,26 +182,40 @@ void guard_pending(void*, uint32_t address, uint32_t size, int pending) {
   }
 }
 
+#if defined(_WIN32)
 LONG WINAPI guard_writes(EXCEPTION_POINTERS* e) {
   const EXCEPTION_RECORD& r = *e->ExceptionRecord;
   if (r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || r.NumberParameters < 2 || r.ExceptionInformation[0] != 1 ||
       !g_guard.memory)
     return EXCEPTION_CONTINUE_SEARCH;
-  const uintptr_t at = r.ExceptionInformation[1], linear = reinterpret_cast<uintptr_t>(g_guard.memory->fastmem()) + g_guard.kLinear;
-  if (at < linear || at >= linear + host::Memory::kFcramSize) return EXCEPTION_CONTINUE_SEARCH;
-  const uint32_t page = static_cast<uint32_t>((at - linear) >> 12);
-  auto lock = g_guard.kernel->lock();
-  if (!g_guard.count[page]) {
-    // released by another thread meanwhile: write again; never guarded: not ours
-    MEMORY_BASIC_INFORMATION info{};
-    VirtualQuery(reinterpret_cast<void*>(at), &info, sizeof info);
-    return info.Protect == PAGE_READWRITE ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
-  }
-  ++g_guard.faults;
-  pn_cpu_wrote(g_guard.engine, host::Memory::kFcram + (page << 12), 0x1000);
-  if (g_guard.count[page]) g_guard.count[page] = 0, guard_protect(page, false); // whatever is left: the game's now
-  return EXCEPTION_CONTINUE_EXECUTION;
+  const uintptr_t at = r.ExceptionInformation[1];
+  if (guard_hit(at)) return EXCEPTION_CONTINUE_EXECUTION;
+  // released by another thread meanwhile: write again; never guarded: not ours
+  MEMORY_BASIC_INFORMATION info{};
+  VirtualQuery(reinterpret_cast<void*>(at), &info, sizeof info);
+  return info.Protect == PAGE_READWRITE ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
 }
+#else
+// Android, Linux: the same, from SIGSEGV; any other fault goes on to the handler that was there (Memory's report)
+struct sigaction g_guard_previous;
+void guard_writes(int signal, siginfo_t* info, void* context) {
+  if (info->si_code == SEGV_ACCERR && g_guard.memory && guard_hit(reinterpret_cast<uintptr_t>(info->si_addr))) return;
+  if (g_guard.memory) { // released by another thread meanwhile: the page writable again, the write retried
+    const uintptr_t linear = reinterpret_cast<uintptr_t>(g_guard.memory->fastmem()) + g_guard.kLinear;
+    const uintptr_t at = reinterpret_cast<uintptr_t>(info->si_addr);
+    if (info->si_code == SEGV_ACCERR && at - linear < host::Memory::kFcramSize &&
+        !g_guard.count[(at - linear) >> 12]) {
+      guard_protect(static_cast<uint32_t>((at - linear) >> 12), false);
+      return;
+    }
+  }
+  if (g_guard_previous.sa_flags & SA_SIGINFO) g_guard_previous.sa_sigaction(signal, info, context);
+  else if (g_guard_previous.sa_handler != SIG_DFL && g_guard_previous.sa_handler != SIG_IGN) g_guard_previous.sa_handler(signal);
+  else sigaction(signal, &g_guard_previous, nullptr); // the access faults again, there: the default action
+}
+#endif
+
+#if defined(_WIN32)
 
 // CTRN_WATCH_WRITE=address: every write to the 4 bytes of guest memory there, by the game's code, the host or the
 // GPU engine, with the writer (module and offset), the guest function last entered and the value: the pages
@@ -394,6 +430,15 @@ int main(int argc, char** argv) {
   if (!std::getenv("CTRN_UNCACHED") && !std::getenv("CTRN_NO_GUARD")) {
     g_guard.kernel = &kernel, g_guard.memory = &memory, g_guard.engine = engine;
     AddVectoredExceptionHandler(1, guard_writes);
+    pn_set_pending_hook(engine, guard_pending, nullptr);
+  }
+#else
+  if (!std::getenv("CTRN_UNCACHED") && !std::getenv("CTRN_NO_GUARD")) {
+    g_guard.kernel = &kernel, g_guard.memory = &memory, g_guard.engine = engine;
+    struct sigaction action = {};
+    action.sa_sigaction = guard_writes;
+    action.sa_flags = SA_SIGINFO | SA_NODEFER | SA_ONSTACK; // on the game threads' 1 MB signal stack (kernel.cpp)
+    sigaction(SIGSEGV, &action, &g_guard_previous);
     pn_set_pending_hook(engine, guard_pending, nullptr);
   }
 #endif
@@ -700,9 +745,7 @@ int main(int argc, char** argv) {
     auto lock = kernel.lock();
     kernel.print_threads();
   }
-#if defined(_WIN32)
   if (g_guard.faults) std::printf("[host] the game wrote over %llu pending drawings: written first\n", static_cast<unsigned long long>(g_guard.faults));
-#endif
   std::printf("[host] engine: recording draws %.1f s (textures %.1f s, pipelines %.1f s), encoding %.1f s, waiting for "
               "the GPU %.1f s (storing to memory %.1f s), loading from memory %.1f s\n",
               times[0], times[1], times[2], times[3], times[4], times[5], times[6]);

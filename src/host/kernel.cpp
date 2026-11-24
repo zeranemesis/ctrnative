@@ -15,6 +15,8 @@
 #include <windows.h>
 #include <process.h>
 #else
+#include <csignal>
+#include <cstdlib>
 #include <pthread.h>
 #endif
 
@@ -67,8 +69,19 @@ void start_host_thread(void (*body)(void*), void* argument) {
       &thread, &attributes,
       [](void* p) -> void* {
         auto* s = static_cast<Start*>(p);
+        // the signal stack the guard of pending drawings runs on (main.cpp, guard_writes): it has the GPU write
+        // them, Dawn and the driver deep in it; the system's own (a few KB on Android) overflowed in Adreno's memset
+        constexpr size_t kSignalStack = 1u << 20;
+        stack_t alternate{};
+        alternate.ss_sp = std::malloc(kSignalStack);
+        alternate.ss_size = kSignalStack;
+        if (alternate.ss_sp) sigaltstack(&alternate, nullptr);
         s->body(s->argument);
         delete s;
+        stack_t off{};
+        off.ss_flags = SS_DISABLE;
+        sigaltstack(&off, nullptr);
+        std::free(alternate.ss_sp);
         return nullptr;
       },
       start);
@@ -540,9 +553,14 @@ void Kernel::timekeeper() {
         deadline = t->wake_at, timed = true;
     // the host's waits wake a millisecond late or more (Windows' timer): a game's short sleeps and the
     // pauses after its requests (tens of microseconds) would take that long each, its loading crawl;
-    // so the last millisecond before a game's deadline is waited by spinning, the lock let go
+    // so the last millisecond before a game's deadline is waited by spinning, the lock let go. Linux and
+    // Android wait to tens of microseconds: no spinning there (it kept a core of the Thor reading the clock)
+#if defined(_WIN32)
     constexpr auto kSpin = std::chrono::milliseconds(1);
-    if (timed && deadline - Clock::now() <= kSpin) {
+#else
+    constexpr auto kSpin = std::chrono::milliseconds(0);
+#endif
+    if (timed && kSpin.count() && deadline - Clock::now() <= kSpin) {
       lock.unlock();
       while (Clock::now() < deadline && !stopped_) std::this_thread::yield();
       lock.lock();
@@ -604,9 +622,17 @@ void Kernel::thread_main(Thread* self) {
 // decompiled code, through svc 0xFF (Port/bridge/bridge.cpp), as each game thread has its own stack
 void Kernel::give_way(Thread& self, std::unique_lock<std::mutex>& lock) {
   if (!preempt_) return;
-  // starvation relief: give the core to the most urgent other ready thread
   Thread* next = pick();
   if (next != &self) return reschedule(self, lock);
+  // still the most urgent (the one that asked went back to waiting, or the flag was raised while this thread was
+  // between two states): it keeps the core, as on the console. Handing it to an equal or lower one here cut SM3DL
+  // in the middle of adding to a list of its own on the Thor (the list closed on itself: a frozen game, 0x1FB11C).
+  // Starvation relief, CTRN_STARVING_RELIEF=1, for diagnosis only, as in the timekeeper
+  static const bool relief = std::getenv("CTRN_STARVING_RELIEF") != nullptr;
+  if (!relief) {
+    preempt_ = false;
+    return;
+  }
   Thread* other = nullptr;
   for (auto& t : threads_)
     if (t.get() != &self && t->state == Thread::State::Ready && (!other || t->priority < other->priority))
