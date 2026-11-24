@@ -415,14 +415,17 @@ int main(int argc, char** argv) {
     pn_set_texture_options(engine, l.anisotropy, l.mipmaps);
     pn_set_texture_upscale(engine, l.upscale);
     pn_set_resolution_scale(engine, static_cast<uint32_t>(l.scale)); // during a game: a short reload
+    // the window at that scale too: a 3x picture shrunk into the 2x window it opened as looked like no change
+    static int sized = 0;
+    if (window && l.scale != sized) pn_window_set_size_scale(window, static_cast<uint32_t>(sized = l.scale));
   };
-  apply_look(settings_look);
   // how the screens share the window: CTRN_LAYOUT stacked (the console's), side, large or top (F10 cycles them)
   if (const char* layout = std::getenv("CTRN_LAYOUT"); window && layout) {
     const std::string name = layout;
     pn_window_set_layout(window, name == "side" ? PN_LAYOUT_SIDE_BY_SIDE : name == "large" ? PN_LAYOUT_LARGE_TOP
                                  : name == "top"  ? PN_LAYOUT_TOP_ONLY : PN_LAYOUT_STACKED);
   }
+  apply_look(settings_look);
 
   host::Kernel kernel(memory, module);
 #if defined(_WIN32)
