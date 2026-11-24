@@ -17,13 +17,15 @@ def main():
     parser.add_argument("module", type=Path)
     parser.add_argument("--compiler", default="clang")
     parser.add_argument("--jobs", type=int, default=os.cpu_count() or 4)
+    parser.add_argument("--flags", default="", help="more compiler flags, e.g. \"-O3 -mcpu=cortex-a710\" for a target")
     args = parser.parse_args()
     recomp, module = args.recomp.resolve(), args.module.resolve()
     if not (recomp / "entries.c").is_file():
         sys.exit(f"{recomp}: no entries.c, run 3dsrecomp generate first")
     objects = module.parent / (module.stem + "-objects")
     objects.mkdir(parents=True, exist_ok=True)
-    key = hashlib.sha256(json.dumps([args.compiler, FLAGS, digest(recomp / "recomp.h")]).encode()).hexdigest()
+    flags = FLAGS + (["-fPIC"] if module.suffix == ".so" else []) + args.flags.split()  # -fPIC: a shared library on Linux and Android
+    key = hashlib.sha256(json.dumps([args.compiler, flags, digest(recomp / "recomp.h")]).encode()).hexdigest()
     cache_path = objects / "cache.json"
     cache = json.loads(cache_path.read_text()) if cache_path.exists() else {}
     known = cache.get("files", {}) if cache.get("key") == key else {}
@@ -42,7 +44,7 @@ def main():
         source, obj, h = item
         log = obj.with_suffix(".log")
         with log.open("w", encoding="utf-8") as out:
-            subprocess.run([args.compiler, *FLAGS, "-I", str(recomp), "-c", str(source), "-o", str(obj)],
+            subprocess.run([args.compiler, *flags, "-I", str(recomp), "-c", str(source), "-o", str(obj)],
                            stdout=out, stderr=subprocess.STDOUT, check=True)
         return source.name, h
 
@@ -61,7 +63,7 @@ def main():
     rsp = objects / "objects.rsp"
     rsp.write_text("\n".join('"' + (objects / (s.stem + ".o")).as_posix() + '"' for s in sources))
     temporary = module.with_name("pending-" + module.name)
-    subprocess.run([args.compiler, *FLAGS, "-shared", "-o", str(temporary), "@" + str(rsp)], check=True)
+    subprocess.run([args.compiler, *flags, "-shared", "-o", str(temporary), "@" + str(rsp)], check=True)
     os.replace(temporary, module)  # a module in use stays whole: the new one only lands complete
     print("built", module)
 
