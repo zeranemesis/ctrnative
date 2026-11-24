@@ -141,13 +141,13 @@ struct Guard {
   uint64_t faults = 0;
 } g_guard;
 
-void guard_protect(uint32_t page, bool guarded) { // page: of the linear heap
+void guard_protect(uint32_t page, bool guarded, uint32_t pages = 1) { // page: of the linear heap
   uint8_t* at = g_guard.memory->fastmem() + g_guard.kLinear + (uint64_t{page} << 12);
 #if defined(_WIN32)
   DWORD old;
-  VirtualProtect(at, 0x1000, guarded ? PAGE_READONLY : PAGE_READWRITE, &old);
+  VirtualProtect(at, size_t{pages} << 12, guarded ? PAGE_READONLY : PAGE_READWRITE, &old);
 #else
-  mprotect(at, 0x1000, guarded ? PROT_READ : PROT_READ | PROT_WRITE);
+  mprotect(at, size_t{pages} << 12, guarded ? PROT_READ : PROT_READ | PROT_WRITE);
 #endif
 }
 
@@ -170,16 +170,22 @@ void guard_pending(void*, uint32_t address, uint32_t size, int pending) {
   if (address < host::Memory::kFcram || address >= host::Memory::kFcram + host::Memory::kFcramSize || !size) return;
   const uint32_t first = (address - host::Memory::kFcram) >> 12;
   const uint32_t last = std::min((address - host::Memory::kFcram + size - 1) >> 12, g_guard.kPages - 1);
+  uint32_t run = 0, run_pages = 0; // consecutive pages to change, in one call (a 384 KiB picture: 96 pages)
   for (uint32_t p = first; p <= last; ++p) {
+    bool change = false;
     // the game's linear mapping of that page (none: nothing of the game's code writes there)
-    if (g_guard.memory->to_physical(g_guard.kLinear + (p << 12)) != host::Memory::kFcram + (p << 12)) continue;
-    uint16_t& n = g_guard.count[p];
-    if (pending) {
-      if (n++ == 0) guard_protect(p, true);
-    } else if (n && --n == 0) {
-      guard_protect(p, false);
+    if (g_guard.memory->to_physical(g_guard.kLinear + (p << 12)) == host::Memory::kFcram + (p << 12)) {
+      uint16_t& n = g_guard.count[p];
+      if (pending) change = n++ == 0;
+      else if (n) change = --n == 0;
+    }
+    if (change && run_pages && run + run_pages == p) ++run_pages;
+    else if (change) {
+      if (run_pages) guard_protect(run, pending != 0, run_pages);
+      run = p, run_pages = 1;
     }
   }
+  if (run_pages) guard_protect(run, pending != 0, run_pages);
 }
 
 #if defined(_WIN32)
