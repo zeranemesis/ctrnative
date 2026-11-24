@@ -32,10 +32,14 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int, char**) {
   std::freopen((base + "/host.log").c_str(), "w", stdout);
   std::setvbuf(stdout, nullptr, _IOLBF, 0);
   dup2(fileno(stdout), 2); // stderr too
-  std::ifstream settings(base + "/env.txt");
-  for (std::string line; std::getline(settings, line);) {
-    const auto equals = line.find('=');
-    if (equals != std::string::npos) setenv(line.substr(0, equals).c_str(), line.substr(equals + 1).c_str(), 1);
+  // game.env: what tools/ctrn.py found in the game's code for its natives (CTRN_COMMAND_CURSOR), made with the
+  // module; env.txt: settings and test runs, read after it
+  for (const char* file : {"/game.env", "/env.txt"}) {
+    std::ifstream settings(base + file);
+    for (std::string line; std::getline(settings, line);) {
+      const auto equals = line.find('=');
+      if (equals != std::string::npos) setenv(line.substr(0, equals).c_str(), line.substr(equals + 1).c_str(), 1);
+    }
   }
   setenv("CTRN_ROM", (base + "/rom.3ds").c_str(), 0);
   setenv("CTRN_USER_DIR", (base + "/user").c_str(), 0);

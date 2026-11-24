@@ -939,6 +939,8 @@ def main():
     cursor = command_cursor(found, code, text_start)
     if cursor is not None:  # where nngx keeps the next command's place (the host's natives write marks there)
         os.environ["CTRN_COMMAND_CURSOR"] = f"{cursor:08X}"
+    # the same for a host started without this launcher (Android reads game.env beside the game's files)
+    (game / "game.env").write_text(f"CTRN_COMMAND_CURSOR={cursor:08X}\n" if cursor is not None else "", newline="\n")
     # only the natives checked on this game (a game works first): CTRN_ALL_NATIVES=1 takes them all, to check them
     checked = CHECKED_NATIVES.get(title_id, set())
     if not os.environ.get("CTRN_ALL_NATIVES"):
