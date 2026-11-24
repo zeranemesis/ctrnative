@@ -134,8 +134,18 @@ Ordre : du plus réutilisable au plus isolé. Pour chaque jeu, d'abord jouable (
 | 6.2 | Pokémon Soleil, Ultra-Lune | `gfl2::gfx` (GFGL, façon Direct3D) | API de haut niveau : remplacer au niveau GFGL (création de ressources, états, `Draw`) plutôt que des aides ; 90 % de code commun entre les deux. Jamais testés après les correctifs. | grande |
 | 6.3 | Zelda OoT 3D, Majora's Mask 3D | Grezzo `gzw` (2 versions éloignées) | **MM3D d'abord : bug bloquant** après l'écran-titre (requête 0x6A4528 trouvée occupée → pointeur nul ; ordonnancement suspect). OoT tourne à 30 i/s. MM3D : transfert tuilé 2×2 fait sur le CPU (lent). | grande |
 | 6.4 | Smash 3DS | `lib` de Sora (`Renderer`, `Gsb*`, `Lumen`) + `h3d` | Jamais testé après les correctifs. Moteur unique : tout est propre au jeu. | très grande |
-| 6.5 | Super Mario 3D Land | `nw::gfx` ancienne (SDK 2011) | Déjà jouable (projet sm3dl-decomp) ; natives à adapter à l'ancienne version. | moyenne |
+| 6.5 | Super Mario 3D Land | `nw::gfx` ancienne (SDK 2011) | Jouable ; curseur et notices de `nngx` 2011 trouvés (24/11, ci-dessous) : 11 natives faites en natif, 78 % de mots en moins hors sauts. Reste : les listes enregistrées (sauts), 0x2C1, 0x1C8. | moyenne |
 | 6.6 | Animal Crossing | ? | ROM chiffrée : il faut les clés pour la déchiffrer (fournies par l'utilisateur à partir de sa console). | — |
+
+**SM3DL, `nngx` de 2011 (2026-11-24).** Pas de `nngxAdd3DCommand` à la forme de 2012 (native 12) : le curseur
+de liste se lit dans la découpe de liste de 2011 (`NNGX_SPLIT_2011` de `ctrn.py`, `ldr r2, =curseur` à +8) ; pour
+SM3DL EUR Rev 2, le mot 0x3E2E30 (fin à 0x3E2E34), la fonction en 0x24A19C. Avec le curseur seul, les natives
+passaient en natif mais les images étaient fausses (896 060 repères ne nommant plus rien) : SM3DL enregistre ses
+listes une fois et les rejoue par sauts, et les notices 24-26 (enregistrement commencé, arrêté, liste vidée) de 2012
+n'étaient pas reconnues. Leurs versions 2011 (0x2819D0, 0x281360, 0x2847E4) ajoutées, 0 repère perdu.
+Mesure (niveau 1-1, 5 400 images, `PN_REG_STATS`, A/B 70 captures sur 70 identiques) : 250,5 M mots relus sans les
+natives, 55,4 M avec (46 400 → 10 270 par image, −78 %) ; 0x1C8 passe de 39,4 % à 1,9 % du reste, 0x2C1 en fait
+49 %. Les 285,8 M mots relus par les sauts (listes enregistrées, 52 900 par image) ne changent pas : prochain chantier.
 
 **Ce qui se réutilise d'un jeu à l'autre :**
 - le mécanisme (repères, bourrage, opérations, durée de vie) ;

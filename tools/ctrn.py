@@ -554,6 +554,16 @@ GFX_NATIVES = [
     (26, "nngx: a list cleared (SDK 2012)",
      [0xE59F007C, 0xE92D4010, 0xE590409C, 0xE3540000, 0x0A00001A, 0xE5940004, 0xE3500000, 0x1A000002,
       0xE5940018, 0xE3500000, 0x0A000014, 0xE5941020]),
+    # the same of SDK 2011 (SM3DL): its lists recorded once and run by jumps, their marks lost without these
+    (24, "nngx: a recording started (SDK 2011)",
+     [0xE59F306C, 0xE59FC06C, 0xE593109C, 0xE59C0000, 0xE5912004, 0xE0402002, 0xE581200C, 0xE2021008,
+      0xE3510000, 0x159F1050, 0x15911000, 0x11500001]),
+    (25, "nngx: a recording stopped (SDK 2011)",
+     [0xE92D01F0, 0xE3A08000, 0xE59F608C, 0xE59F708C, 0xE5C68013, 0xE596409C, 0xE597C000, 0xE5945004,
+      0xE04C5005, 0xE584500C, 0xE2054008, 0xE3540000]),
+    (26, "nngx: a list cleared (SDK 2011)",
+     [0xE59F0070, 0xE92D4010, 0xE590409C, 0xE3540000, 0x0A000017, 0xE5940004, 0xE3500000, 0x05940018,
+      0x03500000, 0x0A000012, 0xE5940020, 0xE0600180]),
     (27, "nw::gfx: a 3x4 matrix written in a palette (no header)",
      [0xECB10A0C, 0xED800A03, 0xEDC00A02, 0xED801A01, 0xEDC01A00, 0xED802A07, 0xEDC02A06, 0xED803A05, 0xEDC03A04, 0xED804A0B, 0xEDC04A0A, 0xED805A09, 0xEDC05A08, 0xE12FFF1E]),
     (28, "nw::gfx: a vec4 written after its index command",
@@ -670,18 +680,34 @@ CHECKED_NATIVES = {
     # MK7 (EUR): to the first race, 3 600 frames; 20 (a 6-word block MK7 changes in the list) and 21 (3x4 matrices
     # held too briefly: marks naming none) change its pictures (2026-11-23)
     0x0004000000030700: ALL_NATIVES - {20, 21},
-    # SM3DL (EUR Rev 2): title, intro, world map 1, level 1-1, 5 400 frames, 70 captures of 70 (2026-11-24)
+    # SM3DL (EUR Rev 2): title, intro, world map 1, level 1-1, 5 400 frames, 70 captures of 70 (2026-11-24), with
+    # the cursor of SDK 2011 (NNGX_SPLIT_2011) and its recording notices: before them none was done natively, and
+    # without the notices its recorded lists named freed operations (896 060 marks naming none, pictures wrong)
     0x0004000000053F00: ALL_NATIVES,
 }
 
 
+# SDK 2011 (SM3DL): no nngxAdd3DCommand of 2012's shape; nngx's list split begins ldr r5, =state; ldr r2, =cursor;
+# ldr r4, [r5, #0x9c]; ldr r1, [r2]; ldr r0, [r4, #4]; sub r0, r1, r0; str r0, [r4, #0xc] (the cursor's literal at +8)
+NNGX_SPLIT_2011 = [0xE92D4070, 0xE59F5168, 0xE59F2168, 0xE595409C, 0xE5921000, 0xE5940004, 0xE0410000, 0xE584000C,
+                   0xE5943014, 0xE1530000]
+
+
 def command_cursor(found, code, base):
-    """the address of the word nngx keeps the next command's place in, read from nngxAdd3DCommand's code"""
+    """the address of the word nngx keeps the next command's place in (the list's end in the word after), read from
+    nngxAdd3DCommand's code (SDK 2012) or from the list split's (SDK 2011)"""
+    def literal(at):
+        word = struct.unpack_from("<I", code, at)[0]
+        return struct.unpack_from("<I", code, at + 8 + (word & 0xFFF))[0]
     for address, number, _ in found:
         if number == NNGX_ADD_3D_COMMAND:
-            at = address + 0x10 - base
-            word = struct.unpack_from("<I", code, at)[0]
-            return struct.unpack_from("<I", code, at + 8 + (word & 0xFFF))[0]
+            return literal(address + 0x10 - base)
+    masks = [instruction_mask(w) for w in NNGX_SPLIT_2011]
+    words = struct.unpack_from(f"<{len(code) // 4}I", code)
+    for i, word in enumerate(words[:len(words) - len(masks)]):
+        if word == NNGX_SPLIT_2011[0] and all(words[i + k] & masks[k] == NNGX_SPLIT_2011[k] & masks[k]
+                                              for k in range(1, len(masks))):
+            return literal(i * 4 + 8)
     return None
 
 
