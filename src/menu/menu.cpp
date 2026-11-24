@@ -84,9 +84,10 @@ static bool load_game(const fs::path& rom, Game& g) {
   if (ok && !std::memcmp(h + 0x100, "NCSD", 4)) ok = read_at(f, ncch = uint64_t(le32(h + 0x120)) * 0x200, h, sizeof h);
   if (!ok || std::memcmp(h + 0x100, "NCCH", 4)) return std::fclose(f), false;
   g.title_id = le32(h + 0x108) | uint64_t(le32(h + 0x10C)) << 32;
-  g.encrypted = !(h[0x18F] & 4); // NoCrypto
   const uint64_t exefs = ncch + uint64_t(le32(h + 0x1A0)) * 0x200;
   uint8_t table[0x200];
+  // decrypted: the NoCrypto flag, or an ExeFS that reads in clear (some tools decrypt and leave the flag)
+  g.encrypted = !(h[0x18F] & 4) && !(read_at(f, exefs, table, sizeof table) && !std::memcmp(table, ".code\0\0\0", 8));
   if (!g.encrypted && le32(h + 0x1A4) && read_at(f, exefs, table, sizeof table))
     for (int i = 0; i < 10; ++i) {
       std::vector<uint8_t> smdh(0x36C0);

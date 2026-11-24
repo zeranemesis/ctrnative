@@ -1133,8 +1133,9 @@ bool Services::section_in_rom(uint32_t kind, const char* name, HostFile& out) {
   };
   if (!in.read(reinterpret_cast<char*>(h), 0x200) || std::memcmp(h + 0x100, "NCSD", 4)) return false;
   const uint64_t ncch = uint64_t{u32(0x120)} * 0x200;
-  if (!in.seekg(static_cast<std::streamoff>(ncch)).read(reinterpret_cast<char*>(h), 0x200) || std::memcmp(h + 0x100, "NCCH", 4) ||
-      !(h[0x18F] & 4)) // encrypted: not ours to read
+  // an encrypted ROM fails below (no readable ExeFS name, no IVFC): the NoCrypto flag is not asked for, as some
+  // tools decrypt and leave it unset (NSMB2 and OoT 3D, « Decrypted » dumps)
+  if (!in.seekg(static_cast<std::streamoff>(ncch)).read(reinterpret_cast<char*>(h), 0x200) || std::memcmp(h + 0x100, "NCCH", 4))
     return false;
   if (kind == 2) {
     const uint64_t exefs = ncch + uint64_t{u32(0x1A0)} * 0x200;

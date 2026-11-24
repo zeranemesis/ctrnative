@@ -29,14 +29,15 @@ def game_identity(rom):
             header = f.read(0x200)
         if header[0x100:0x104] != b"NCCH":
             sys.exit(f"{rom}: not a 3DS ROM")
-        if not header[0x18F] & 4:
-            sys.exit(f"{rom}: the ROM is encrypted, decrypt it first")
         title_id = struct.unpack_from("<Q", header, 0x108)[0]
         f.seek(ncch + 0x200)
         digest = hashlib.sha256(f.read(0x800))
         exefs = ncch + struct.unpack_from("<I", header, 0x1A0)[0] * 0x200
         f.seek(exefs)
         table = f.read(0x200)
+        # decrypted: the NoCrypto flag, or an ExeFS that reads in clear (some tools decrypt and leave the flag)
+        if not header[0x18F] & 4 and table[:8] != b".code\0\0\0":
+            sys.exit(f"{rom}: the ROM is encrypted, decrypt it first")
         for i in range(10):
             name, offset, size = table[i * 16:i * 16 + 8].rstrip(b"\0"), *struct.unpack_from("<II", table, i * 16 + 8)
             if name == b".code":
