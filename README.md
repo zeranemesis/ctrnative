@@ -1,6 +1,6 @@
 # ctrnative
 
-Fait tourner un jeu Nintendo 3DS nativement sur PC (et bientôt Android), sans
+Fait tourner un jeu Nintendo 3DS nativement sur PC et Android (AYN Thor), sans
 émulateur : le code ARM du jeu est traduit à l'avance en C par
 [3dsrecomp](https://github.com/fearkov/3dsrecomp), compilé, puis exécuté sur
 le noyau et les services de la console réécrits ici. Le GPU PICA200 est rendu
@@ -9,11 +9,12 @@ par [picanative](https://github.com/zeranemesis/picanative) (WebGPU).
 Ce dépôt ne contient rien d'un jeu : chacun fournit sa propre ROM décryptée,
 dont il a le droit de faire une copie.
 
-**État : un premier jeu démarre sans rien de propre à lui** (Super Mario 3D
-Land, lancé depuis sa seule ROM : de l'introduction à la carte du monde 1).
-Rien n'est encore vérifié au-delà : ni un niveau joué, ni le son, ni la
-vitesse en fenêtre. La suite, en commençant par des essais qui se rejouent
-seuls : [docs/PLAN.md](docs/PLAN.md).
+**État (24/11) :** Super Mario 3D Land, lancé depuis sa seule ROM, tourne à
+30 images/s sur PC (fenêtre, F1) et sur l'AYN Thor (ARM64, Vulkan) ; 69 de
+ses 72 niveaux se chargent et tournent 30 s sans planter (les 3 autres, maisons
+Toad et boîte mystère, chargés hors de leur porte). Ses 11 natives graphiques
+sont vérifiées. Pas encore vérifié : un niveau fini, le son à l'oreille, une
+longue partie. La suite : [docs/PLAN.md](docs/PLAN.md).
 
 ## Principes
 

@@ -7,6 +7,22 @@ vérifié sur lui, par des essais qui se rejouent seuls et disent oui ou non.
 
 ## Où on en est vraiment
 
+**Mise à jour du 24/11** (ce qui suit date du 23/11 et reste vrai sauf ici) :
+
+- 72 niveaux de SM3DL chargés tour à tour à la place du 1-1 (son entrée de la
+  liste des niveaux réécrite en mémoire), 30 s chacun sans joueur : 69 tournent ;
+  les maisons Toad et la boîte mystère plantent sur un pointeur nul du jeu, que
+  seule leur entrée par la carte prépare (le type de l'entrée : 5 et 7, pas 0).
+  À refaire en y entrant normalement (finir 1-1 et 1-2).
+- La fenêtre, F1, la manette, 30 images/s : vus en jouant. La sauvegarde neuve
+  est créée (`GameData.bin`) ; la relire après un niveau fini reste à voir.
+- Le son est enregistré (`CTRN_AUDIO_WAV`) dans chaque essai : présent, pic à
+  0 dBFS dans plusieurs niveaux (à écouter : saturation ?).
+- Les 11 natives graphiques vérifiées (`tools/ab_natives.py`, 70 captures sur 70).
+- Android : la Thor fait tourner le jeu (30 images/s au titre, 25-27 dans
+  l'intro) ; voir `android.cpp`. Ce qui la limite n'est pas encore mesuré :
+  l'application n'est pas profilable.
+
 Fait (étapes 1 à 3) : le moteur seul, les services par requêtes IPC (aucun
 remplacement de fonction propre à un jeu), le lanceur depuis une ROM
 décryptée (`tools/ctrn.py`), qui trouve aussi les constructeurs C++.
