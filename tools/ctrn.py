@@ -670,6 +670,8 @@ CHECKED_NATIVES = {
     # MK7 (EUR): to the first race, 3 600 frames; 20 (a 6-word block MK7 changes in the list) and 21 (3x4 matrices
     # held too briefly: marks naming none) change its pictures (2026-11-23)
     0x0004000000030700: ALL_NATIVES - {20, 21},
+    # SM3DL (EUR Rev 2): title, intro, world map 1, level 1-1, 5 400 frames, 70 captures of 70 (2026-11-24)
+    0x0004000000053F00: ALL_NATIVES,
 }
 
 
