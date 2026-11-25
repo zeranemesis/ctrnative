@@ -108,7 +108,7 @@ void paint(HWND w, HDC out) {
     return CreateFontW(-int(size * u + 0.5f), 0, 0, 0, bold ? FW_SEMIBOLD : FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
                        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Segoe UI");
   };
-  HFONT title = font(14, true), normal = font(11.5f, false), bold = font(11.5f, true), small = font(10, false);
+  HFONT title = font(14, true), normal = font(11, false), bold = font(11, true), small = font(10, false);
   auto say = [&](HFONT f, COLORREF c, int x, int y, int x2, int y2, const std::wstring& s, UINT flags) {
     SelectObject(dc, f);
     SetTextColor(dc, c);
@@ -116,9 +116,9 @@ void paint(HWND w, HDC out) {
     DrawTextW(dc, s.c_str(), -1, &t, flags | DT_NOPREFIX);
   };
   const int m = int(10 * u);
-  say(title, RGB(240, 243, 246), px + m, py + int(6 * u), px + pw - m, py + int(26 * u), L"Réglages  ·  jeu en pause",
+  say(title, RGB(240, 243, 246), px + m, py + int(4 * u), px + pw - m, py + int(22 * u), L"Réglages  ·  jeu en pause",
       DT_SINGLELINE | DT_VCENTER);
-  g.row_top = py + 30 * u, g.row_h = 15.5f * u;
+  g.row_top = py + 24 * u, g.row_h = 14.5f * u;
   for (int i = 0; i < kCount; ++i) {
     const int y = int(g.row_top + i * g.row_h), h = int(g.row_h) - 1;
     const bool on = i == g.selected;
@@ -129,7 +129,7 @@ void paint(HWND w, HDC out) {
         px + pw - m, y + h, (on ? L"‹  " : L"") + std::wstring(kRows[i].values[v]) + (on ? L"  ›" : L""),
         DT_SINGLELINE | DT_VCENTER | DT_CENTER);
   }
-  const int about_y = int(g.row_top + kCount * g.row_h + 5 * u);
+  const int about_y = int(g.row_top + kCount * g.row_h + 4 * u);
   say(small, RGB(200, 207, 214), px + m, about_y, px + pw - m, py + ph - int(18 * u), kRows[g.selected].about, DT_WORDBREAK);
   say(small, RGB(140, 150, 160), px + m, py + ph - int(17 * u), px + pw - m, py + ph - int(3 * u),
       L"↑ ↓ choisir    ← → / Entrée changer    F1 / Échap reprendre", DT_SINGLELINE | DT_CENTER | DT_VCENTER);
