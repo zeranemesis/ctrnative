@@ -557,15 +557,19 @@ void Kernel::block(Thread& self, std::unique_lock<std::mutex>& lock) {
 void Kernel::advance_to(uint64_t ns, std::unique_lock<std::mutex>& lock) {
   target_ns_ = ns;
   wake_timekeeper_.notify_all(); // the timekeeper, and a thread holding the core for the host (spend_slice)
-  const bool reached = reached_.wait_for(lock, std::chrono::seconds(20), [&] {
+  const auto host_turn = [&] {
     if (stopped_) return true;
     if (running_) return holding_ && vt_ns_ >= target_ns_; // a thread that spent its slice up to here: the host's turn
     pass();
     return !pick() && vt_ns_ >= target_ns_;
-  });
-  // a thread that never blocks holds virtual time still (nothing else runs): say where, rather than hang
+  };
+  // the game's time stands still 20 s of the host's: a thread stuck in the host, say where rather than hang. Time that
+  // moves, however slowly (a slow disk under a run of save writes, Pokémon X's first boot), is no stall
+  bool reached = false;
+  for (uint64_t seen = ~0ull; !(reached = reached_.wait_for(lock, std::chrono::seconds(20), host_turn)) && vt_ns_ != seen;)
+    seen = vt_ns_;
   if (!reached) {
-    std::fprintf(stderr, "[kernel] fixed step: no frame in 20 s, thread %u at %08x lr %08x still running\n",
+    std::fprintf(stderr, "[kernel] fixed step: game time still for 20 s, thread %u at %08x lr %08x still running\n",
                  running_ ? running_->id : 0u, running_pc(), running_ ? running_->ctx.r[14] : 0u);
     stop("fixed step stalled");
   }

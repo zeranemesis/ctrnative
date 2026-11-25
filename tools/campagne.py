@@ -137,7 +137,7 @@ def try_game(rom, args, env):
         lines = [l for l in text.splitlines() if l.strip()]
         why = f"exit code {code}: " + (lines[-1] if lines else "no output")
     elif why == "fixed step stalled":
-        why += ": " + (last(r"no frame in 20 s, (thread .*)$", text) or "")
+        why += ": " + (last(r"game time still for 20 s, (thread .*)$", text) or "")
     if retry := last(r"^\[ctrn\] (.* still not translated: 3dsrecomp needs a fix)", text):
         why = retry
     rebuilt = text.split("translating the code")[1:]  # what the last rebuild of ctrn.py's retry printed
