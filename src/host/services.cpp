@@ -650,6 +650,15 @@ bool Services::apt(Kernel& kernel, Thread& thread, uint32_t* c) {
   case 0x004B: reply(c, command, {0}); return true;                      // AppletUtility
   case 0x004F: cpu_time_limit_ = c[2], reply(c, command); return true;  // SetAppCpuTimeLimit
   case 0x0050: reply(c, command, {cpu_time_limit_}); return true;
+  case 0x0051: { // GetStartupArgument(size, type): what a title that jumped here left; started from the menu, none
+    uint32_t address, capacity;
+    static_buffer(kernel, thread, 0, address, capacity);
+    // the console hands back the size asked (at most 0x1000), zeros past what was left
+    const uint32_t size = std::min({c[1], 0x1000u, capacity});
+    if (size) kernel.memory().write(address, std::vector<uint8_t>(size).data(), size);
+    c[0] = header(0x0051, 2, 2), c[1] = kOk, c[2] = 0, c[3] = static_descriptor(size, 0), c[4] = address;
+    return true;
+  }
   case 0x0056: reply(c, command, {1}); return true;                      // GetScreenCapPostPermission
   case 0x0058: reply(c, command, {uint32_t(program_id), uint32_t(program_id >> 32)}); return true;
   case 0x0101: case 0x0102: reply(c, command, {0}); return true;         // not a New 3DS
