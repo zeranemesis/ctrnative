@@ -116,6 +116,12 @@ void reply_handle(uint32_t* c, uint32_t command, uint32_t handle) {
 
 } // namespace
 
+namespace {
+void static_buffer(Kernel& kernel, Thread& thread, uint32_t id, uint32_t& address, uint32_t& capacity);
+uint32_t static_descriptor(uint32_t size, uint32_t id);
+std::vector<uint8_t> owner_mii();
+} // namespace
+
 bool Services::handle(Kernel& kernel, Thread& thread, const std::string& service, uint32_t* c) {
   const uint32_t command = c[0] >> 16;
   if (service == "ldr:ro") return ldr_ro(kernel, c);
@@ -229,8 +235,23 @@ bool Services::handle(Kernel& kernel, Thread& thread, const std::string& service
         c[0] = header(command, 3, 0), c[1] = kOk, c[2] = uint32_t(handle), c[3] = uint32_t(handle >> 32);
         return true;
       }
-      if (c[1] == 4) { // the game's save data: a directory of the host, once formatted
-        const std::filesystem::path root = save_root();
+      // the save data: the game's own (4), or another title's by binary path {media, id}: 0x567890B2 with the
+      // whole title id, 0x567890B4 with its unique id (a title of the 00040000 kind)
+      if (c[1] == 4 || c[1] == 0x567890B2 || c[1] == 0x567890B4) {
+        uint64_t id = program_id;
+        if (c[1] != 4) {
+          std::printf("[host] fs: save data of another title, archive %08x path %08x %08x %08x\n", c[1], path[0], path[1], path[2]);
+          if (c[2] != 2 || c[3] != 12) {
+            c[0] = header(command, 1, 0), c[1] = 0xE0E046BE; // an invalid path
+            return true;
+          }
+          id = c[1] == 0x567890B4 ? 0x0004000000000000ull | uint64_t{path[1]} << 8 : path[1] | uint64_t{path[2]} << 32;
+          if (path[0] != 1 && path[0] != 2) { // neither the SD card nor a game card
+            c[0] = header(command, 1, 0), c[1] = 0xE0C046F8;
+            return true;
+          }
+        }
+        const std::filesystem::path root = save_root(id);
         std::error_code ignored;
         if (!std::filesystem::is_directory(root, ignored)) {
           c[0] = header(command, 1, 0), c[1] = 0xC8A04554; // not formatted: the game formats it
@@ -256,8 +277,10 @@ bool Services::handle(Kernel& kernel, Thread& thread, const std::string& service
       const std::filesystem::path root = extdata_root(c[1] == 7, path[1] | uint64_t{path[2]} << 32);
       std::error_code ignored;
       if (!std::filesystem::is_directory(root, ignored)) {
-        if (path[1] != 0xF000000B) { // never created on this console: "not formatted" (as Zakuro)
-          c[0] = header(command, 1, 0), c[1] = 0xC8A04554;
+        // never created on this console: a game's own is "not found" (Mario vs. Donkey Kong took "not formatted" for
+        // corrupted extra data and asked to replace it), shared extra data "not formatted"
+        if (path[1] != 0xF000000B) {
+          c[0] = header(command, 1, 0), c[1] = c[1] == 6 ? 0xC8A04478 : 0xC8A04554;
           return true;
         }
         // the play coins every console has: 42 coins, no steps, as a console that never walked
@@ -507,6 +530,52 @@ bool Services::handle(Kernel& kernel, Thread& thread, const std::string& service
     default: return false;
     }
   }
+  // frd: the console's friend list, never online: the owner's own data, no friends
+  if (service == "frd:u" || service == "frd:a") {
+    uint32_t address, capacity;
+    switch (command) {
+    case 0x0001: case 0x0002: reply(c, command, {0}); return true;       // HasLoggedIn, IsOnline: no
+    case 0x0005: reply(c, command, {0, 0, 0, 0}); return true;          // GetMyFriendKey: never registered online
+    case 0x0007: reply(c, command, {kRegionEurope | 110u << 8 | uint32_t{kLanguage} << 24, 1}); return true; // GetMyProfile: region, country (UK), area, language; platform
+    case 0x0008: case 0x0011: { // GetMyPresence, GetFriendKeyList(_, count): an empty presence, no friend
+      static_buffer(kernel, thread, 0, address, capacity);
+      const uint32_t size = std::min(command == 0x0008 ? 0x12Cu : c[2] * 16, capacity);
+      if (size) kernel.memory().write(address, std::vector<uint8_t>(size).data(), size);
+      if (command == 0x0008) c[0] = header(command, 1, 2), c[2] = static_descriptor(size, 0), c[3] = address;
+      else c[0] = header(command, 2, 2), c[2] = 0, c[3] = static_descriptor(size, 0), c[4] = address;
+      c[1] = kOk;
+      return true;
+    }
+    case 0x0009: { // GetMyScreenName: the user's name (cfg's), 11 UTF-16 units
+      const char name[] = "Player";
+      c[0] = header(command, 7, 0), c[1] = kOk;
+      for (int i = 2; i < 8; ++i) c[i] = 0;
+      for (size_t i = 0; i + 1 < sizeof name; ++i) c[2 + i / 2] |= uint32_t(uint8_t(name[i])) << (i % 2 * 16);
+      return true;
+    }
+    case 0x000A: { // GetMyMii: the owner's, with its CRC
+      const std::vector<uint8_t> mii = owner_mii();
+      c[0] = header(command, 25, 0), c[1] = kOk;
+      std::memcpy(c + 2, mii.data(), mii.size());
+      return true;
+    }
+    case 0x0020: case 0x0021: case 0x0032: reply(c, command); return true; // AttachToEventNotification, SetNotificationMask, SetClientSdkVersion
+    default: return false;
+    }
+  }
+  // am:app: the title's add-on content and updates, none installed on this console
+  if (service == "am:app") {
+    switch (command) {
+    case 0x1001: // GetDLCContentInfoCount(media, title): no such title (its metadata is AM's "not found")
+      c[0] = header(command, 1, 0), c[1] = 0xD8A083FA;
+      return true;
+    case 0x1005: case 0x100D: // GetDLCTitleInfos / GetPatchTitleInfos(media, count, <ids>, <infos>): not found, nothing written
+      c[0] = header(command, 1, 4), c[1] = 0xD8A083FA, c[2] = c[3], c[3] = c[4], c[4] = c[5], c[5] = c[6];
+      return true;
+    case 0x1003: case 0x1007: reply(c, command, {0}); return true; // ListDLCContentInfos, ListDataTitleTicketInfos: none
+    default: return false;
+    }
+  }
   if (service == "mic:u") {
     switch (command) {
     case 0x0001: case 0x0002: case 0x0003: case 0x0004: case 0x0005: case 0x0008: case 0x0009: case 0x000A:
@@ -648,8 +717,17 @@ bool Services::apt(Kernel& kernel, Thread& thread, uint32_t* c) {
   }
   case 0x0035: case 0x0046: case 0x0047: reply(c, command, {0, 0}); return true;
   case 0x004B: reply(c, command, {0}); return true;                      // AppletUtility
-  case 0x004F: cpu_time_limit_ = c[2], reply(c, command); return true;  // SetAppCpuTimeLimit
-  case 0x0050: reply(c, command, {cpu_time_limit_}); return true;
+  case 0x004F: kernel.core1_limit = c[2], reply(c, command); return true; // SetAppCpuTimeLimit: the system core's share
+  case 0x0050: reply(c, command, {kernel.core1_limit}); return true;
+  case 0x0051: { // GetStartupArgument(size, type): what a title that jumped here left; started from the menu, none
+    uint32_t address, capacity;
+    static_buffer(kernel, thread, 0, address, capacity);
+    // the console hands back the size asked (at most 0x1000), zeros past what was left
+    const uint32_t size = std::min({c[1], 0x1000u, capacity});
+    if (size) kernel.memory().write(address, std::vector<uint8_t>(size).data(), size);
+    c[0] = header(0x0051, 2, 2), c[1] = kOk, c[2] = 0, c[3] = static_descriptor(size, 0), c[4] = address;
+    return true;
+  }
   case 0x0056: reply(c, command, {1}); return true;                      // GetScreenCapPostPermission
   case 0x0058: reply(c, command, {uint32_t(program_id), uint32_t(program_id >> 32)}); return true;
   case 0x0101: case 0x0102: reply(c, command, {0}); return true;         // not a New 3DS
@@ -852,6 +930,43 @@ void Services::post_parameter(Kernel& kernel, Parameter parameter) {
   if (apt_parameter_event_) kernel.signal(*apt_parameter_event_);
 }
 
+namespace {
+// the console owner's Mii, as frd hands it and the Mii selector offers it first: the 0x5C bytes of a Mii (as 3dbrew
+// lays them out), 2 of padding, its CRC
+std::vector<uint8_t> owner_mii() {
+  std::vector<uint8_t> data(0x60);
+  uint8_t* mii = data.data();
+  auto put32 = [&](size_t at, uint32_t v) { std::memcpy(mii + at, &v, 4); };
+  mii[0x00] = 3;                      // version
+  mii[0x01] = 1;                      // copying allowed
+  mii[0x03] = 3 << 4;                 // made on a 3DS
+  const uint8_t system[8] = {0xD2, 0x85, 0xA3, 0xBE, 0x0A, 0xDB, 0xF8, 0xDA};
+  std::memcpy(mii + 0x04, system, 8);
+  put32(0x0C, 0x8A5B2C1Du); // a normal (not special) Mii
+  const uint8_t mac[6] = {0x40, 0xF4, 0x07, 0x00, 0x00, 0x01};
+  std::memcpy(mii + 0x10, mac, 6);
+  const char name[] = "Player";
+  for (size_t i = 0; i + 1 < sizeof name; ++i) mii[0x1A + i * 2] = uint8_t(name[i]), mii[0x48 + i * 2] = uint8_t(name[i]);
+  mii[0x2E] = 0x40, mii[0x2F] = 0x40;    // height, build
+  mii[0x32] = 0x21, mii[0x33] = 0x01;    // hair
+  put32(0x34, 0x02684418); // eyes
+  put32(0x38, 0x26344614); // eyebrows
+  mii[0x3C] = 0x12, mii[0x3D] = 0x81;    // nose
+  mii[0x3E] = 0x68, mii[0x3F] = 0x17;    // mouth
+  mii[0x40] = 0x00, mii[0x41] = 0x0D;
+  mii[0x42] = 0x29, mii[0x44] = 0x52;    // beard, glasses
+  mii[0x46] = 0x50, mii[0x47] = 0x48;    // mole
+  // CRC-16/CCITT (0x1021, from 0) of the Mii and the 2 bytes after it, stored big-endian
+  uint16_t crc = 0;
+  for (size_t i = 0; i < 0x5E; ++i) {
+    crc ^= uint16_t(mii[i] << 8);
+    for (int b = 0; b < 8; ++b) crc = crc & 0x8000 ? uint16_t(crc << 1 ^ 0x1021) : uint16_t(crc << 1);
+  }
+  mii[0x5E] = uint8_t(crc >> 8), mii[0x5F] = uint8_t(crc);
+  return data;
+}
+} // namespace
+
 // the layouts are libctru's (SwkbdState, MiiSelectorReturn, errorConf)
 std::vector<uint8_t> Services::run_applet(Kernel& kernel, uint32_t applet, std::vector<uint8_t> config, uint32_t memory) {
   auto put32 = [&](std::vector<uint8_t>& b, size_t at, uint32_t v) {
@@ -886,36 +1001,11 @@ std::vector<uint8_t> Services::run_applet(Kernel& kernel, uint32_t applet, std::
     config[0x148] = uint8_t(text.size()), config[0x149] = 0;
     break;
   }
-  case 0x402: { // the Mii selector: a standard Mii chosen ("none chosen" sends titles back to their menu)
+  case 0x402: { // the Mii selector: the console owner's Mii chosen ("none chosen" sends titles back to their menu)
     std::vector<uint8_t> result(0x84);
     put32(result, 8, 0xFFFFFFFF); // not a guest
-    uint8_t* mii = result.data() + 0xC; // the 0x5C bytes of a Mii, as 3dbrew lays them out
-    mii[0x00] = 3;                      // version
-    mii[0x01] = 1;                      // copying allowed
-    mii[0x03] = 3 << 4;                 // made on a 3DS
-    const uint8_t system[8] = {0xD2, 0x85, 0xA3, 0xBE, 0x0A, 0xDB, 0xF8, 0xDA};
-    std::memcpy(mii + 0x04, system, 8);
-    put32(result, 0xC + 0x0C, 0x8A5B2C1Du); // a normal (not special) Mii
-    const uint8_t mac[6] = {0x40, 0xF4, 0x07, 0x00, 0x00, 0x01};
-    std::memcpy(mii + 0x10, mac, 6);
-    const char name[] = "Player";
-    for (size_t i = 0; i + 1 < sizeof name; ++i) mii[0x1A + i * 2] = uint8_t(name[i]), mii[0x48 + i * 2] = uint8_t(name[i]);
-    mii[0x2E] = 0x40, mii[0x2F] = 0x40;    // height, build
-    mii[0x32] = 0x21, mii[0x33] = 0x01;    // hair
-    put32(result, 0xC + 0x34, 0x02684418); // eyes
-    put32(result, 0xC + 0x38, 0x26344614); // eyebrows
-    mii[0x3C] = 0x12, mii[0x3D] = 0x81;    // nose
-    mii[0x3E] = 0x68, mii[0x3F] = 0x17;    // mouth
-    mii[0x40] = 0x00, mii[0x41] = 0x0D;
-    mii[0x42] = 0x29, mii[0x44] = 0x52;    // beard, glasses
-    mii[0x46] = 0x50, mii[0x47] = 0x48;    // mole
-    // CRC-16/CCITT (0x1021, from 0) of the Mii and the 2 bytes after it, stored big-endian
-    uint16_t crc = 0;
-    for (size_t i = 0; i < 0x5E; ++i) {
-      crc ^= uint16_t(mii[i] << 8);
-      for (int b = 0; b < 8; ++b) crc = crc & 0x8000 ? uint16_t(crc << 1 ^ 0x1021) : uint16_t(crc << 1);
-    }
-    result[0x6A] = uint8_t(crc >> 8), result[0x6B] = uint8_t(crc);
+    const std::vector<uint8_t> mii = owner_mii();
+    std::memcpy(result.data() + 0xC, mii.data(), mii.size());
     return result;
   }
   case 0x407: // the error display and the EULA: acknowledged
@@ -1174,10 +1264,10 @@ bool Services::section_in_rom(uint32_t kind, const char* name, HostFile& out) {
 // HID's shared memory, as the console's HID module fills it (3dbrew, "HID Shared Memory"):
 // the pad at 0x00 and the touch screen at 0xA8, each a ring of 8 entries the game reads
 // from the latest index; the tick at the head changes each time the index comes back to 0
-std::filesystem::path Services::save_root() const {
+std::filesystem::path Services::save_root(uint64_t id) const {
   const char* user = std::getenv("CTRN_USER_DIR");
   char name[17];
-  std::snprintf(name, sizeof name, "%016llX", static_cast<unsigned long long>(program_id));
+  std::snprintf(name, sizeof name, "%016llX", static_cast<unsigned long long>(id));
   return std::filesystem::path(user ? user : "user") / "savedata" / name;
 }
 

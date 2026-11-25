@@ -85,6 +85,7 @@ struct Thread : Object {
   Context ctx{};
   uint32_t vfp[32] = {}, fpscr = 0;
   int priority = 0;
+  int core = 0; // 0 the application's core, 1 the system core (its share of time is the APT's limit)
   uint32_t id = 0, index = 0, tls_slot = 0;
   std::condition_variable baton; // notified when it may run
   void* fiber = nullptr;         // with fibers: its stack and registers, switched to when it may run
@@ -161,6 +162,8 @@ public:
   uint32_t linear_base() const { return linear_base_; } // where FCRAM's start appears in the linear mapping
   // the guest code the running thread last entered, for diagnostics (read without the lock)
   uint32_t running_pc() const { return running_ ? running_->last_pc : 0; }
+  // the percentage of the system core the application's threads may have (APT SetAppCpuTimeLimit), with the lock
+  uint32_t core1_limit = 0;
 
 private:
   friend struct Callbacks;
@@ -172,6 +175,8 @@ private:
   // with the lock: wakes what can wake, then picks who runs
   void pass();
   Thread* pick();
+  bool core_busy(int core) const;
+  void share_cores(Thread& self);
   // with the lock: gives the core to whoever should have it, and waits
   // until this thread has it again (when it is still alive)
   void reschedule(Thread& self, std::unique_lock<std::mutex>& lock);
@@ -197,6 +202,10 @@ private:
   std::thread keeper_;
   std::vector<std::shared_ptr<Thread>> threads_;
   Thread* running_ = nullptr;
+  // the host runs one thread at a time: the core whose threads alone may run this slice (share_cores), -1 both
+  int slice_core_ = -1;
+  int64_t core1_share_ns_ = 0, core1_share_at_ = 0; // the system core's share left, and when it was counted
+  std::atomic<int> core1_threads_{0}; // living threads of the system core (read by running game threads)
   std::atomic<bool> preempt_{false}, stopped_{false}; // read by running game threads without the lock
   // Windows: the game's threads are fibers of the timekeeper's thread (CTRN_NO_FIBERS=1: a thread each, as
   // elsewhere). Handing the core over is then a switch of stacks, not a thread woken by the system (half of

@@ -72,7 +72,8 @@ private:
   struct HostFile;
   bool section_in_rom(uint32_t kind, const char* name, HostFile& out);
   // CTRN_USER_DIR/savedata/<title ID>: the game's save data, as Zakuro keeps it
-  std::filesystem::path save_root() const;
+  std::filesystem::path save_root() const { return save_root(program_id); }
+  std::filesystem::path save_root(uint64_t id) const;
   // CTRN_USER_DIR/extdata/{shared,game}/<id>: extra data, shared between titles (7) or a game's own (6)
   std::filesystem::path extdata_root(bool shared, uint64_t id) const;
   std::map<uint64_t, std::filesystem::path> archives_;
@@ -113,7 +114,7 @@ private:
   // answering as a player who confirms would; returns what the applet hands back
   std::vector<uint8_t> run_applet(Kernel& kernel, uint32_t applet, std::vector<uint8_t> config, uint32_t memory);
   std::shared_ptr<Event> apt_parameter_event_;
-  uint32_t apt_lock_ = 0, cpu_time_limit_ = 0;
+  uint32_t apt_lock_ = 0;
   bool has_parameter_ = false;
   Parameter parameter_;
   std::vector<uint8_t> capture_info_;
