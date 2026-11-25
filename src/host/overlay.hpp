@@ -11,7 +11,7 @@ struct Look {
   int anisotropy = 0; // 0 off, else samples
   int mipmaps = 0;
   int stereo = 0;     // pn_window_set_stereo
-  int scale = 1;      // pn_set_resolution_scale, 1 to 4
+  int scale = 1;      // pn_set_resolution_scale, 1 to 8 (with ssaa: 8 at most in all)
   int upscale = 1;    // pn_set_texture_upscale: 1, 2 or 4
   int ssaa = 1;       // 1 or 2: drawn at scale * ssaa, shown at scale (each pixel the average of 2x2)
 };

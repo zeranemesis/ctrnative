@@ -14,7 +14,7 @@ namespace {
 struct Row {
   const wchar_t* label;
   int count;
-  const wchar_t* values[5];
+  const wchar_t* values[8];
   const wchar_t* about;
 };
 const Row kRows[] = {
@@ -30,7 +30,7 @@ const Row kRows[] = {
    L"Moins de scintillement des textures au loin. Appliqué à la reprise : les textures sont rechargées."},
   {L"3D", 3, {L"Désactivé", L"Anaglyphe", L"Côte à côte"},
    L"L'écran du haut en relief, quand le jeu dessine les deux yeux : lunettes rouge et cyan, ou télévision 3D."},
-  {L"Échelle de rendu", 4, {L"1×", L"2×", L"3×", L"4×"},
+  {L"Échelle de rendu", 8, {L"1×", L"2×", L"3×", L"4×", L"5×", L"6×", L"7×", L"8×"},
    L"La résolution interne du rendu (1× : les pixels de la console). Appliquée à la reprise, après un court rechargement."},
   {L"Agrandir les textures", 3, {L"Désactivé", L"2×", L"4×"},
    L"Textures et interface agrandies en suivant leurs contours au lieu d'être étirées. Appliqué à la reprise."},

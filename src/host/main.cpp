@@ -414,7 +414,7 @@ int main(int argc, char** argv) {
     for (int n : {2, 4, 8, 16}) // the menu's steps
       if (anisotropy >= n) settings_look.anisotropy = n;
     settings_look.mipmaps = std::getenv("PN_MIPMAPS") != nullptr;
-    settings_look.scale = std::clamp(scale_env ? std::atoi(scale_env) : 1, 1, 4);
+    settings_look.scale = std::clamp(scale_env ? std::atoi(scale_env) : 1, 1, 8);
     settings_look.ssaa = ssaa;
     const int upscale = std::getenv("PN_TEXTURE_UPSCALE") ? std::atoi(std::getenv("PN_TEXTURE_UPSCALE")) : 1;
     settings_look.upscale = upscale >= 4 ? 4 : upscale >= 2 ? 2 : 1; // the menu's steps
