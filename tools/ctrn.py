@@ -168,6 +168,32 @@ def jump_table_hints(code, base):
     return sorted(found)
 
 
+def writes_pc(op):
+    """an ARM instruction that may write pc: a branch, bx/blx, ldm or ldr into pc, data processing into pc"""
+    return (op >> 25 & 7 == 5 or op & 0x0FFFFFD0 == 0x012FFF10 or (op >> 25 & 7 == 4 and op >> 20 & 1 and op >> 15 & 1)
+            or (op >> 26 & 3 == 1 and op >> 20 & 1 and op >> 12 & 0xF == 15) or (op >> 26 & 3 == 0 and op >> 12 & 0xF == 15))
+
+
+def cut_hints(recomp_dir):
+    """ARM code the translation left in the middle: an instruction that always runs and cannot branch, then the
+    dispatcher for the next address, where no function starts; reached, the game stops (no recompiled code).
+    3dsrecomp's discovery ends a function at a word a wrong Thumb guess loaded as its literal (OoT3D: 0x2C098C,
+    from a Thumb "ldr" at 0x2C06E0, and 0x32FE4C)"""
+    entries, cuts = set(), set()
+    for source in Path(recomp_dir).glob("code_*.c"):
+        op = None
+        for line in source.read_text(errors="replace").splitlines():
+            if m := re.match(r"(?:void f_|    case 0x)([0-9A-F]{8})", line):
+                entries.add(int(m.group(1), 16))
+            elif m := re.match(r"    /\* ([0-9A-F]{8}) ([0-9A-F]{8}) \*/", line):
+                at, op = int(m.group(1), 16), int(m.group(2), 16)
+            elif op is not None and op >> 28 == 0xE and not writes_pc(op) and (
+                    m := re.match(r"    target = 0x([0-9A-F]{8})u; \{ SYNC_OUT\(\); goto dispatch; \}", line)):
+                if int(m.group(1), 16) == at + 4:
+                    cuts.add(at + 4)
+    return sorted(cuts - entries)
+
+
 def romfs_files(f, rom_header, ncch):
     """(name, offset in the ROM, size) of each file of a decrypted ROM's RomFS (its IVFC level 3)"""
     ivfc = ncch + struct.unpack_from("<I", rom_header, 0x1B0)[0] * 0x200
@@ -887,8 +913,19 @@ def main():
             mod_args += ["--code", str(game / "mod-code.bin")]
         if code_mod and (mod_dir / "romfs").is_dir():
             mod_args += ["--romfs-dir", str(mod_dir / "romfs")]
-        subprocess.run([recomp, "generate", str(rom), str(game / "recomp"), "--hints", str(hints), *overrides, *modules,
-                        *mod_args], check=True)
+        generate = [recomp, "generate", str(rom), str(game / "recomp"), "--hints", str(hints), *overrides, *modules,
+                    *mod_args]
+        subprocess.run(generate, check=True)
+        # code the translation stopped in the middle of: its next instruction a function of its own, translated again
+        known = {int(word, 16) for word in hints.read_text().split()}
+        if cuts := [a for a in cut_hints(game / "recomp") if a not in known]:
+            print(f"[ctrn] {len(cuts)} places the translation left in the middle of code: hints, translating again",
+                  flush=True)
+            with hints.open("a") as f:
+                f.write("".join(f"{a:08X}\n" for a in cuts))
+            for old in [*(game / "recomp").glob("code_*.c"), *(game / "recomp" / "hand").glob("*.c")]:
+                old.unlink()
+            subprocess.run(generate, check=True)
         translated = time.monotonic()
         print(f"[ctrn] translated in {translated - start:.0f} s; compiling it (a few minutes the first time)", flush=True)
         subprocess.run([sys.executable, str(HERE / "build_module.py"), str(game / "recomp"), str(module),
