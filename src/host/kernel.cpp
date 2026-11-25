@@ -542,12 +542,18 @@ void Kernel::block(Thread& self, std::unique_lock<std::mutex>& lock) {
 void Kernel::advance_to(uint64_t ns, std::unique_lock<std::mutex>& lock) {
   target_ns_ = ns;
   wake_timekeeper_.notify_one();
-  reached_.wait(lock, [&] {
+  const bool reached = reached_.wait_for(lock, std::chrono::seconds(20), [&] {
     if (stopped_) return true;
     if (running_) return false;
     pass();
     return !pick() && vt_ns_ >= target_ns_;
   });
+  // a thread that never blocks holds virtual time still (nothing else runs): say where, rather than hang
+  if (!reached) {
+    std::fprintf(stderr, "[kernel] fixed step: no frame in 20 s, thread %u at %08x lr %08x still running\n",
+                 running_ ? running_->id : 0u, running_pc(), running_ ? running_->ctx.r[14] : 0u);
+    stop("fixed step stalled");
+  }
 }
 
 void Kernel::virtual_keeper(std::unique_lock<std::mutex>& lock) {
@@ -978,7 +984,9 @@ void Kernel::svc(Thread& self, uint32_t number) {
       const bool others = std::any_of(threads_.begin(), threads_.end(), [&](auto& t) {
         return t.get() != &self && (t->state == Thread::State::Ready || t->state == Thread::State::Running);
       });
-      if (!others) break;
+      // fixed step: nothing else moves time or the host's frame while a thread runs; a yield polling
+      // for them (OoT3D's 0x31ba84) would spin forever, so it waits its yield as when others are ready
+      if (!others && !virtual_) break;
       self.wake_at = now() + kYield;
     } else {
       self.wake_at = after_ns(now(), ns);
