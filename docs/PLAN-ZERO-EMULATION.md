@@ -134,7 +134,7 @@ Ordre : du plus réutilisable au plus isolé. Pour chaque jeu, d'abord jouable (
 | 6.2 | Pokémon Soleil, Ultra-Lune | `gfl2::gfx` (GFGL, façon Direct3D) | API de haut niveau : remplacer au niveau GFGL (création de ressources, états, `Draw`) plutôt que des aides ; 90 % de code commun entre les deux. Jamais testés après les correctifs. | grande |
 | 6.3 | Zelda OoT 3D, Majora's Mask 3D | Grezzo `gzw` (2 versions éloignées) | **MM3D d'abord : bug bloquant** après l'écran-titre (requête 0x6A4528 trouvée occupée → pointeur nul ; ordonnancement suspect). OoT tourne à 30 i/s. MM3D : transfert tuilé 2×2 fait sur le CPU (lent). | grande |
 | 6.4 | Smash 3DS | `lib` de Sora (`Renderer`, `Gsb*`, `Lumen`) + `h3d` | Jamais testé après les correctifs. Moteur unique : tout est propre au jeu. | très grande |
-| 6.5 | Super Mario 3D Land | `nw::gfx` ancienne (SDK 2011) | Jouable ; curseur et notices de `nngx` 2011 trouvés (24/11, ci-dessous) : 11 natives faites en natif, 78 % de mots en moins hors sauts. Reste : les listes enregistrées (sauts), 0x2C1, 0x1C8. | moyenne |
+| 6.5 | Super Mario 3D Land | `nw::gfx` ancienne (SDK 2011) | Jouable ; curseur et notices de `nngx` 2011 trouvés (24/11, ci-dessous) : 11 natives faites en natif, 78 % de mots en moins hors sauts. Reste : les listes enregistrées (sauts), 0x2C1, 0x1C8. 25/11 : listes et opérations exécutées comme opérations natives (§7), il reste 1,6 M de mots relus sur 1 500 images, ceux des particules. | moyenne |
 | 6.6 | Animal Crossing | ? | ROM chiffrée : il faut les clés pour la déchiffrer (fournies par l'utilisateur à partir de sa console). | — |
 
 **SM3DL, `nngx` de 2011 (2026-11-24).** Pas de `nngxAdd3DCommand` à la forme de 2012 (native 12) : le curseur
@@ -164,6 +164,15 @@ Quand un jeu ne laisse plus que des repères :
 4. **Retirer GSP comme file** : les transferts et remplissages deviennent des appels directs.
 
 Critère : `PN_REG_STATS` = 0 mot sur un parcours complet, et `pn_command_list` jamais appelé.
+
+**Fait pour SM3DL (2026-11-25), picanative ae72528 + 0e1a7eb, ctrnative 19a0d9c :**
+- **Opérations natives (début du 7.3) :** chaque opération d'une native est convertie une seule fois, à sa création, en opération de picanative (`pn_operation_create`/`run`/`destroy`). Les registres sans effet y deviennent des valeurs posées directement ; les uniformes flottants et les tables de lumière y sont déjà décodés. Seul ce qui agit (un dessin, un repère, le code d'un shader, un attribut) passe encore par `CommandProcessor::write`. `pn_run_program` n'est plus appelé. `PN_CHECK_OPS=1` compare chaque opération à son programme : aucun écart sur 1 500 images.
+- **Listes en opérations (7.1, sans l'aide de l'hôte) :** une liste atteinte par un saut, ou la liste de l'image elle-même, devient une opération quand elle revient au même endroit avec les mêmes commandes. La comparaison exclut les valeurs des repères (prises dans la liste à chaque passage) et les mots de bourrage de l'hôte. SM3DL réenregistre ses listes à chaque image et seuls les repères y changent : elles passent donc presque toutes. `PN_WALK_LISTS=1` les relit comme avant.
+- **`lookup_tables` :** plus aucune comparaison quand aucune table n'a été écrite depuis le dessin précédent (`State::table_writes`).
+- **Mesures (1 500 images, `PN_REG_STATS`) :** 5,19 M de mots relus avant, 1,63 M après ; 21,7 M de mots exécutés comme opérations, sans relecture. Il reste 1,53 M de mots, presque tous des 0x2C1, dans deux listes sautées (physiques 0x22de3a00 et 0x22e32200) que le jeu réécrit à chaque image avec des uniformes. D'après la trace, ces pages sont remplies sous 0x2e5adc / 0x2ec0b8 : le calcul des particules (émetteurs, générateur aléatoire 0x3039). Écrivain des mots 0x2C1 à identifier, puis une native pour le dessin des particules.
+- **Images :** 37 captures sur 37 identiques à l'ancien chemin (`PN_RUN_PROGRAMS=1 PN_WALK_LISTS=1`) et à la référence faite avant les changements ; `ab_natives` 70 sur 70 (5 400 images).
+- **Thor :** pas de gain de cadence mesurable (référence 134-135/126-130/67-68, nouveau 137/125-128/66, 2 passages chacun). Profil sur la même fenêtre : `command_list` inclusif passe de 23,0 % à 20,4 %, `lookup_tables` de 1,2 % à 0,4 %. Les 16 % et 10 % notés pour `run` et `run_program` étaient des temps inclusifs : surtout `Renderer::record` (le dessin lui-même), l'émulation propre ne fait qu'environ 3 %. Le fil GSP ne limite pas ce banc.
+- **Reste :** les uniformes des particules (natives) ; les listes dont les valeurs changent (aujourd'hui relues) ; puis 7.3 pour de bon : `draw::Config` construit une fois par opération plutôt qu'à chaque dessin depuis les registres (`Config::key` + `configure` + `vertex::decode` font environ 1 % sur la Thor).
 
 ## 8. Ce qui n'est pas graphique
 
