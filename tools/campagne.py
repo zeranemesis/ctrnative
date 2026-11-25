@@ -1,5 +1,5 @@
 """A campaign: tries a list of games one after the other and says where each stops.
-usage: python tools/campagne.py <list.txt> [--only name,name] [--frames 3600] [--run-limit 900] [--out DIR]
+usage: python tools/campagne.py <list.txt> [--only name,name] [--frames 3600] [--run-limit 900] [--out DIR] [--real-time]
 The list: one decrypted ROM path a line (# comments). For each game: ctrn.py --build-only (translation and module,
 skipped by ctrn.py when the cache has it), then ctrn.py headless, fixed step, A held, minimum settings, captures every
 600 frames into <out>/<short name>/, its own user directory. Results: <out>/resultats.md and resultats.json, one entry
@@ -110,7 +110,7 @@ def try_game(rom, args, env):
             entry["message"] = f"build killed after {BUILD_LIMIT} s"
         else:
             lines = [l for l in text.splitlines() if l.strip()]
-            entry["message"] = (last(r"^(.*(?:error|Error|failed|not a 3DS|encrypted).*)$", text) or
+            entry["message"] = (last(r"^(?!subprocess\.|Traceback|\s)(.*(?:error|Error|failed|not a 3DS|encrypted).*)$", text) or
                                 (lines[-1] if lines else f"exit code {code}"))[:300]
         if "not a 3DS ROM" in text or "encrypted" in text:
             stage = STAGES[0]
@@ -121,6 +121,8 @@ def try_game(rom, args, env):
                    CTRN_SHOT_EVERY="600", CTRN_SHOT_DIR=str(folder), CTRN_RATE_FRAMES="600",
                    CTRN_USER_DIR=str(folder / "user"), CTRN_SCALE="1", PN_TEXTURE_UPSCALE="1", PN_ANISOTROPY="0",
                    CTRN_SSAA="1")
+    if args.real_time:
+        del run_env["CTRN_FIXED_STEP"]
     log = folder / "run.log"
     code, seconds, text = run_logged(common, run_env, log, args.run_limit, REBUILD_ALLOWANCE)
     entry["run_s"], entry["log"] = round(seconds), str(log)
@@ -143,8 +145,10 @@ def try_game(rom, args, env):
         entry["stage"] = STAGES[1]
     elif rebuilt and "compiled in" not in rebuilt[-1]:
         entry["stage"] = STAGES[2]
-    elif why == "frame limit reached":
+    elif why == "frame limit reached" and shown:
         entry["stage"] = STAGES[5]
+    elif why == "frame limit reached":  # it ran, but never showed a picture
+        entry["stage"], why = STAGES[3], "frame limit reached with no picture ever shown"
     else:
         entry["stage"] = STAGES[4] if shown else STAGES[3]
     entry["message"] = why[:300]
@@ -172,6 +176,7 @@ def main():
     parser.add_argument("--frames", type=int, default=3600)
     parser.add_argument("--run-limit", type=int, default=900, help="wall-clock seconds for a run")
     parser.add_argument("--out", type=Path, default=ROOT / "essais" / "campagne")
+    parser.add_argument("--real-time", action="store_true", help="no CTRN_FIXED_STEP (to tell its stalls from the game's)")
     args = parser.parse_args()
     roms = [Path(l.strip()) for l in args.list.read_text(encoding="utf-8").splitlines()
             if l.strip() and not l.lstrip().startswith("#")]
