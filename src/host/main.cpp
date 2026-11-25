@@ -636,6 +636,7 @@ int main(int argc, char** argv) {
       services.vblank(kernel, frame_input);
       const auto screens = gsp.screens();
       if (window) pn_window_present(window, screens.data());
+      else if (look) pn_window_present(look, screens.data()); // no surface: only PN_INTERP's frames told apart
       // the game's frame rate: a new top-screen picture is a frame it finished
       if (screens[0].address != last_top && !shown)
         shown = true, std::printf("[host] first picture after %.2f s (frame %llu)\n",
@@ -715,6 +716,14 @@ int main(int argc, char** argv) {
     next += period;
     const auto now = std::chrono::steady_clock::now();
     if (next < now - period * 4) next = now; // far behind: no catching up in a burst
+    // PN_INTERP=4: the window presents between the refreshes too (120 a second: a game at 30 shown 4 times per
+    // picture, picanative draws those between), the same screens, the game held meanwhile (one renderer)
+    static const int between = window && std::getenv("PN_INTERP") ? std::atoi(std::getenv("PN_INTERP")) / 2 : 1;
+    for (int k = 1; k < between; ++k) {
+      std::this_thread::sleep_until(next - period + period * k / between);
+      auto lock = kernel.lock();
+      pn_window_present(window, gsp.screens().data());
+    }
     std::this_thread::sleep_until(next);
   }
   const std::string why = kernel.wait();
