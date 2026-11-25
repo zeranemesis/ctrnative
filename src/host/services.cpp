@@ -873,7 +873,10 @@ std::vector<uint8_t> Services::run_applet(Kernel& kernel, uint32_t applet, std::
     if (block && block->kind == Object::Kind::SharedMemory) {
       auto& shared = static_cast<SharedMemory&>(*block);
       if (uint8_t* to = kernel.memory().physical(shared.physical, shared.size))
-        for (size_t i = 0; i < text.size() && i * 2 + 2 < shared.size; ++i) to[i * 2] = uint8_t(text[i]), to[i * 2 + 1] = 0;
+        // the text ends with a 0, as the applet leaves it: titles read up to it (A Link Between Worlds showed
+        // "Playerous n", the rest of what the block held before)
+        for (size_t i = 0; i <= text.size() && i * 2 + 2 <= shared.size; ++i)
+          to[i * 2] = i < text.size() ? uint8_t(text[i]) : 0, to[i * 2 + 1] = 0;
     } else {
       text.clear();
     }
