@@ -72,7 +72,8 @@ private:
   struct HostFile;
   bool section_in_rom(uint32_t kind, const char* name, HostFile& out);
   // CTRN_USER_DIR/savedata/<title ID>: the game's save data, as Zakuro keeps it
-  std::filesystem::path save_root() const;
+  std::filesystem::path save_root() const { return save_root(program_id); }
+  std::filesystem::path save_root(uint64_t id) const;
   // CTRN_USER_DIR/extdata/{shared,game}/<id>: extra data, shared between titles (7) or a game's own (6)
   std::filesystem::path extdata_root(bool shared, uint64_t id) const;
   std::map<uint64_t, std::filesystem::path> archives_;

@@ -229,8 +229,23 @@ bool Services::handle(Kernel& kernel, Thread& thread, const std::string& service
         c[0] = header(command, 3, 0), c[1] = kOk, c[2] = uint32_t(handle), c[3] = uint32_t(handle >> 32);
         return true;
       }
-      if (c[1] == 4) { // the game's save data: a directory of the host, once formatted
-        const std::filesystem::path root = save_root();
+      // the save data: the game's own (4), or another title's by binary path {media, id}: 0x567890B2 with the
+      // whole title id, 0x567890B4 with its unique id (a title of the 00040000 kind)
+      if (c[1] == 4 || c[1] == 0x567890B2 || c[1] == 0x567890B4) {
+        uint64_t id = program_id;
+        if (c[1] != 4) {
+          std::printf("[host] fs: save data of another title, archive %08x path %08x %08x %08x\n", c[1], path[0], path[1], path[2]);
+          if (c[2] != 2 || c[3] != 12) {
+            c[0] = header(command, 1, 0), c[1] = 0xE0E046BE; // an invalid path
+            return true;
+          }
+          id = c[1] == 0x567890B4 ? 0x0004000000000000ull | uint64_t{path[1]} << 8 : path[1] | uint64_t{path[2]} << 32;
+          if (path[0] != 1 && path[0] != 2) { // neither the SD card nor a game card
+            c[0] = header(command, 1, 0), c[1] = 0xE0C046F8;
+            return true;
+          }
+        }
+        const std::filesystem::path root = save_root(id);
         std::error_code ignored;
         if (!std::filesystem::is_directory(root, ignored)) {
           c[0] = header(command, 1, 0), c[1] = 0xC8A04554; // not formatted: the game formats it
@@ -256,8 +271,10 @@ bool Services::handle(Kernel& kernel, Thread& thread, const std::string& service
       const std::filesystem::path root = extdata_root(c[1] == 7, path[1] | uint64_t{path[2]} << 32);
       std::error_code ignored;
       if (!std::filesystem::is_directory(root, ignored)) {
-        if (path[1] != 0xF000000B) { // never created on this console: "not formatted" (as Zakuro)
-          c[0] = header(command, 1, 0), c[1] = 0xC8A04554;
+        // never created on this console: a game's own is "not found" (Mario vs. Donkey Kong took "not formatted" for
+        // corrupted extra data and asked to replace it), shared extra data "not formatted"
+        if (path[1] != 0xF000000B) {
+          c[0] = header(command, 1, 0), c[1] = c[1] == 6 ? 0xC8A04478 : 0xC8A04554;
           return true;
         }
         // the play coins every console has: 42 coins, no steps, as a console that never walked
@@ -1183,10 +1200,10 @@ bool Services::section_in_rom(uint32_t kind, const char* name, HostFile& out) {
 // HID's shared memory, as the console's HID module fills it (3dbrew, "HID Shared Memory"):
 // the pad at 0x00 and the touch screen at 0xA8, each a ring of 8 entries the game reads
 // from the latest index; the tick at the head changes each time the index comes back to 0
-std::filesystem::path Services::save_root() const {
+std::filesystem::path Services::save_root(uint64_t id) const {
   const char* user = std::getenv("CTRN_USER_DIR");
   char name[17];
-  std::snprintf(name, sizeof name, "%016llX", static_cast<unsigned long long>(program_id));
+  std::snprintf(name, sizeof name, "%016llX", static_cast<unsigned long long>(id));
   return std::filesystem::path(user ? user : "user") / "savedata" / name;
 }
 
