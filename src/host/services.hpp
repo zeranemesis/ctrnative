@@ -95,9 +95,10 @@ private:
   uint64_t next_archive_ = 0x100000000ull;
   uint32_t next_file_ = 1;
   std::shared_ptr<Event> cecd_events_[2];
-  // StreetPass boxes: the file the last Open named (title, path type), kept under the user folder
+  // StreetPass: cecd's save data (<user>/cec, laid out as on the console) and what the last Open named
   std::filesystem::path cecd_file_;
-  std::filesystem::path cecd_path(uint32_t title, uint32_t type) const;
+  uint32_t cecd_title_ = 0, cecd_type_ = 0, cecd_flags_ = 0;
+  std::filesystem::path cecd_root() const;
 
   uint32_t notification_ = 0;
   // APT: the lock, the events, the parameter waiting for the title

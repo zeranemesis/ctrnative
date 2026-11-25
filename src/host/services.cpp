@@ -1226,62 +1226,304 @@ void Services::vblank(Kernel& kernel, const Input& input) {
   if (gyroscope_users_) kernel.signal(*hid_events_[3]);
 }
 
-std::filesystem::path Services::cecd_path(uint32_t title, uint32_t type) const {
-  const char* user = std::getenv("CTRN_USER_DIR");
-  char name[32];
-  std::snprintf(name, sizeof name, "%08X/%u.bin", title, type);
-  return std::filesystem::path(user ? user : "user") / "cec" / name;
+namespace cec {
+
+namespace fs = std::filesystem;
+// cecd's result codes: module CEC (66), summary "not found", level "status"; descriptions NoData and NotAuthorized
+constexpr uint32_t kNoData = 0xC8810BEF, kNotAuthorized = 0xC8810BEA;
+// path types (3dbrew, CECD Services): files 1-7 and 100+, folders 10-13
+enum : uint32_t {
+  kMboxList = 1, kMboxInfo = 2, kInboxInfo = 3, kOutboxInfo = 4, kOutboxIndex = 5, kInboxMessage = 6,
+  kOutboxMessage = 7, kRootDir = 10, kMboxDir = 11, kInboxDir = 12, kOutboxDir = 13, kMboxData = 100,
+};
+// the files' headers: box list "hh" (24 names of 16 bytes from 0x0C), box info "bb" (0x20, then the message
+// headers), outbox index "gg" (8, then the message ids); a message starts with its 0x70-byte header, id at 0x20
+constexpr uint32_t kListSize = 0x18C, kListBoxes = 24, kBoxInfoHeader = 0x20, kIndexHeader = 8,
+                   kMessageHeader = 0x70, kMessageId = 0x20;
+
+bool is_dir(uint32_t type) { return type >= kRootDir && type <= kOutboxDir; }
+
+std::string box_name(uint32_t title) {
+  char name[9];
+  std::snprintf(name, sizeof name, "%08x", title);
+  return name;
 }
 
-// cecd, StreetPass: this console never meets another, but a title's box (list, infos, icon, title...)
-// is kept as cecd keeps it on the console, so a title that writes it reads it back
+// a message's file name: "_" and its id in cecd's base64 (6 bits a letter, high bits first)
+std::string message_name(const std::vector<uint8_t>& id) {
+  static const char kLetters[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-";
+  std::string out = "_";
+  uint32_t bits = 0, held = 0;
+  for (uint8_t b : id) {
+    bits = bits << 8 | b, held += 8;
+    for (; held >= 6; held -= 6) out += kLetters[bits >> (held - 6) & 0x3F];
+  }
+  if (held) out += kLetters[bits << (6 - held) & 0x3F];
+  return out;
+}
+
+fs::path path_of(const fs::path& root, uint32_t title, uint32_t type, const std::vector<uint8_t>& id = {}) {
+  const fs::path box = root / "CEC" / box_name(title);
+  switch (type) {
+  case kMboxList: return root / "CEC" / "MBoxList____";
+  case kMboxInfo: return box / "MBoxInfo____";
+  case kInboxInfo: return box / "InBox___" / "BoxInfo_____";
+  case kOutboxInfo: return box / "OutBox__" / "BoxInfo_____";
+  case kOutboxIndex: return box / "OutBox__" / "OBIndex_____";
+  case kInboxMessage: return box / "InBox___" / message_name(id);
+  case kOutboxMessage: return box / "OutBox__" / message_name(id);
+  case kRootDir: return root / "CEC";
+  case kMboxDir: return box;
+  case kInboxDir: return box / "InBox___";
+  case kOutboxDir: return box / "OutBox__";
+  default: {
+    if (type < kMboxData || type > 999) return {};
+    char name[16];
+    std::snprintf(name, sizeof name, "MBoxData.%03u", type - kMboxData);
+    return box / name;
+  }
+  }
+}
+
+std::vector<uint8_t> load(const fs::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  return std::vector<uint8_t>(std::istreambuf_iterator<char>(in), {});
+}
+
+void save(const fs::path& path, const std::vector<uint8_t>& bytes) {
+  std::error_code e;
+  fs::create_directories(path.parent_path(), e);
+  std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+}
+
+uint32_t get32(const std::vector<uint8_t>& b, size_t at) {
+  uint32_t v = 0;
+  if (at + 4 <= b.size()) std::memcpy(&v, b.data() + at, 4);
+  return v;
+}
+void put32(std::vector<uint8_t>& b, size_t at, uint32_t v) {
+  if (b.size() < at + 4) b.resize(at + 4);
+  std::memcpy(b.data() + at, &v, 4);
+}
+void put16(std::vector<uint8_t>& b, size_t at, uint16_t v) {
+  if (b.size() < at + 2) b.resize(at + 2);
+  std::memcpy(b.data() + at, &v, 2);
+}
+
+// the messages waiting in a box's outbox (its files other than BoxInfo and OBIndex), at most 8
+std::vector<std::vector<uint8_t>> outbox_messages(const fs::path& root, uint32_t title) {
+  std::vector<std::vector<uint8_t>> out;
+  std::error_code e;
+  std::vector<fs::path> files;
+  for (const auto& entry : fs::directory_iterator(path_of(root, title, kOutboxDir), e))
+    if (entry.is_regular_file() && entry.path().filename().string().front() == '_') files.push_back(entry.path());
+  std::sort(files.begin(), files.end());
+  for (const auto& f : files)
+    if (out.size() < 8) out.push_back(load(f));
+  return out;
+}
+
+// what cecd makes of a box file a title writes with the "check" flag (and of the outbox index SetData gives):
+// the right magic, the sizes and counts it keeps itself, the box list with the title's box in it
+void check_and_update(const fs::path& root, uint32_t title, uint32_t type, std::vector<uint8_t>& data) {
+  switch (type) {
+  case kMboxList: {
+    if (data.size() < kListSize) data.resize(kListSize);
+    if (get32(data, 0) != 0x6868) std::fill(data.begin(), data.end(), 0), put16(data, 0, 0x6868);
+    put16(data, 4, 1); // version
+    uint16_t boxes = static_cast<uint16_t>(get32(data, 8));
+    std::vector<std::string> names;
+    if (title) {
+      names.push_back(box_name(title));
+    } else { // a list rebuilt from the boxes there are
+      boxes = 0;
+      std::error_code e;
+      for (const auto& entry : fs::directory_iterator(path_of(root, 0, kRootDir), e))
+        if (entry.is_directory()) names.push_back(entry.path().filename().string());
+    }
+    for (const std::string& name : names) {
+      bool there = false;
+      for (uint32_t i = 0; i < boxes && i < kListBoxes; ++i)
+        there |= std::strncmp(reinterpret_cast<const char*>(data.data() + 0x0C + i * 16), name.c_str(), 16) == 0;
+      if (there || boxes >= kListBoxes) continue;
+      std::memset(data.data() + 0x0C + boxes * 16, 0, 16);
+      std::memcpy(data.data() + 0x0C + boxes * 16, name.data(), std::min<size_t>(name.size(), 16));
+      ++boxes;
+    }
+    put16(data, 8, boxes);
+    break;
+  }
+  case kMboxInfo:
+    put16(data, 0, 0x6363);
+    break;
+  case kInboxInfo:
+  case kOutboxInfo: {
+    if (data.size() < kBoxInfoHeader) data.resize(kBoxInfoHeader);
+    put16(data, 0, 0x6262);
+    if (get32(data, 4) != data.size()) {
+      put32(data, 4, kBoxInfoHeader);
+      if (type == kOutboxInfo) put32(data, 0x14, 0);
+    }
+    if (!get32(data, 0x18)) put32(data, 0x18, get32(data, 0x10)); // the batch size: the box's message count
+    if (type == kOutboxInfo) { // the headers of the messages in the outbox, after its own
+      data.resize(kBoxInfoHeader);
+      uint32_t count = 0, box = 0;
+      for (const auto& message : outbox_messages(root, title)) {
+        if (message.size() < kMessageHeader) continue;
+        data.insert(data.end(), message.begin(), message.begin() + kMessageHeader);
+        ++count, box += static_cast<uint32_t>(message.size());
+      }
+      put32(data, 4, static_cast<uint32_t>(data.size())), put32(data, 0x14, count), put32(data, 0x0C, box);
+    }
+    break;
+  }
+  case kOutboxIndex: {
+    data.assign(kIndexHeader, 0);
+    put16(data, 0, 0x6767);
+    uint32_t count = 0;
+    for (const auto& message : outbox_messages(root, title))
+      if (message.size() >= kMessageId + 8) {
+        data.insert(data.end(), message.begin() + kMessageId, message.begin() + kMessageId + 8);
+        ++count;
+      }
+    put32(data, 4, count);
+    break;
+  }
+  default: break;
+  }
+}
+
+} // namespace cec
+
+std::filesystem::path Services::cecd_root() const {
+  const char* user = std::getenv("CTRN_USER_DIR");
+  return std::filesystem::path(user ? user : "user") / "cec";
+}
+
+// cecd, StreetPass: this console never meets another, but the boxes a title makes are kept as the system module
+// keeps them in its save data (3dbrew "CECD Services", "CECD Save"): the box list, each box's info, inbox and
+// outbox with their infos and index, the messages a title leaves to send. A title checks them back (SM3DL turns
+// StreetPass on only if its box is there as cecd would have made it).
 bool Services::cecd(Kernel& kernel, uint32_t* c) {
+  namespace fs = std::filesystem;
   const uint32_t command = c[0] >> 16;
   for (auto& event : cecd_events_)
     if (!event) event = std::make_shared<Event>();
-  // path types (3dbrew): 1 the box list, 2-5 a box's info, in/outbox infos and outbox index, 100+ its data;
-  // the folders (10-13) hold nothing to read, the messages (6, 7) are named by an id and none comes
-  const auto file_of = [&](uint32_t title, uint32_t type) {
-    return (type >= 1 && type <= 5) || type >= 100 ? cecd_path(title, type) : std::filesystem::path();
-  };
-  const auto load = [](const std::filesystem::path& path) {
-    std::ifstream in(path, std::ios::binary);
-    return std::vector<uint8_t>(std::istreambuf_iterator<char>(in), {});
-  };
-  const auto store = [&](const std::filesystem::path& path, uint32_t from, uint32_t size) {
-    if (path.empty()) return;
-    std::vector<uint8_t> bytes(size);
-    if (size) kernel.memory().read(from, bytes.data(), size);
-    std::error_code e;
-    std::filesystem::create_directories(path.parent_path(), e);
-    std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(bytes.data()), size);
+  const fs::path root = cecd_root();
+  std::error_code e;
+  // the save data as a console has it from the factory: the folder and an empty box list
+  if (const fs::path list = cec::path_of(root, 0, cec::kMboxList); !fs::exists(list, e)) {
+    std::vector<uint8_t> empty(cec::kListSize, 0);
+    cec::put16(empty, 0, 0x6868), cec::put16(empty, 4, 1);
+    cec::save(list, empty);
+  }
+  const auto bytes_at = [&](uint32_t address, uint32_t size) {
+    std::vector<uint8_t> v(size);
+    if (size) kernel.memory().read(address, v.data(), size);
+    return v;
   };
   const auto give = [&](const std::vector<uint8_t>& bytes, uint32_t to, uint32_t size) {
     const uint32_t n = std::min<uint32_t>(size, static_cast<uint32_t>(bytes.size()));
     if (n) kernel.memory().write(to, bytes.data(), n);
     return n;
   };
+  // a request's buffers, told apart by their sizes (descriptor: size << 4 | access bits), from word `from` on
+  const auto buffer_of_size = [&](uint32_t from, uint32_t words, uint32_t size) -> uint32_t {
+    for (uint32_t i = from; i + 1 < from + words; i += 2)
+      if ((c[i] >> 4) == size) return c[i + 1];
+    return 0;
+  };
+  const auto fail = [&](uint32_t code, std::initializer_list<uint32_t> values = {}) {
+    reply(c, command, values);
+    c[1] = code;
+  };
+  // writes what a title gives to the file the last Open named, as cecd does: checked first when asked
+  const auto write_file = [&](std::vector<uint8_t> data, uint32_t flags) {
+    if (cecd_file_.empty() || cec::is_dir(cecd_type_)) return fail(cec::kNotAuthorized);
+    if (flags & 0x10) cec::check_and_update(root, cecd_title_, cecd_type_, data);
+    cec::save(cecd_file_, data);
+    reply(c, command);
+  };
+  const auto open = [&](uint32_t title, uint32_t type, uint32_t flags) {
+    cecd_title_ = title, cecd_type_ = type, cecd_flags_ = flags;
+    cecd_file_ = cec::path_of(root, title, type);
+  };
   switch (command) {
-  case 0x0001: // Open(title, type, flags): the file's size
-    cecd_file_ = file_of(c[1], c[2]);
-    reply(c, command, {static_cast<uint32_t>(cecd_file_.empty() ? 0 : load(cecd_file_).size())});
-    return true;
-  case 0x0002: { // Read(size, buffer)
-    const uint32_t n = cecd_file_.empty() ? 0 : give(load(cecd_file_), c[3], c[1]);
-    reply(c, command, {n});
+  case 0x0001: { // Open(title, type, flags; pid): the file's size, or a folder's entries
+    open(c[1], c[2], c[3]);
+    if (cecd_file_.empty()) return fail(cec::kNoData, {0}), true;
+    if (cec::is_dir(cecd_type_)) {
+      // flags (3dbrew): 2 read, 4 write, 8 create, 0x10 check
+      if (!fs::is_directory(cecd_file_, e)) {
+        if (!(cecd_flags_ & 8)) return fail(cec::kNoData, {0}), true;
+        fs::create_directories(cecd_file_, e);
+      }
+      uint32_t entries = 0;
+      for (auto it = fs::directory_iterator(cecd_file_, e); it != fs::directory_iterator() && entries < 32; ++it) ++entries;
+      reply(c, command, {entries});
+      return true;
+    }
+    if (!fs::exists(cecd_file_, e)) cec::save(cecd_file_, {}); // a file is made as it is opened
+    if (cecd_type_ == cec::kMboxData + 50) { // the program id: cecd writes the title's own
+      std::vector<uint8_t> id(8, 0);
+      cec::put32(id, 0, program_id), cec::put32(id, 4, static_cast<uint32_t>(program_id >> 32));
+      cec::save(cecd_file_, id);
+    }
+    reply(c, command, {static_cast<uint32_t>(fs::file_size(cecd_file_, e))});
     return true;
   }
-  case 0x0005: store(cecd_file_, c[3], c[1]), reply(c, command); return true; // Write(size, buffer)
-  case 0x0008: { // Delete(title, type, ...)
-    std::error_code e;
-    if (const auto path = file_of(c[1], c[2]); !path.empty()) std::filesystem::remove(path, e);
+  case 0x0002: // Read(size; buffer): the size read
+    if (cecd_file_.empty() || cec::is_dir(cecd_type_)) return fail(cec::kNotAuthorized, {0}), true;
+    reply(c, command, {give(cec::load(cecd_file_), c[3], c[1])});
+    return true;
+  case 0x0003: // ReadMessage(title, outbox, id size, size; id, buffer)
+  case 0x0004: { // ReadMessageWithHMAC(...; id, key, buffer)
+    const std::vector<uint8_t> id = bytes_at(buffer_of_size(5, command == 3 ? 4 : 6, c[3]), c[3]);
+    const fs::path path = cec::path_of(root, c[1], c[2] ? cec::kOutboxMessage : cec::kInboxMessage, id);
+    if (!fs::exists(path, e)) return fail(cec::kNoData, {0}), true;
+    reply(c, command, {give(cec::load(path), buffer_of_size(5, command == 3 ? 4 : 6, c[4]), c[4])});
+    return true;
+  }
+  case 0x0005: write_file(bytes_at(c[3], c[1]), cecd_flags_); return true; // Write(size; buffer)
+  case 0x0006: // WriteMessage(title, outbox, id size, size; buffer, id)
+  case 0x0007: { // WriteMessageWithHMAC(...; buffer, key, id)
+    // shortcut: the HMAC-SHA256 cecd puts after the body is not computed (no SHA-256 here); only another console
+    // checks it, and none is ever met
+    const uint32_t words = command == 6 ? 4 : 6;
+    const std::vector<uint8_t> message = bytes_at(buffer_of_size(5, words, c[4]), c[4]);
+    const std::vector<uint8_t> id = bytes_at(buffer_of_size(5, words, c[3]), c[3]);
+    cec::save(cec::path_of(root, c[1], c[2] ? cec::kOutboxMessage : cec::kInboxMessage, id), message);
     reply(c, command);
     return true;
   }
-  case 0x0011: // OpenAndWrite(size, title, type, flags, pid, buffer)
-    cecd_file_ = file_of(c[2], c[3]);
-    store(cecd_file_, c[8], c[1]), reply(c, command);
+  case 0x0008: { // Delete(title, type, outbox, id size; id)
+    const uint32_t type = c[2];
+    fs::path path = cec::path_of(root, c[1], type);
+    if ((type == cec::kInboxMessage || type == cec::kOutboxMessage) && c[4])
+      path = cec::path_of(root, c[1], c[3] ? cec::kOutboxMessage : cec::kInboxMessage, bytes_at(c[6], c[4]));
+    if (path.empty()) return fail(cec::kNoData), true;
+    if (cec::is_dir(type)) fs::remove_all(path, e);
+    else fs::remove(path, e);
+    reply(c, command);
     return true;
+  }
+  case 0x0009: // SetData(title, size, option; buffer): option 2 is the outbox index
+    if (c[3] == 2 && c[2]) {
+      std::vector<uint8_t> data = bytes_at(c[5], c[2]);
+      cec::check_and_update(root, c[1], cec::kOutboxIndex, data);
+      cec::save(cec::path_of(root, c[1], cec::kOutboxIndex), data);
+    }
+    reply(c, command);
+    return true;
+  case 0x000A: { // ReadData(size, type, ..., out at c[7]): the system's StreetPass settings, as a console sets them
+    // 1: the EULA version (cfg's block 0xD0000), 2: EULA agreed, 3: no parental control. A title reading
+    // "not agreed" refuses to turn StreetPass on
+    const uint32_t size = c[1], type = c[2], out = c[7];
+    const uint8_t data[2] = {static_cast<uint8_t>(type == 1 || type == 2), static_cast<uint8_t>(type == 1)};
+    if (out && size) kernel.memory().write(out, data, size < 2 ? size : 2);
+    reply(c, command);
+    return true;
+  }
   case 0x000B: // Start / Stop: a title waits for the state change
   case 0x000C:
     cecd_state_ = command == 0x000B ? 2 : 1;
@@ -1295,24 +1537,20 @@ bool Services::cecd(Kernel& kernel, uint32_t* c) {
     c[0] = header(command, 1, 2), c[1] = kOk, c[2] = 0, c[3] = handle;
     return true;
   }
-  case 0x0012: { // OpenAndRead(size, title, type, flags, pid, buffer): the size read
-    cecd_file_ = file_of(c[2], c[3]);
-    const uint32_t n = cecd_file_.empty() ? 0 : give(load(cecd_file_), c[8], c[1]);
-    reply(c, command, {n});
+  case 0x0011: // OpenAndWrite(size, title, type, flags; pid, buffer)
+    open(c[2], c[3], c[4]);
+    if (!cecd_file_.empty() && !cec::is_dir(cecd_type_)) write_file(bytes_at(c[8], c[1]), c[4]);
+    else fail(cec::kNotAuthorized);
     return true;
-  }
-  case 0x000A: { // ReadData(size, type, ..., out at c[7]): the system's StreetPass settings, as a console sets them
-    // 1: the EULA version (cfg's block 0xD0000), 2: EULA agreed, 3: no parental control. A title reading
-    // "not agreed" refuses to turn StreetPass on (SM3DL: "StreetPass n'a pas été activé" after Yes)
-    const uint32_t size = c[1], type = c[2], out = c[7];
-    const uint8_t data[2] = {static_cast<uint8_t>(type == 1 || type == 2), static_cast<uint8_t>(type == 1)};
-    if (out && size) kernel.memory().write(out, data, size < 2 ? size : 2);
-    reply(c, command);
+  case 0x0012: // OpenAndRead(size, title, type, flags; pid, buffer): the size read
+    open(c[2], c[3], c[4]);
+    if (cecd_file_.empty() || cec::is_dir(cecd_type_)) return fail(cec::kNotAuthorized, {0}), true;
+    if (!fs::exists(cecd_file_, e)) return fail(cec::kNoData, {0}), true;
+    reply(c, command, {give(cec::load(cecd_file_), c[8], c[1])});
     return true;
-  }
   default:
-    // the rest of StreetPass (opening boxes, writing messages...) has nothing to
-    // do on a console that meets no other: success, outputs zeroed (as Zakuro)
+    // the rest (the info buffer, the daemon's state for the system) has nothing to give on a console that meets
+    // no other: success, outputs zeroed
     reply(c, command);
     for (int i = 2; i < 8; ++i) c[i] = 0;
     return true;
