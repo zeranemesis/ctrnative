@@ -13,6 +13,7 @@ struct Look {
   int stereo = 0;     // pn_window_set_stereo
   int scale = 1;      // pn_set_resolution_scale, 1 to 4
   int upscale = 1;    // pn_set_texture_upscale: 1, 2 or 4
+  int ssaa = 1;       // 1 or 2: drawn at scale * ssaa, shown at scale (each pixel the average of 2x2)
 };
 
 // true when F1 was just pressed over the game's window (Windows; false elsewhere)

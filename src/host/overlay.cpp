@@ -33,7 +33,9 @@ const Row kRows[] = {
   {L"Échelle de rendu", 4, {L"1×", L"2×", L"3×", L"4×"},
    L"La résolution interne du rendu (1× : les pixels de la console). Appliquée à la reprise, après un court rechargement."},
   {L"Agrandir les textures", 3, {L"Désactivé", L"2×", L"4×"},
-   L"Textures et interface agrandies avec un lissage net au lieu d'être étirées. Appliqué à la reprise."},
+   L"Textures et interface agrandies en suivant leurs contours au lieu d'être étirées. Appliqué à la reprise."},
+  {L"Suréchantillonnage", 2, {L"Désactivé", L"2×"},
+   L"Le rendu fait deux fois plus fin puis réduit : bords des objets 3D lissés. Coûteux pour la carte graphique."},
 };
 constexpr int kCount = sizeof kRows / sizeof kRows[0];
 constexpr int kAniso[5] = {0, 2, 4, 8, 16};
@@ -43,6 +45,7 @@ int get(const Look& l, int row) {
   if (row <= 4) return l.effects >> (row - 1) & 1; // PN_EFFECT_FXAA, SHARPEN, LCD_COLORS, SCANLINES: bits 0-3
   if (row == 5) return int(std::find(kAniso, kAniso + 5, l.anisotropy) - kAniso) % 5;
   if (row == 9) return l.upscale >= 4 ? 2 : l.upscale >= 2 ? 1 : 0;
+  if (row == 10) return l.ssaa - 1;
   return row == 6 ? l.mipmaps : row == 7 ? l.stereo : l.scale - 1;
 }
 void set(Look& l, int row, int v) {
@@ -52,6 +55,7 @@ void set(Look& l, int row, int v) {
   else if (row == 6) l.mipmaps = v;
   else if (row == 7) l.stereo = v;
   else if (row == 9) l.upscale = v == 2 ? 4 : v + 1;
+  else if (row == 10) l.ssaa = v + 1;
   else l.scale = v + 1;
 }
 
@@ -114,7 +118,7 @@ void paint(HWND w, HDC out) {
   const int m = int(10 * u);
   say(title, RGB(240, 243, 246), px + m, py + int(6 * u), px + pw - m, py + int(26 * u), L"Réglages  ·  jeu en pause",
       DT_SINGLELINE | DT_VCENTER);
-  g.row_top = py + 30 * u, g.row_h = 17 * u;
+  g.row_top = py + 30 * u, g.row_h = 15.5f * u;
   for (int i = 0; i < kCount; ++i) {
     const int y = int(g.row_top + i * g.row_h), h = int(g.row_h) - 1;
     const bool on = i == g.selected;

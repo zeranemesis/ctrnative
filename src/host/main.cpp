@@ -380,7 +380,9 @@ int main(int argc, char** argv) {
   }
   // the internal resolution: CTRN_SCALE times the console's (1 by default, the console's pixels: an improvement is an option)
   const char* scale_env = std::getenv("CTRN_SCALE");
-  pn_set_resolution_scale(engine, scale_env ? static_cast<uint32_t>(std::atoi(scale_env)) : 1);
+  // CTRN_SSAA=2: drawn at twice that, shown at that (the window's filter averages each 2x2): 3D edges smoothed
+  const int ssaa = std::getenv("CTRN_SSAA") && std::atoi(std::getenv("CTRN_SSAA")) >= 2 ? 2 : 1;
+  pn_set_resolution_scale(engine, static_cast<uint32_t>((scale_env ? std::atoi(scale_env) : 1) * ssaa));
   const bool headless = std::getenv("CTRN_HEADLESS") != nullptr;
   pn_window* window = headless ? nullptr : pn_window_open(engine, title.c_str(), 2, message, sizeof message);
   if (!headless && !window) {
@@ -411,6 +413,7 @@ int main(int argc, char** argv) {
       if (anisotropy >= n) settings_look.anisotropy = n;
     settings_look.mipmaps = std::getenv("PN_MIPMAPS") != nullptr;
     settings_look.scale = std::clamp(scale_env ? std::atoi(scale_env) : 1, 1, 4);
+    settings_look.ssaa = ssaa;
     const int upscale = std::getenv("PN_TEXTURE_UPSCALE") ? std::atoi(std::getenv("PN_TEXTURE_UPSCALE")) : 1;
     settings_look.upscale = upscale >= 4 ? 4 : upscale >= 2 ? 2 : 1; // the menu's steps
   }
@@ -420,7 +423,7 @@ int main(int argc, char** argv) {
                   pn_window_set_stereo(target, l.stereo);
     pn_set_texture_options(engine, l.anisotropy, l.mipmaps);
     pn_set_texture_upscale(engine, l.upscale);
-    pn_set_resolution_scale(engine, static_cast<uint32_t>(l.scale)); // during a game: a short reload
+    pn_set_resolution_scale(engine, static_cast<uint32_t>(l.scale * l.ssaa)); // during a game: a short reload
     // the window at that scale too: a 3x picture shrunk into the 2x window it opened as looked like no change
     static int sized = 0;
     if (window && l.scale != sized) pn_window_set_size_scale(window, static_cast<uint32_t>(sized = l.scale));
