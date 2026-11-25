@@ -87,6 +87,7 @@ struct Thread : Object {
   int priority = 0;
   uint32_t id = 0, index = 0, tls_slot = 0;
   std::condition_variable baton; // notified when it may run
+  void* fiber = nullptr;         // with fibers: its stack and registers, switched to when it may run
   // a wait
   std::vector<std::shared_ptr<Object>> waiting;
   bool wait_all = false;
@@ -196,6 +197,20 @@ private:
   std::vector<std::shared_ptr<Thread>> threads_;
   Thread* running_ = nullptr;
   std::atomic<bool> preempt_{false}, stopped_{false}; // read by running game threads without the lock
+  // Windows: the game's threads are fibers of the timekeeper's thread (CTRN_NO_FIBERS=1: a thread each, as
+  // elsewhere). Handing the core over is then a switch of stacks, not a thread woken by the system (half of
+  // the PC's time went there). Every switch is made with the lock held, and each fiber resumes holding it.
+  bool fibers_ = false;
+  void* keeper_fiber_ = nullptr;
+  std::vector<void*> dead_fibers_;          // ended threads' stacks, freed by the timekeeper
+  std::atomic<bool> poked_{false};          // the host changed something a waiting thread may be woken by
+  Clock::time_point check_at_{};            // real time: when the running fiber next looks for a more urgent one
+  void wait_for_core(Thread& self, std::unique_lock<std::mutex>& lock);
+  void run_fiber(Thread* next);
+  void look_ahead();
+public:
+  void leave_fiber(Thread& self);
+private:
   std::string why_;
   std::map<uint32_t, std::shared_ptr<Object>> handles_;
   uint32_t next_handle_ = 0x10000, next_thread_id_ = 0;

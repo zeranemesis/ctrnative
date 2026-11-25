@@ -373,8 +373,10 @@ int main(int argc, char** argv) {
   const std::string translated = (std::filesystem::path(argv[1]).parent_path() / "shaders.pnvs").string();
   if (!pn_load_shaders(engine, translated.c_str(), message, sizeof message))
     std::printf("[host] no shaders translated ahead (%s: %s)\n", translated.c_str(), message);
-  // the GPU pipelines of the game's earlier runs, made again while it starts (CTRN_NO_WARM=1: not)
-  if (!std::getenv("CTRN_NO_WARM")) {
+  // CTRN_WARM=1: the GPU pipelines of the game's earlier runs made again as it goes. Off: one made when the game
+  // first needs it takes 2 ms from Dawn's disk cache (its draws wait for it), while the thousands of earlier runs
+  // made ahead held Dawn's lock against the game (SM3DL on PC: 3426 kept, 168 used; 5 images a second, 30 without)
+  if (std::getenv("CTRN_WARM")) {
     const std::string recipes = (std::filesystem::path(argv[1]).parent_path() / "pipelines.pnpl").string();
     std::printf("[host] %u GPU pipelines of earlier runs made again ahead\n", pn_warm_pipelines(engine, recipes.c_str()));
   }

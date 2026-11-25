@@ -116,6 +116,9 @@ Kernel& Callbacks::kernel(Context*) { return *the_kernel; }
 
 Kernel::Kernel(Memory& memory, const Module& module) : memory_(memory), module_(module) {
   the_kernel = this;
+#if defined(_WIN32)
+  fibers_ = std::getenv("CTRN_NO_FIBERS") == nullptr;
+#endif
   host_ = Host{Callbacks::interpret, Callbacks::lookup, Callbacks::svc};
 }
 
@@ -253,6 +256,15 @@ std::shared_ptr<Thread> Kernel::create_thread(uint32_t entry, uint32_t stack, ui
   c.fastmem = memory_.fastmem();
   map_tls(*thread);
   threads_.push_back(thread);
+#if defined(_WIN32)
+  if (fibers_) {
+    thread->fiber = CreateFiberEx(64u << 10, 16u << 20, FIBER_FLAG_FLOAT_SWITCH, [](void* p) {
+      the_kernel->thread_main(static_cast<Thread*>(p));
+      the_kernel->leave_fiber(*static_cast<Thread*>(p)); // a fiber's body never returns (it would end the thread)
+    }, thread.get());
+    return thread;
+  }
+#endif
   start_host_thread([](void* p) { the_kernel->thread_main(static_cast<Thread*>(p)); }, thread.get());
   return thread;
 }
@@ -395,6 +407,10 @@ void Kernel::acquire(Object& object, Thread& waiter) {
 }
 
 void Kernel::pass() {
+#if defined(_WIN32)
+  for (void* f : dead_fibers_) DeleteFiber(f); // left for good (leave_fiber): never the one running this
+  dead_fibers_.clear();
+#endif
   const auto now = this->now();
   // in thread-table order, as Zakuro: it decides who gets a contended object
   for (auto& t : threads_) {
@@ -475,9 +491,45 @@ void Kernel::reschedule(Thread& self, std::unique_lock<std::mutex>& lock) {
   if (self.state == Thread::State::Running) self.state = Thread::State::Ready;
   hand_to(next);
   if (self.state == Thread::State::Dead) return;
-  self.baton.wait(lock, [&] { return running_ == &self || stopped_; });
+  wait_for_core(self, lock);
   self.ctx.exclusive = 0; // another thread ran: the exclusive monitor is lost
   self.running_since = Clock::now();
+}
+
+// the core handed to another (hand_to): back when it is this thread's again
+void Kernel::wait_for_core(Thread& self, std::unique_lock<std::mutex>& lock) {
+  if (!fibers_) {
+    self.baton.wait(lock, [&] { return running_ == &self || stopped_; });
+    return;
+  }
+  run_fiber(stopped_ ? nullptr : running_);
+  look_ahead();
+}
+
+// with the lock: the stack of that thread, or the timekeeper's (nobody can run, or the run stopped)
+void Kernel::run_fiber(Thread* next) {
+#if defined(_WIN32)
+  SwitchToFiber(next ? next->fiber : keeper_fiber_);
+#else
+  (void)next;
+#endif
+}
+
+// a fiber's end (its thread ended, or the run stopped): its stack left for good, for the timekeeper to free
+void Kernel::leave_fiber(Thread& self) {
+  mutex_.lock();
+  if (self.state == Thread::State::Dead) dead_fibers_.push_back(self.fiber);
+  for (;;) run_fiber(stopped_ || running_ == &self ? nullptr : running_);
+}
+
+// real time, with the lock: when the running fiber next looks whether a more urgent thread woke (a wait's
+// deadline; 2 ms at most, as the timekeeper's own period was). Nobody else watches the clock while it runs
+void Kernel::look_ahead() {
+  check_at_ = Clock::now() + std::chrono::milliseconds(2);
+  for (auto& t : threads_)
+    if (t->state == Thread::State::Sleeping || t->state == Thread::State::WaitSync ||
+        t->state == Thread::State::WaitArbiter)
+      check_at_ = std::min(check_at_, t->wake_at);
 }
 
 void Kernel::block(Thread& self, std::unique_lock<std::mutex>& lock) {
@@ -506,6 +558,10 @@ void Kernel::virtual_keeper(std::unique_lock<std::mutex>& lock) {
     if (!running_) {
       if (Thread* next = pick()) {
         hand_to(next);
+        if (fibers_) {
+          run_fiber(next); // back when no thread can run
+          continue;
+        }
       } else {
         auto earliest = Clock::time_point::max();
         for (auto& t : threads_)
@@ -528,12 +584,20 @@ void Kernel::virtual_keeper(std::unique_lock<std::mutex>& lock) {
 }
 
 void Kernel::timekeeper() {
+#if defined(_WIN32)
+  if (fibers_) keeper_fiber_ = ConvertThreadToFiberEx(nullptr, FIBER_FLAG_FLOAT_SWITCH), profiler::enroll("game");
+#endif
   auto lock = this->lock();
   if (virtual_) return virtual_keeper(lock);
   while (!stopped_) {
     pass();
     if (!running_) {
-      hand_to(pick());
+      Thread* next = pick();
+      hand_to(next);
+      if (fibers_ && next) {
+        run_fiber(next); // back when no thread can run
+        continue;
+      }
     } else {
       // a higher priority woke (a timeout, a host signal): the running thread
       // gives way at its next budget check; so does one starving the others
@@ -575,7 +639,11 @@ void Kernel::timekeeper() {
 }
 
 void Kernel::thread_main(Thread* self) {
-  {
+  if (fibers_) { // switched to with the lock held, as every fiber is
+    look_ahead();
+    self->running_since = Clock::now();
+    mutex_.unlock();
+  } else {
     auto lock = this->lock();
     self->baton.wait(lock, [&] { return running_ == self || stopped_; });
     self->running_since = Clock::now();
@@ -615,7 +683,7 @@ void Kernel::thread_main(Thread* self) {
     c.budget = kBudget;
     self->last_pc = pc;
     code(&c);
-    if (c.exit == EXIT_BUDGET && preempt_) {
+    if (c.exit == EXIT_BUDGET && (preempt_ || (fibers_ && !virtual_ && (poked_ || Clock::now() >= check_at_)))) {
       auto lock = this->lock();
       give_way(*self, lock);
     }
@@ -625,6 +693,12 @@ void Kernel::thread_main(Thread* self) {
 // a budget exit the timekeeper asked for (preempt_): also reached from inside
 // decompiled code, through svc 0xFF (Port/bridge/bridge.cpp), as each game thread has its own stack
 void Kernel::give_way(Thread& self, std::unique_lock<std::mutex>& lock) {
+  // fibers, real time: the timekeeper cannot look while this fiber has its thread; it looks itself
+  if (fibers_ && !virtual_ && (poked_.exchange(false) || Clock::now() >= check_at_)) {
+    pass();
+    look_ahead();
+    if (pick() != &self) preempt_ = true;
+  }
   if (!preempt_) return;
   Thread* next = pick();
   if (next != &self) return reschedule(self, lock);
@@ -647,7 +721,7 @@ void Kernel::give_way(Thread& self, std::unique_lock<std::mutex>& lock) {
   }
   self.state = Thread::State::Ready;
   hand_to(other);
-  self.baton.wait(lock, [&] { return running_ == &self || stopped_; });
+  wait_for_core(self, lock);
   self.ctx.exclusive = 0;
   self.running_since = Clock::now();
 }
@@ -682,6 +756,7 @@ void Kernel::signal(Event& event, bool by_game) {
   event.signaled = true;
   // by a game thread: its reschedule hands the core over; with a game thread running in fixed step, the
   // timekeeper has nothing to do until none can
+  if (!by_game) poked_ = true;
   if (!by_game && !(virtual_ && running_)) wake_timekeeper_.notify_one();
 }
 
@@ -742,12 +817,16 @@ void Kernel::start() {
   if (const char* e = std::getenv("CTRN_WAIT_STATS"))
     std::thread([this, period = std::max(1.0, std::atof(e))] { sample_waits(period); }).detach();
   keeper_ = std::thread([this] { timekeeper(); });
+  if (fibers_) return; // the timekeeper's first look hands the core over
   auto lock = this->lock();
   pass();
   hand_to(pick());
 }
 
-void Kernel::wake() { wake_timekeeper_.notify_one(); }
+void Kernel::wake() {
+  poked_ = true;
+  wake_timekeeper_.notify_one();
+}
 
 std::string Kernel::wait() {
   {
