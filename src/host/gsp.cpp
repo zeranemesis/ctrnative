@@ -128,6 +128,15 @@ struct Timed {
   std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
   ~Timed() { total += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(); }
 };
+struct TimedEngine {
+  Gsp& gsp;
+  std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+  ~TimedEngine() {
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    gsp.engine_seconds += seconds, gsp.engine_longest = std::max(gsp.engine_longest, seconds);
+    gsp.engine_long += seconds > 0.008;
+  }
+};
 } // namespace
 
 void Gsp::run_ring() {
@@ -194,7 +203,8 @@ void Gsp::run_ring() {
 
 
 void Gsp::vblank() {
-  Timed timed{engine_seconds}, refresh{kind_seconds[4]};
+  TimedEngine timed{*this};
+  Timed refresh{kind_seconds[4]};
   apply_framebuffer_updates();
   has_waiting_ = {};
   if (held_) {
@@ -208,7 +218,7 @@ void Gsp::vblank() {
 
 bool Gsp::handle(Thread& thread, uint32_t* c) {
   (void)thread;
-  Timed timed{engine_seconds};
+  TimedEngine timed{*this};
   Memory& m = kernel_.memory();
   const uint32_t id = c[0] >> 16;
   auto reply = [&](uint32_t words = 0, uint32_t value = 0) {

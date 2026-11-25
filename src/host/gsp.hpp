@@ -25,6 +25,9 @@ public:
   void vblank();
   // seconds spent in the GPU's requests and refreshes (picanative's work, with the kernel's lock)
   double engine_seconds = 0;
+  // the longest of them and how many took over 8 ms, since the host last read them: what holds a picture back
+  double engine_longest = 0;
+  uint64_t engine_long = 0;
   // by kind (CTRN_SVC_STATS): command lists, FlushDataCache, InvalidateDataCache, transfers and fills, refreshes
   std::map<std::array<uint32_t, 3>, std::pair<uint64_t, double>> transfer_kinds; // count, seconds
   double kind_seconds[7] = {}; // ..., 5 display transfers, 6 texture copies (3 fills only)

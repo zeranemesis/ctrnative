@@ -373,12 +373,16 @@ int main(int argc, char** argv) {
   const std::string translated = (std::filesystem::path(argv[1]).parent_path() / "shaders.pnvs").string();
   if (!pn_load_shaders(engine, translated.c_str(), message, sizeof message))
     std::printf("[host] no shaders translated ahead (%s: %s)\n", translated.c_str(), message);
-  // CTRN_WARM=1: the GPU pipelines of the game's earlier runs made again as it goes. Off: one made when the game
-  // first needs it takes 2 ms from Dawn's disk cache (its draws wait for it), while the thousands of earlier runs
-  // made ahead held Dawn's lock against the game (SM3DL on PC: 3426 kept, 168 used; 5 images a second, 30 without)
-  if (std::getenv("CTRN_WARM")) {
+  // the GPU pipelines of the game's earlier runs made again behind the game, a few at a time: one made only when
+  // the game first needs it holds its picture back (a stutter). CTRN_NO_WARM=1: none ahead, none kept
+  bool warming = false;
+  if (!std::getenv("CTRN_NO_WARM")) {
+    warming = true;
     const std::string recipes = (std::filesystem::path(argv[1]).parent_path() / "pipelines.pnpl").string();
     std::printf("[host] %u GPU pipelines of earlier runs made again ahead\n", pn_warm_pipelines(engine, recipes.c_str()));
+    // the first of them before the game starts, a second and a half at most: those its first screens need at once
+    // (the rest at each refresh, below); not in fixed step, which waits for each one it needs
+    if (!std::getenv("CTRN_FIXED_STEP")) pn_warm_some(engine, 1500000);
   }
   // the internal resolution: CTRN_SCALE times the console's (1 by default, the console's pixels: an improvement is an option)
   const char* scale_env = std::getenv("CTRN_SCALE");
@@ -543,6 +547,9 @@ int main(int argc, char** argv) {
   const char* frames_env = std::getenv("CTRN_FRAMES");
   const uint64_t limit = frames_env ? std::strtoull(frames_env, nullptr, 10) : 0;
   uint32_t last_top = 0, pictures = 0;
+  double longest_gap = 0, usual_gap = 0;
+  uint64_t late_pictures = 0;
+  auto picture_at = std::chrono::steady_clock::now();
   bool shown = false; // the first picture, for the start time
   // CTRN_SHOT_EVERY=n: the top screen every n frames into CTRN_SHOT_DIR (default .), f<frame>.ppm
   const char* shot_env = std::getenv("CTRN_SHOT_EVERY");
@@ -639,6 +646,8 @@ int main(int argc, char** argv) {
           }
       gsp.vblank();
       services.vblank(kernel, frame_input);
+      // the earlier runs' pipelines, a few at each refresh while there are some (2 ms of it at most)
+      if (warming && !fixed_step) warming = pn_warm_some(engine, 2000) != 0;
       const auto screens = gsp.screens();
       if (window) pn_window_present(window, screens.data());
       else if (look) pn_window_present(look, screens.data()); // no surface: only PN_INTERP's frames told apart
@@ -648,6 +657,13 @@ int main(int argc, char** argv) {
                                   std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count(),
                                   static_cast<unsigned long long>(frames));
       pictures += screens[0].address != last_top;
+      // the longest wait between two pictures: a stutter the rate does not show (a pipeline compiled in the game)
+      if (const auto at = std::chrono::steady_clock::now(); screens[0].address != last_top) {
+        const double gap = std::chrono::duration<double, std::milli>(at - picture_at).count();
+        if (usual_gap > 0) longest_gap = std::max(longest_gap, gap), late_pictures += gap > 1.5 * usual_gap;
+        usual_gap = usual_gap > 0 ? usual_gap * 0.9 + std::min(gap, 2 * usual_gap) * 0.1 : gap;
+        picture_at = at;
+      }
       last_top = screens[0].address;
       if (shot_every && frames % shot_every == 0) {
         char name[32];
@@ -673,11 +689,18 @@ int main(int argc, char** argv) {
         std::printf("[host] frames %llu-%llu: %.1f images per 60 frames, host %.1f images/s\n",
                     static_cast<unsigned long long>(rate_frame), static_cast<unsigned long long>(frames),
                     60.0 * pictures / static_cast<double>(frames - rate_frame), pictures / seconds);
+      if (!fixed_step)
+        std::printf("[host] longest wait between two pictures %.0f ms (usual %.0f), %llu late ones\n", longest_gap,
+                    usual_gap, static_cast<unsigned long long>(late_pictures));
+      longest_gap = 0, late_pictures = 0;
       rate_frame = frames;
       double idle, engine;
       {
         auto lock = kernel.lock();
         idle = kernel.idle_seconds(), engine = gsp.engine_seconds;
+        std::printf("[host] longest GPU request %.0f ms, %llu over 8 ms\n", 1000 * gsp.engine_longest,
+                    static_cast<unsigned long long>(gsp.engine_long));
+        gsp.engine_longest = 0, gsp.engine_long = 0;
       }
       // busy near 100 %: the host's CPU is what limits the game; lower, the game waits on the console's pace.
       // of it, the GPU's share (picanative, inside the game's requests) and the rest, the game's own code
