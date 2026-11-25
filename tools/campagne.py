@@ -128,11 +128,15 @@ def try_game(rom, args, env):
     entry["run_s"], entry["log"] = round(seconds), str(log)
     entry["hints_added"] = text.count("added to the hints, rebuilding") + text.count("translating it with the others")
     entry["distinct_pictures"] = pictures(folder)
-    why = last(r"stopped after \d+ frames: (.*)$", text)
+    # how the last start ended, not one the retry has cured since (Rio 2016's 00707e1c, then a crash)
+    final = text.split("translating the code")[-1]
+    why = last(r"stopped after \d+ frames: (.*)$", final)
     shown = "first picture after" in text
     if code is None:
         frame = last(r"frame (\d+)\s*$", text)
         why = f"wall-clock limit ({args.run_limit} s) reached, frame {frame or '?'}"
+    elif why is None and (crash := last(r"^\[host\] (crash in the guest function .*)$", final)):
+        why = crash + ("" if (read := last(r"^\[host\] (the game (?:read|wrote) .*)$", final)) is None else f" ({read})")
     elif why is None:
         lines = [l for l in text.splitlines() if l.strip()]
         why = f"exit code {code}: " + (lines[-1] if lines else "no output")
