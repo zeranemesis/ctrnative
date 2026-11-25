@@ -138,7 +138,7 @@ public:
   uint32_t add_handle(std::shared_ptr<Object> object);
   std::shared_ptr<Object> resolve(uint32_t handle);
   std::shared_ptr<Thread> current() { return running_ ? threads_[running_->index] : nullptr; }
-  void signal(Event& event);           // with the lock held
+  void signal(Event& event, bool by_game = false); // with the lock held; by_game: a game thread's, a reschedule follows
   // with the lock: a thread waiting on what was just signaled may preempt
   // the running one at its next budget check (for the host's own signals)
   void wake();
@@ -211,6 +211,7 @@ private:
   static constexpr uint64_t kSvcNanoseconds = 1000;
   std::condition_variable reached_;
   Clock::time_point idle_since_{};
+  Clock::time_point keeper_until_ = Clock::time_point::max(); // when the real-time timekeeper wakes by itself
   Clock::duration idle_{};
 
 public:

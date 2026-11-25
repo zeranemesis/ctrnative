@@ -481,7 +481,9 @@ void Kernel::reschedule(Thread& self, std::unique_lock<std::mutex>& lock) {
 }
 
 void Kernel::block(Thread& self, std::unique_lock<std::mutex>& lock) {
-  wake_timekeeper_.notify_one(); // a new deadline, maybe
+  // a new deadline: the real-time timekeeper told only if it would wake later; the fixed step's looks at deadlines
+  // only once no thread can run, which hand_to tells it (a futex wake and a thread switch saved at each wait)
+  if (!virtual_ && self.wake_at < keeper_until_) wake_timekeeper_.notify_one();
   reschedule(self, lock);
 }
 
@@ -565,7 +567,9 @@ void Kernel::timekeeper() {
       while (Clock::now() < deadline && !stopped_) std::this_thread::yield();
       lock.lock();
     } else {
-      wake_timekeeper_.wait_until(lock, timed ? deadline - kSpin : deadline);
+      keeper_until_ = timed ? deadline - kSpin : deadline;
+      wake_timekeeper_.wait_until(lock, keeper_until_);
+      keeper_until_ = Clock::time_point{}; // awake: every new deadline is seen at its next pass
     }
   }
 }
@@ -666,7 +670,7 @@ void Kernel::end_thread(Thread& thread) {
     stop("every thread has ended");
 }
 
-void Kernel::signal(Event& event) {
+void Kernel::signal(Event& event, bool by_game) {
   if (event.reset == 2) { // pulse: only those waiting now see it
     const bool waited = std::any_of(threads_.begin(), threads_.end(), [&](auto& t) {
       return t->state == Thread::State::WaitSync &&
@@ -676,7 +680,9 @@ void Kernel::signal(Event& event) {
     pulsed_.push_back(&event);
   }
   event.signaled = true;
-  wake_timekeeper_.notify_one();
+  // by a game thread: its reschedule hands the core over; with a game thread running in fixed step, the
+  // timekeeper has nothing to do until none can
+  if (!by_game && !(virtual_ && running_)) wake_timekeeper_.notify_one();
 }
 
 // CTRN_WAIT_STATS=seconds: each millisecond, every game thread's state and what it waits for (the objects, the call
@@ -972,7 +978,7 @@ void Kernel::svc(Thread& self, uint32_t number) {
       r[0] = kInvalidHandle;
       break;
     }
-    if (o->kind == Object::Kind::Event) signal(static_cast<Event&>(*o));
+    if (o->kind == Object::Kind::Event) signal(static_cast<Event&>(*o), true);
     r[0] = kOk;
     yield();
     break;
