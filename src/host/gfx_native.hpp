@@ -118,6 +118,7 @@ private:
     std::vector<uint32_t> words;
     uint32_t refs = 0, generation = 0; // refs: holders other than frames, and operations that run it
     uint64_t frame = 0;                // the last frame a mark of it was made in (frames hold by this stamp)
+    pn_operation* native = nullptr;    // the words made once into picanative's operation: what runs at its marks
     bool live = false;
   };
   struct WordsHash {

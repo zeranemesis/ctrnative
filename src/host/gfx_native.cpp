@@ -144,21 +144,9 @@ void GfxNatives::run(void* self, uint32_t operation) {
     ++natives.unknown_marks_;
     return;
   }
-  // no copy: nothing is freed while an operation runs (the lock is held, a nested run only runs)
-  const std::vector<uint32_t>& w = natives.ops_[operation - 1].words;
-  pn_run_program(natives.engine_, w.data(), static_cast<uint32_t>(w.size()));
-  return;
-  for (size_t i = 0; i + 1 < w.size();) {
-    if (w[i] >> 31) {
-      const uint32_t first = w[i] >> 8 & 0x7F, count = w[i] & 0xFF;
-      if (w[i] >> 15 & 1) pn_geometry_uniforms(natives.engine_, first, &w[i + 1], count);
-      else pn_vertex_uniforms(natives.engine_, first, &w[i + 1], count);
-      i += 1 + count * 4;
-    } else {
-      pn_write_register(natives.engine_, w[i] & 0xFFFF, w[i + 1], w[i] >> 16 & 0xF);
-      i += 2;
-    }
-  }
+  // made once into picanative's own operation: nothing of it read again (nothing is freed while it runs: the lock
+  // is held, a nested run only runs)
+  pn_operation_run(natives.engine_, natives.ops_[operation - 1].native);
 }
 
 // the operations a program's marks name (a block translated with marks in it)
@@ -187,6 +175,7 @@ uint32_t GfxNatives::operation(const Program& program) {
   else ops_.emplace_back(), id = static_cast<uint32_t>(ops_.size());
   Op& op = ops_[id - 1];
   op.words = program.words;
+  op.native = pn_operation_create(op.words.data(), static_cast<uint32_t>(op.words.size()));
   op.refs = 0;
   op.frame = frame_; // a new one lives at least through this frame
   op.live = true;
@@ -228,6 +217,8 @@ void GfxNatives::unref(uint32_t id) {
   op.live = false;
   ++op.generation;
   known_.erase(op.words);
+  pn_operation_destroy(op.native);
+  op.native = nullptr;
   std::vector<uint32_t> words = std::move(op.words);
   op.words.clear();
   free_.push_back(id);
