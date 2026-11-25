@@ -723,7 +723,7 @@ int main(int argc, char** argv) {
     if (next < now - period * 4) next = now; // far behind: no catching up in a burst
     // PN_INTERP=4: the window presents between the refreshes too (120 a second: a game at 30 shown 4 times per
     // picture, picanative draws those between), the same screens, the game held meanwhile (one renderer)
-    static const int between = window && std::getenv("PN_INTERP") ? std::atoi(std::getenv("PN_INTERP")) / 2 : 1;
+    static const int between = window ? std::max(1, pn_window_interpolation(window) / 2) : 1;
     for (int k = 1; k < between; ++k) {
       std::this_thread::sleep_until(next - period + period * k / between);
       auto lock = kernel.lock();
