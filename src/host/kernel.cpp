@@ -467,19 +467,59 @@ void Kernel::pass() {
   pulsed_.clear();
 }
 
+// whether a thread of that core could run now
+bool Kernel::core_busy(int core) const {
+  return std::any_of(threads_.begin(), threads_.end(), [&](auto& t) {
+    return t->core == core && (t->state == Thread::State::Ready || t->state == Thread::State::Running);
+  });
+}
+
 Thread* Kernel::pick() {
+  // a core's slice (share_cores): its threads only, while it has one that can run
+  int only = slice_core_;
+  if (only >= 0 && !core_busy(only)) only = slice_core_ = -1;
+  const auto runnable = [&](const Thread& t) {
+    return (only < 0 || t.core == only) && (t.state == Thread::State::Ready || t.state == Thread::State::Running);
+  };
   int best = 0x40;
   for (auto& t : threads_)
-    if (t->state == Thread::State::Ready || t->state == Thread::State::Running) best = std::min(best, t->priority);
+    if (runnable(*t)) best = std::min(best, t->priority);
   if (best == 0x40) return nullptr;
   // the running thread keeps the core against equals; only higher priority preempts
-  if (running_ && running_->state == Thread::State::Running && running_->priority <= best) return running_;
+  if (running_ && runnable(*running_) && running_->state == Thread::State::Running && running_->priority <= best)
+    return running_;
   const size_t n = threads_.size(), start = running_ ? running_->index + 1 : 0;
   for (size_t i = 0; i < n; ++i) {
     Thread* t = threads_[(start + i) % n].get();
-    if ((t->state == Thread::State::Ready || t->state == Thread::State::Running) && t->priority == best) return t;
+    if (runnable(*t) && t->priority == best) return t;
   }
   return nullptr;
+}
+
+// a whole slice spent without waiting (with the lock), while the other core has a thread that could run. The two
+// cores run side by side on the console; here one thread runs at a time, the most urgent of both, which keeps the
+// other core's waiting only while a thread loops. The system core's threads may have its share of the time
+// (SetAppCpuTimeLimit): what they spent in whole slices is counted against it; past it, a loop on that core leaves
+// the application core's threads the next slices until the share has grown back, and a loop on the application
+// core gives the system core's ready threads a slice whenever the share allows one.
+// shortcut: the share builds up over 100 ms at most, and only whole slices count; a title that set no share
+// (OoT3D, whose exheader grants no CPU time either) keeps priority alone across both cores, as before; upgrade
+// if a game needs the console's own accounting period or its answer to such a title
+void Kernel::share_cores(Thread& self) {
+  if (!core1_limit || !core_busy(1 - self.core)) return;
+  const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now() - start_).count();
+  const int64_t limit = std::min<uint32_t>(core1_limit, 100), cap = limit * 1000000; // its share of 100 ms
+  core1_share_ns_ = std::min(cap, core1_share_ns_ + (now_ns - core1_share_at_) * limit / 100);
+  core1_share_at_ = now_ns;
+  if (self.core == 1) {
+    core1_share_ns_ -= kSliceNanoseconds;
+    slice_core_ = core1_share_ns_ < 0 ? 0 : -1;
+  } else if (core1_share_ns_ >= int64_t{kSliceNanoseconds}) {
+    slice_core_ = 1; // the system core's threads were kept waiting by a loop here: a slice of their share
+  } else if (slice_core_ == 0 && core1_share_ns_ >= 0) {
+    slice_core_ = -1;
+  }
+  if (slice_core_ >= 0) preempt_ = true;
 }
 
 void Kernel::hand_to(Thread* next) {
@@ -708,7 +748,9 @@ void Kernel::thread_main(Thread* self) {
     c.budget = kBudget;
     self->last_pc = pc;
     code(&c);
-    if (c.exit == EXIT_BUDGET && (preempt_ || virtual_ || (fibers_ && (poked_ || Clock::now() >= check_at_)))) {
+    const bool sharing = core1_threads_ && core1_limit; // both cores' threads, a share to keep (share_cores)
+    if (c.exit == EXIT_BUDGET &&
+        (preempt_ || virtual_ || sharing || (fibers_ && (poked_ || Clock::now() >= check_at_)))) {
       auto lock = this->lock();
       give_way(*self, lock);
     }
@@ -718,6 +760,7 @@ void Kernel::thread_main(Thread* self) {
 // a budget exit the timekeeper asked for (preempt_): also reached from inside
 // decompiled code, through svc 0xFF (Port/bridge/bridge.cpp), as each game thread has its own stack
 void Kernel::give_way(Thread& self, std::unique_lock<std::mutex>& lock) {
+  if (core1_threads_) share_cores(self);
   if (virtual_) return spend_slice(self, lock);
   // fibers, real time: the timekeeper cannot look while this fiber has its thread; it looks itself
   if (fibers_ && !virtual_ && (poked_.exchange(false) || Clock::now() >= check_at_)) {
@@ -771,6 +814,7 @@ void Kernel::spend_slice(Thread& self, std::unique_lock<std::mutex>& lock) {
 void Kernel::end_thread(Thread& thread) {
   thread.state = Thread::State::Dead;
   thread.waiting.clear();
+  if (thread.core == 1) --core1_threads_;
   free_tls_.push_back(thread.tls_slot);
   // what it held goes free (Zakuro force-releases its mutexes)
   for (auto& [handle, object] : handles_)
@@ -1000,11 +1044,13 @@ void Kernel::svc(Thread& self, uint32_t number) {
   }
   case 0x03: stop("the game exited"); break;
   case 0x08: { // CreateThread(priority, entry, argument, stack, processor) -> handle
-    // shortcut: every thread on the application core, the processor id ignored (as Zakuro)
+    // the system core (1) as asked; the default (-2) is the application's; shortcut: any core (-1) and the New 3DS's
+    // cores (2, 3) on the application's, upgrade when a game counts on them
     if (std::getenv("CTRN_LOG_THREADS"))
       fprintf(stderr, "[kernel] thread entry %08x prio %d arg %08x stack top %08x core %d, created from %08x by a prio %d thread\n",
               r[1], int(r[0]), r[2], r[3], int(r[4]), r[14], self.priority);
     auto thread = create_thread(r[1], r[3], r[2], static_cast<int>(r[0]));
+    if (r[4] == 1) thread->core = 1, ++core1_threads_;
     r[0] = kOk, r[1] = add_handle(thread);
     yield();
     break;

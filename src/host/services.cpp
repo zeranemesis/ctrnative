@@ -648,8 +648,8 @@ bool Services::apt(Kernel& kernel, Thread& thread, uint32_t* c) {
   }
   case 0x0035: case 0x0046: case 0x0047: reply(c, command, {0, 0}); return true;
   case 0x004B: reply(c, command, {0}); return true;                      // AppletUtility
-  case 0x004F: cpu_time_limit_ = c[2], reply(c, command); return true;  // SetAppCpuTimeLimit
-  case 0x0050: reply(c, command, {cpu_time_limit_}); return true;
+  case 0x004F: kernel.core1_limit = c[2], reply(c, command); return true; // SetAppCpuTimeLimit: the system core's share
+  case 0x0050: reply(c, command, {kernel.core1_limit}); return true;
   case 0x0051: { // GetStartupArgument(size, type): what a title that jumped here left; started from the menu, none
     uint32_t address, capacity;
     static_buffer(kernel, thread, 0, address, capacity);

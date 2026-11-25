@@ -113,7 +113,7 @@ private:
   // answering as a player who confirms would; returns what the applet hands back
   std::vector<uint8_t> run_applet(Kernel& kernel, uint32_t applet, std::vector<uint8_t> config, uint32_t memory);
   std::shared_ptr<Event> apt_parameter_event_;
-  uint32_t apt_lock_ = 0, cpu_time_limit_ = 0;
+  uint32_t apt_lock_ = 0;
   bool has_parameter_ = false;
   Parameter parameter_;
   std::vector<uint8_t> capture_info_;
