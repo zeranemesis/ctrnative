@@ -1226,13 +1226,62 @@ void Services::vblank(Kernel& kernel, const Input& input) {
   if (gyroscope_users_) kernel.signal(*hid_events_[3]);
 }
 
-// cecd, StreetPass: this console never meets another
+std::filesystem::path Services::cecd_path(uint32_t title, uint32_t type) const {
+  const char* user = std::getenv("CTRN_USER_DIR");
+  char name[32];
+  std::snprintf(name, sizeof name, "%08X/%u.bin", title, type);
+  return std::filesystem::path(user ? user : "user") / "cec" / name;
+}
+
+// cecd, StreetPass: this console never meets another, but a title's box (list, infos, icon, title...)
+// is kept as cecd keeps it on the console, so a title that writes it reads it back
 bool Services::cecd(Kernel& kernel, uint32_t* c) {
   const uint32_t command = c[0] >> 16;
   for (auto& event : cecd_events_)
     if (!event) event = std::make_shared<Event>();
+  // path types (3dbrew): 1 the box list, 2-5 a box's info, in/outbox infos and outbox index, 100+ its data;
+  // the folders (10-13) hold nothing to read, the messages (6, 7) are named by an id and none comes
+  const auto file_of = [&](uint32_t title, uint32_t type) {
+    return (type >= 1 && type <= 5) || type >= 100 ? cecd_path(title, type) : std::filesystem::path();
+  };
+  const auto load = [](const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    return std::vector<uint8_t>(std::istreambuf_iterator<char>(in), {});
+  };
+  const auto store = [&](const std::filesystem::path& path, uint32_t from, uint32_t size) {
+    if (path.empty()) return;
+    std::vector<uint8_t> bytes(size);
+    if (size) kernel.memory().read(from, bytes.data(), size);
+    std::error_code e;
+    std::filesystem::create_directories(path.parent_path(), e);
+    std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(bytes.data()), size);
+  };
+  const auto give = [&](const std::vector<uint8_t>& bytes, uint32_t to, uint32_t size) {
+    const uint32_t n = std::min<uint32_t>(size, static_cast<uint32_t>(bytes.size()));
+    if (n) kernel.memory().write(to, bytes.data(), n);
+    return n;
+  };
   switch (command) {
-  case 0x0001: reply(c, command); return true;
+  case 0x0001: // Open(title, type, flags): the file's size
+    cecd_file_ = file_of(c[1], c[2]);
+    reply(c, command, {static_cast<uint32_t>(cecd_file_.empty() ? 0 : load(cecd_file_).size())});
+    return true;
+  case 0x0002: { // Read(size, buffer)
+    const uint32_t n = cecd_file_.empty() ? 0 : give(load(cecd_file_), c[3], c[1]);
+    reply(c, command, {n});
+    return true;
+  }
+  case 0x0005: store(cecd_file_, c[3], c[1]), reply(c, command); return true; // Write(size, buffer)
+  case 0x0008: { // Delete(title, type, ...)
+    std::error_code e;
+    if (const auto path = file_of(c[1], c[2]); !path.empty()) std::filesystem::remove(path, e);
+    reply(c, command);
+    return true;
+  }
+  case 0x0011: // OpenAndWrite(size, title, type, flags, pid, buffer)
+    cecd_file_ = file_of(c[2], c[3]);
+    store(cecd_file_, c[8], c[1]), reply(c, command);
+    return true;
   case 0x000B: // Start / Stop: a title waits for the state change
   case 0x000C:
     cecd_state_ = command == 0x000B ? 2 : 1;
@@ -1246,7 +1295,21 @@ bool Services::cecd(Kernel& kernel, uint32_t* c) {
     c[0] = header(command, 1, 2), c[1] = kOk, c[2] = 0, c[3] = handle;
     return true;
   }
-  case 0x0012: reply(c, command, {0}); return true; // OpenAndRead: the inbox reads empty
+  case 0x0012: { // OpenAndRead(size, title, type, flags, pid, buffer): the size read
+    cecd_file_ = file_of(c[2], c[3]);
+    const uint32_t n = cecd_file_.empty() ? 0 : give(load(cecd_file_), c[8], c[1]);
+    reply(c, command, {n});
+    return true;
+  }
+  case 0x000A: { // ReadData(size, type, ..., out at c[7]): the system's StreetPass settings, as a console sets them
+    // 1: the EULA version (cfg's block 0xD0000), 2: EULA agreed, 3: no parental control. A title reading
+    // "not agreed" refuses to turn StreetPass on (SM3DL: "StreetPass n'a pas été activé" after Yes)
+    const uint32_t size = c[1], type = c[2], out = c[7];
+    const uint8_t data[2] = {static_cast<uint8_t>(type == 1 || type == 2), static_cast<uint8_t>(type == 1)};
+    if (out && size) kernel.memory().write(out, data, size < 2 ? size : 2);
+    reply(c, command);
+    return true;
+  }
   default:
     // the rest of StreetPass (opening boxes, writing messages...) has nothing to
     // do on a console that meets no other: success, outputs zeroed (as Zakuro)
