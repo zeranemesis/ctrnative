@@ -178,6 +178,7 @@ private:
   void hand_to(Thread* next);
   void block(Thread& self, std::unique_lock<std::mutex>& lock);
   void give_way(Thread& self, std::unique_lock<std::mutex>& lock);
+  void spend_slice(Thread& self, std::unique_lock<std::mutex>& lock);
   bool signaled(const Object& object, const Thread& waiter) const;
   void acquire(Object& object, Thread& waiter);
   void timekeeper();
@@ -224,6 +225,7 @@ private:
   bool virtual_ = false;
   uint64_t vt_ns_ = 0, target_ns_ = 0;
   static constexpr uint64_t kSvcNanoseconds = 1000;
+  bool holding_ = false; // fixed step: the running thread spent its slice up to the host's target and waits for it
   std::condition_variable reached_;
   Clock::time_point idle_since_{};
   Clock::time_point keeper_until_ = Clock::time_point::max(); // when the real-time timekeeper wakes by itself

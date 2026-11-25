@@ -27,6 +27,10 @@ namespace {
 constexpr uint32_t kExitMagic = 0xFFFFFFF0; // lr of a new thread: returning there ends it
 constexpr uint32_t kTlsBase = 0x1FF82000, kTlsStride = 0x200;
 constexpr int32_t kBudget = 1 << 20;        // instructions between looks at the scheduler
+// fixed step: what a slice of kBudget instructions costs the game's time. kSvcNanoseconds (1 us, about 268 cycles)
+// counts the console's time in cycles of its 268 MHz ARM11; at that scale an instruction costs one cycle at least
+// (the ARM11 issues one per cycle): kBudget cycles, 3.9 ms, the least the console would have spent on them
+constexpr uint64_t kSliceNanoseconds = (uint64_t{kBudget} * 1000000000ull + kTicksPerSecond / 2) / kTicksPerSecond;
 // Zakuro's: Sleep(0) with others ready waits this long (lower priorities run),
 // and so does each service request; a thread running this long without
 // blocking lets the others of its priority or lower run every other pass
@@ -199,12 +203,15 @@ void Kernel::load(const Image& image) {
   uint8_t* config = memory_.physical(Memory::kAxi, 0x2000);
   std::memset(config, 0, 0x2000);
   auto put32 = [&](uint32_t at, uint32_t value) { std::memcpy(config + at, &value, 4); };
-  config[0x01] = 0x34, config[0x02] = 0x02; // kernel 2.52.0, as Zakuro reports it
+  auto put64 = [&](uint32_t at, uint64_t value) { std::memcpy(config + at, &value, 8); };
+  // the kernel's version, 2.52.0: revision, minor, major at 1, 2, 3 (libctru's SYSTEM_VERSION, major << 24)
+  config[0x02] = 0x34, config[0x03] = 0x02;
+  put64(0x08, 0x0004013000008002); // NS, the title that launched the application
   put32(0x10, 2);
   config[0x14] = 1, config[0x15] = 1; // retail unit
   put32(0x18, 0xF297);
   put32(0x40, app), put32(0x44, system), put32(0x48, base);
-  config[0x61] = 0x34, config[0x62] = 0x02;
+  config[0x62] = 0x34, config[0x63] = 0x02; // the FIRM's version, laid out as the kernel's
   put32(0x64, 2), put32(0x68, 0xF297);
   uint8_t* shared = config + 0x1000;
   shared[0x04] = 1, shared[0x05] = 1; // running hardware, old 3DS
@@ -212,6 +219,11 @@ void Kernel::load(const Image& image) {
   std::memcpy(shared + 0x60, mac, 6);
   shared[0x66] = 3, shared[0x67] = 2;
   shared[0x85] = 0x15; // battery
+  // bit 0: the system has filled this page in. The SDK's running-hardware query (Luigi's Mansion 2's 0x10b08c)
+  // sleeps until it is set before reading 0x04; on the console it always is by the time an application runs
+  shared[0x86] = 1;
+  // the HOME Menu's title (the system's region is Europe, cfg's SecureInfoGetRegion), as the one running
+  put64(0x10A0, 0x0004003000009802), put64(0x10A8, 0x0004003000009802);
   // CTRN_STEREO (anaglyph or sbs): the 3D slider all the way up, so games draw the right eye (0x84 stays 0: set,
   // NSMB2 takes a constant instead of the slider)
   if (const char* stereo = std::getenv("CTRN_STEREO"); stereo && *stereo) {
@@ -219,7 +231,10 @@ void Kernel::load(const Image& image) {
     std::memcpy(shared + 0x80, &up, 4);
   }
   // the date and time (slot 0 at 0x20, the selector at 0 says which): the host's local time in ms since 1900 at tick 0,
-  // the kernel's start, which games move on by GetSystemTick. A fixed-step run keeps 0, to replay alike
+  // the kernel's start, which games move on by GetSystemTick. A fixed-step run takes 2000-01-01 00:00 (the RTC's
+  // epoch), to replay alike; never 0: a console's clock is never set before 2000, nor its tick rate 0
+  const uint64_t fixed[4] = {36524ull * 86400 * 1000, 0, kTicksPerSecond, 0};
+  std::memcpy(shared + 0x20, fixed, sizeof fixed);
   if (!std::getenv("CTRN_FIXED_STEP")) {
     const std::time_t now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now() -
                                                                   std::chrono::duration_cast<std::chrono::system_clock::duration>(Clock::now() - start_));
@@ -541,10 +556,10 @@ void Kernel::block(Thread& self, std::unique_lock<std::mutex>& lock) {
 
 void Kernel::advance_to(uint64_t ns, std::unique_lock<std::mutex>& lock) {
   target_ns_ = ns;
-  wake_timekeeper_.notify_one();
+  wake_timekeeper_.notify_all(); // the timekeeper, and a thread holding the core for the host (spend_slice)
   const bool reached = reached_.wait_for(lock, std::chrono::seconds(20), [&] {
     if (stopped_) return true;
-    if (running_) return false;
+    if (running_) return holding_ && vt_ns_ >= target_ns_; // a thread that spent its slice up to here: the host's turn
     pass();
     return !pick() && vt_ns_ >= target_ns_;
   });
@@ -689,7 +704,7 @@ void Kernel::thread_main(Thread* self) {
     c.budget = kBudget;
     self->last_pc = pc;
     code(&c);
-    if (c.exit == EXIT_BUDGET && (preempt_ || (fibers_ && !virtual_ && (poked_ || Clock::now() >= check_at_)))) {
+    if (c.exit == EXIT_BUDGET && (preempt_ || virtual_ || (fibers_ && (poked_ || Clock::now() >= check_at_)))) {
       auto lock = this->lock();
       give_way(*self, lock);
     }
@@ -699,6 +714,7 @@ void Kernel::thread_main(Thread* self) {
 // a budget exit the timekeeper asked for (preempt_): also reached from inside
 // decompiled code, through svc 0xFF (Port/bridge/bridge.cpp), as each game thread has its own stack
 void Kernel::give_way(Thread& self, std::unique_lock<std::mutex>& lock) {
+  if (virtual_) return spend_slice(self, lock);
   // fibers, real time: the timekeeper cannot look while this fiber has its thread; it looks itself
   if (fibers_ && !virtual_ && (poked_.exchange(false) || Clock::now() >= check_at_)) {
     pass();
@@ -730,6 +746,22 @@ void Kernel::give_way(Thread& self, std::unique_lock<std::mutex>& lock) {
   wait_for_core(self, lock);
   self.ctx.exclusive = 0;
   self.running_since = Clock::now();
+}
+
+// fixed step: a thread ran a whole slice without blocking (a loop polling memory: ALBW's 0x504fc8, Pokémon X's
+// module at 0x6a5000). On the console time went on meanwhile, deadlines passed and interrupts came: the slice's
+// time is charged; once it reaches where the host waits (its next audio block or frame), the thread keeps the core
+// and waits while the host takes its turn, as an interrupt would; then a higher priority that woke takes the core.
+// Every decision falls on a count of instructions: the same run, the same game. Lower priorities still never run
+void Kernel::spend_slice(Thread& self, std::unique_lock<std::mutex>& lock) {
+  vt_ns_ += kSliceNanoseconds;
+  while (vt_ns_ >= target_ns_ && !stopped_) {
+    holding_ = true;
+    reached_.notify_all();
+    wake_timekeeper_.wait(lock); // advance_to moves target_ns_ on
+  }
+  holding_ = false;
+  reschedule(self, lock);
 }
 
 void Kernel::end_thread(Thread& thread) {
