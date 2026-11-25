@@ -92,11 +92,27 @@ void save_screen(pn_engine* engine, host::Memory& memory, const pn_screen& s, co
 const host::Module* g_crash_module = nullptr; // to name the guest function a crash is in
 host::Kernel* g_crash_kernel = nullptr;        // to show the guest thread's registers and stack
 
+// the guest calls that led to a fault: the translated functions' frames on the host's stack (each calls the next)
+void print_guest_callers(const host::Module& module, CONTEXT walk, const char* tag) {
+  std::fprintf(stderr, "%s called from the guest functions:", tag);
+  for (int depth = 0; depth < 24 && walk.Rip; ++depth) {
+    DWORD64 base = 0;
+    PRUNTIME_FUNCTION entry = RtlLookupFunctionEntry(walk.Rip, &base, nullptr);
+    if (!entry) break;
+    void* data = nullptr;
+    DWORD64 frame = 0;
+    RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, walk.Rip, entry, &walk, &data, &frame, nullptr);
+    if (const uint32_t guest = module.guest_function(reinterpret_cast<void*>(walk.Rip))) std::fprintf(stderr, " %08x", guest);
+  }
+  std::fprintf(stderr, "\n");
+}
+
 LONG WINAPI report_crash(EXCEPTION_POINTERS* e) {
   void* pc = e->ExceptionRecord->ExceptionAddress;
   if (g_crash_module)
     if (const uint32_t guest = g_crash_module->guest_function(pc))
       std::fprintf(stderr, "[host] crash in the guest function %08x\n", guest);
+  if (g_crash_module) print_guest_callers(*g_crash_module, *e->ContextRecord, "[host]");
   // the guest thread's registers as its context holds them (the translated code may keep newer ones in its own),
   // and the top of its stack
   if (g_crash_kernel)
@@ -272,6 +288,7 @@ LONG WINAPI watch_writes(EXCEPTION_POINTERS* e) {
       uint32_t now;
       std::memcpy(&now, reinterpret_cast<void*>(g_watch.at[g_watch.hit]), 4);
       std::fprintf(stderr, ": %08x -> %08x (%s)\n", g_watch.before, now, g_watch.hit ? "host's view" : "game's view");
+      if (g_watch.module && !g_watch.hit) print_guest_callers(*g_watch.module, *e->ContextRecord, "[watch]");
       g_watch.ours = false;
     }
     VirtualProtect(g_watch.page[g_watch.hit], 0x1000, PAGE_READONLY, &old);

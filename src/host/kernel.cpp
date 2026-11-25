@@ -863,7 +863,12 @@ void Kernel::sample_waits(double period) {
         std::snprintf(head, sizeof head, "thread %2u prio %2d ", t->id, t->priority);
         std::string key = head;
         switch (t->state) {
-        case Thread::State::Running: key += "running"; break;
+        case Thread::State::Running: {
+          char at[24];
+          std::snprintf(at, sizeof at, "running at %08x", t->last_pc); // the last dispatch: where a loop that never waits is
+          key += at;
+          break;
+        }
         case Thread::State::Ready: key += "ready (waits for the core)"; break;
         case Thread::State::Sleeping: key += "sleeping"; break;
         case Thread::State::WaitArbiter: key += "arbiter"; break;
