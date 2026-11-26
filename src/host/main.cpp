@@ -706,7 +706,15 @@ int main(int argc, char** argv) {
       if (warming && !fixed_step) warming = pn_warm_some(engine, 2000) != 0;
       const auto screens = gsp.screens();
       shown_screens = screens;
-      if (window && fixed_step) pn_window_present(window, screens.data());
+      // CTRN_PRESENT_HZ=n (fixed step): the presents a display of that rate would get in real time, each told its
+      // time in the game's: the same pictures between as there, to capture (PN_PRESENT_SHOTS)
+      static const double test_hz = std::getenv("CTRN_PRESENT_HZ") ? std::atof(std::getenv("CTRN_PRESENT_HZ")) : 0;
+      if (window && fixed_step && test_hz > 0) {
+        static uint64_t presents = 0;
+        const double end = (frames + 1) * 16713668e-9;
+        for (double at; (at = 1.0 + presents / test_hz) < 1.0 + end; ++presents)
+          pn_window_present_time(window, at), pn_window_present(window, screens.data());
+      } else if (window && fixed_step) pn_window_present(window, screens.data());
       else if (!window && look) pn_window_present(look, screens.data()); // no surface: only PN_INTERP's frames told apart
       // the game's frame rate: a new top-screen picture is a frame it finished
       if (screens[0].address != last_top && !shown)
