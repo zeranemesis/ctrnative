@@ -348,12 +348,19 @@ void Kernel::stop(const std::string& why) {
 void Kernel::native_call(Thread& self, const std::function<void()>& work) {
   auto lock = this->lock();
   work();
-  if (std::any_of(threads_.begin(), threads_.end(),
-                  [&](auto& t) { return t.get() != &self && t->state == Thread::State::Ready; })) {
-    self.wake_at = now() + kRequest;
-    self.state = Thread::State::Sleeping;
-    block(self, lock);
-  }
+  after_request(self, lock);
+}
+
+// the time the console's service took (delay_reply) the client sleeps out, its other threads running; without
+// one, as Zakuro, a request lets the others run a little while
+void Kernel::after_request(Thread& self, std::unique_lock<std::mutex>& lock) {
+  const uint64_t delay = std::exchange(reply_delay_ns_, 0);
+  if (!delay && std::none_of(threads_.begin(), threads_.end(),
+                             [&](auto& t) { return t.get() != &self && t->state == Thread::State::Ready; }))
+    return;
+  self.wake_at = now() + (delay ? std::chrono::nanoseconds(delay) : kRequest);
+  self.state = Thread::State::Sleeping;
+  block(self, lock);
 }
 
 void Kernel::report() const {
@@ -1370,13 +1377,7 @@ void Kernel::svc(Thread& self, uint32_t number) {
       return;
     }
     r[0] = kOk;
-    // as Zakuro: a request lets the others run a little while
-    if (std::any_of(threads_.begin(), threads_.end(),
-                    [&](auto& t) { return t.get() != &self && t->state == Thread::State::Ready; })) {
-      self.wake_at = now() + kRequest;
-      self.state = Thread::State::Sleeping;
-      block(self, lock);
-    }
+    after_request(self, lock);
     break;
   }
   case 0x2B: { // GetProcessInfo(_, process, type) -> s64
