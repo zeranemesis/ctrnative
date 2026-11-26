@@ -1071,10 +1071,10 @@ void Kernel::svc(Thread& self, uint32_t number) {
     end_thread(self);
     c.exit = EXIT_UNWIND;
     return;
-  case 0x0A: { // SleepThread(ns as u64)
-    const uint64_t ns = uint64_t{r[1]} << 32 | r[0];
+  case 0x0A: { // SleepThread(ns as s64): none or less than none, a yield (a deadline the game computed, passed)
+    const int64_t ns = signed64(r[0], r[1]);
     r[0] = kOk;
-    if (ns == 0) {
+    if (ns <= 0) {
       const bool others = std::any_of(threads_.begin(), threads_.end(), [&](auto& t) {
         return t.get() != &self && (t->state == Thread::State::Ready || t->state == Thread::State::Running);
       });
@@ -1083,7 +1083,7 @@ void Kernel::svc(Thread& self, uint32_t number) {
       if (!others && !virtual_) break;
       self.wake_at = now() + kYield;
     } else {
-      self.wake_at = after_ns(now(), ns);
+      self.wake_at = after_ns(now(), static_cast<uint64_t>(ns));
     }
     self.state = Thread::State::Sleeping;
     block(self, lock);
