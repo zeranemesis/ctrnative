@@ -44,6 +44,7 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int, char**) {
   setenv("CTRN_ROM", (base + "/rom.3ds").c_str(), 0);
   setenv("CTRN_USER_DIR", (base + "/user").c_str(), 0);
   setenv("PICANATIVE_CACHE_DIR", (base + "/cache").c_str(), 0);
+  setenv("CTRN_SYSDATA", (base + "/sysdata").c_str(), 0); // the console's system data: <title id>.romfs (the PC's sysdata folders)
   setenv("CTRN_LAYOUT", "large", 0); // the Thor's 16:9 screen: the top screen large, the bottom one beside it
   // the module is found by name in the app's libraries; shaders.pnvs and pipelines.pnpl, beside its name, in base
   if (chdir(base.c_str()) != 0) std::printf("[android] %s: no such folder, shaders and pipelines not kept\n", base.c_str());
