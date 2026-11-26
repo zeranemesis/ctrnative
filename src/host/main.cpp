@@ -174,6 +174,11 @@ bool guard_hit(uintptr_t at) {
   if (at < linear || at >= linear + host::Memory::kFcramSize) return false;
   const uint32_t page = static_cast<uint32_t>((at - linear) >> 12);
   auto lock = g_guard.kernel->lock();
+  // the counts are the engine's hook's, which a present may call without the kernel's lock: under the engine's
+  struct Engine {
+    Engine() { pn_lock(g_guard.engine); }
+    ~Engine() { pn_unlock(g_guard.engine); }
+  } engine_lock;
   if (!g_guard.count[page]) return false; // released meanwhile (the caller checks), or never guarded
   ++g_guard.faults;
   pn_cpu_wrote(g_guard.engine, host::Memory::kFcram + (page << 12), 0x1000);
@@ -635,6 +640,9 @@ int main(int argc, char** argv) {
     host::Services::Input frame_input{input.buttons, input.circle_x, input.circle_y, input.touch_x, input.touch_y,
                                       input.touching != 0};
     test_input.apply(frames, frame_input);
+    // real time: the window presents after the kernel's lock is let go (the game's code runs meanwhile; the engine
+    // has its own lock). Fixed step: under it, each picture what the game had made at that refresh exactly
+    std::array<pn_screen, 2> shown_screens{};
     {
       auto lock = kernel.lock();
       test_input.write(frames, memory);
@@ -668,8 +676,9 @@ int main(int argc, char** argv) {
       // the earlier runs' pipelines, a few at each refresh while there are some (2 ms of it at most)
       if (warming && !fixed_step) warming = pn_warm_some(engine, 2000) != 0;
       const auto screens = gsp.screens();
-      if (window) pn_window_present(window, screens.data());
-      else if (look) pn_window_present(look, screens.data()); // no surface: only PN_INTERP's frames told apart
+      shown_screens = screens;
+      if (window && fixed_step) pn_window_present(window, screens.data());
+      else if (!window && look) pn_window_present(look, screens.data()); // no surface: only PN_INTERP's frames told apart
       // the game's frame rate: a new top-screen picture is a frame it finished
       if (screens[0].address != last_top && !shown)
         shown = true, std::printf("[host] first picture after %.2f s (frame %llu)\n",
@@ -744,6 +753,7 @@ int main(int argc, char** argv) {
       std::fflush(stdout);
       pictures = 0, rate_since = now, idle_at = idle, engine_at = engine;
     }
+    if (window && !fixed_step) pn_window_present(window, shown_screens.data());
     gfx_natives.frame();
     if (limit && ++frames >= limit) kernel.stop("frame limit reached");
     if (fixed_step) { // the game runs up to its next frame, audio blocks on the way; no waiting for the host's clock
@@ -764,12 +774,11 @@ int main(int argc, char** argv) {
     const auto now = std::chrono::steady_clock::now();
     if (next < now - period * 4) next = now; // far behind: no catching up in a burst
     // PN_INTERP=4: the window presents between the refreshes too (120 a second: a game at 30 shown 4 times per
-    // picture, picanative draws those between), the same screens, the game held meanwhile (one renderer)
+    // picture, picanative draws those between), the same screens, the game's code running meanwhile
     static const int between = window ? std::max(1, pn_window_interpolation(window) / 2) : 1;
     for (int k = 1; k < between; ++k) {
       std::this_thread::sleep_until(next - period + period * k / between);
-      auto lock = kernel.lock();
-      pn_window_present(window, gsp.screens().data());
+      pn_window_present(window, shown_screens.data()); // without the kernel's lock: the game's code runs meanwhile
     }
     std::this_thread::sleep_until(next);
   }
