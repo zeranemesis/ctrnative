@@ -26,6 +26,9 @@
 #include <fstream>
 #include <iterator>
 #include <thread>
+#include <array>
+#include <atomic>
+#include <mutex>
 #include <vector>
 
 #if defined(_WIN32)
@@ -507,6 +510,32 @@ int main(int argc, char** argv) {
   // CTRN_FIXED_STEP=1: the game's time is virtual, moved frame by frame and audio block by audio block: a run
   // replays the same (same inputs, same pictures), to compare two builds picture by picture
   const bool fixed_step = std::getenv("CTRN_FIXED_STEP") != nullptr;
+  // PN_INTERP in real time: the window presents at the display's own rate from a thread of its own (picanative draws
+  // the pictures between the game's, each where its time is), whatever this one waits for (the kernel's lock at each
+  // refresh of the console: a request of the game's may hold it some milliseconds). The display paces them (a queue of
+  // one or two): asked a little faster than it shows, each refresh has its picture
+  const double present_hz = window && !fixed_step ? pn_window_present_hz(window) : 0;
+  std::mutex shown_mutex;
+  std::array<pn_screen, 2> shown_now{};
+  std::atomic<bool> presenter_stop{false};
+  std::thread presenter;
+  const auto start_presenter = [&] {
+    pn_window_set_vsync(window, 1);
+    presenter = std::thread([&] {
+      const auto step = std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(1.0 / (present_hz * 1.002)));
+      for (auto at = std::chrono::steady_clock::now(); !presenter_stop; at += step) {
+        std::this_thread::sleep_until(at);
+        std::array<pn_screen, 2> screens;
+        {
+          std::lock_guard lock(shown_mutex);
+          screens = shown_now;
+        }
+        pn_window_present_time(window, std::chrono::duration<double>(at.time_since_epoch()).count());
+        pn_window_present(window, screens.data());
+        if (const auto now = std::chrono::steady_clock::now(); at < now - step * 8) at = now; // far behind: no burst
+      }
+    });
+  };
   kernel.set_virtual_time(fixed_step);
   kernel.start();
 
@@ -753,7 +782,15 @@ int main(int argc, char** argv) {
       std::fflush(stdout);
       pictures = 0, rate_since = now, idle_at = idle, engine_at = engine;
     }
-    if (window && !fixed_step) pn_window_present(window, shown_screens.data());
+    if (present_hz > 0) {
+      {
+        std::lock_guard lock(shown_mutex);
+        shown_now = shown_screens;
+      }
+      if (!presenter.joinable()) start_presenter();
+    } else if (window && !fixed_step) {
+      pn_window_present(window, shown_screens.data());
+    }
     gfx_natives.frame();
     if (limit && ++frames >= limit) kernel.stop("frame limit reached");
     if (fixed_step) { // the game runs up to its next frame, audio blocks on the way; no waiting for the host's clock
@@ -773,15 +810,10 @@ int main(int argc, char** argv) {
     next += period;
     const auto now = std::chrono::steady_clock::now();
     if (next < now - period * 4) next = now; // far behind: no catching up in a burst
-    // PN_INTERP=4: the window presents between the refreshes too (120 a second: a game at 30 shown 4 times per
-    // picture, picanative draws those between), the same screens, the game's code running meanwhile
-    static const int between = window ? std::max(1, pn_window_interpolation(window) / 2) : 1;
-    for (int k = 1; k < between; ++k) {
-      std::this_thread::sleep_until(next - period + period * k / between);
-      pn_window_present(window, shown_screens.data()); // without the kernel's lock: the game's code runs meanwhile
-    }
     std::this_thread::sleep_until(next);
   }
+  presenter_stop = true;
+  if (presenter.joinable()) presenter.join();
   const std::string why = kernel.wait();
   if (host::trace::on()) host::trace::report();
   gfx_natives.report();
