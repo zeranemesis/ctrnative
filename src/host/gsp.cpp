@@ -49,6 +49,18 @@ void Gsp::interrupt(Interrupt id) {
   uint8_t state[2];
   m.read(queue, state, 2);
   const uint32_t index = state[0], count = state[1];
+  // a refresh the title's interrupt thread has not taken yet is not queued twice. On the console that thread (a high
+  // priority) takes each at once, so there is never more than one waiting; here the host can starve it (a busy
+  // machine), and refreshes queued by the dozen filled the queue: a command list's or a transfer's end, dropped,
+  // was never seen (Super Mario 3D Land lost its P3D and PSC1 so under CTRN_TEST_STALL)
+  uint8_t entries[0x34];
+  m.read(queue + 0xC, entries, sizeof entries);
+  if (id == kPdc0 || id == kPdc1)
+    for (uint32_t i = 0; i < count && i < 0x34; ++i)
+      if (entries[(index + i) % 0x34] == id) {
+        if (event_ && event_->kind == Object::Kind::Event) kernel_.signal(static_cast<Event&>(*event_));
+        return;
+      }
   if (count >= 0x34) { // full: the hardware sets the error byte and drops it
     const uint8_t one = 1;
     m.write(queue + 2, &one, 1);
