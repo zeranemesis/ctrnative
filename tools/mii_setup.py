@@ -14,15 +14,10 @@ SIZE = 0x5C
 # the host's generic Mii (services.cpp, owner_mii), the editor's starting point
 def generic():
     m = bytearray(SIZE)
-    m[0x00], m[0x01], m[0x03] = 3, 1, 3 << 4
-    m[0x04:0x0C] = bytes([0xD2, 0x85, 0xA3, 0xBE, 0x0A, 0xDB, 0xF8, 0xDA])
-    struct.pack_into("<I", m, 0x0C, 0x8A5B2C1D)
-    m[0x10:0x16] = bytes([0x40, 0xF4, 0x07, 0x00, 0x00, 0x01])
-    m[0x2E], m[0x2F] = 0x40, 0x40
-    m[0x32], m[0x33] = 0x21, 0x01
-    struct.pack_into("<II", m, 0x34, 0x02684418, 0x26344614)
-    m[0x3C], m[0x3D], m[0x3E], m[0x3F], m[0x40], m[0x41] = 0x12, 0x81, 0x68, 0x17, 0x00, 0x0D
-    m[0x42], m[0x44], m[0x46], m[0x47] = 0x29, 0x52, 0x50, 0x48
+    m[0x00], m[0x02], m[0x03] = 3, 0x10, 0x30
+    m[0x04:0x18] = bytes.fromhex("D285B6B300C8850A" "98391EE4" "40F407B73710" "0000")
+    m[0x18:0x1A] = bytes.fromhex("A600")
+    m[0x2E:0x48] = bytes.fromhex("4040" "0000" "2101" "02684418" "26344614" "8112" "1768" "0D00" "0029" "0052" "4850")
     set_name(m, "Player")
     return m
 
@@ -184,7 +179,10 @@ def self_check():
         changed = [i for i in range(SIZE) if m[i] != before[i]]
         assert all(field[1] <= i < field[1] + field[2] for i in changed), field[0]
         m[:] = before
-    assert get_field(m, FIELDS[6]) == 0x21 and get_field(m, FIELDS[8]) == 0x18  # the generic one's hair and eyes
+    assert get_field(m, FIELDS[6]) == 0x21 and get_field(m, FIELDS[8]) == 2  # the generic one's hair and eyes
+    for field in FIELDS:  # the generic Mii within what the editor offers
+        values = field[5]
+        assert get_field(m, field) < (values if isinstance(values, int) else len(values)), field[0]
     assert imported(bytes(m) + b"\0\0\0\0") == m
     database = b"CFOG" + b"\0\0\0\0" + bytes(SIZE) + bytes(m)
     assert imported(database) == m

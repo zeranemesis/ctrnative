@@ -1054,6 +1054,8 @@ def main():
         subprocess.run([sys.executable, str(HERE / "shared_font.py"), str(stand_in)], check=True)
     env.setdefault("CTRN_SHARED_FONT", str(dump if dump.is_file() else stand_in))
     env["CTRN_MODULES_DIR"] = str(modules_dir)
+    # the console's system data: the owner's dump (<cache>/sysdata/<title id>.romfs), else the open-source stand-ins
+    env.setdefault("CTRN_SYSDATA", f"{args.cache / 'sysdata'};{HERE.parent / 'sysdata'}")
     # cheats, as Luma3DS has them: <cheats>/<title ID>.txt (Action Replay codes under [names]), <cheats> being
     # CTRN_CHEATS_DIR or %LOCALAPPDATA%/ctrnative/cheats; the codes on are the names in <title ID>.on, one a line
     # (or CTRN_CHEATS_ON=name;name); none by default

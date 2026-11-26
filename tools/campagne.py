@@ -14,7 +14,7 @@ sys.path.insert(0, str(HERE))
 import ctrn  # noqa: E402  (game_identity: the title ID, or why the ROM is not readable)
 
 ROOT = Path("D:/3dsnative")
-HOST = ROOT / "ctrnative/build/ctrnative.exe"
+HOST = Path(os.environ.get("CTRN_CAMPAIGN_HOST", ROOT / "ctrnative/build/ctrnative.exe"))  # a frozen copy for a long campaign
 RECOMP = ROOT / "3dsrecomp/target/release/3dsrecomp.exe"
 CLANG = Path("C:/Program Files/LLVM/bin/clang.exe")
 VCVARS = Path("C:/Program Files/Microsoft Visual Studio/18/Insiders/VC/Auxiliary/Build/vcvars64.bat")
