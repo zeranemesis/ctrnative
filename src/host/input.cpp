@@ -1,5 +1,6 @@
 #include "input.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -37,6 +38,15 @@ TestInput::TestInput() {
     for (std::string w; words >> w;) {
       if (w.rfind("x=", 0) == 0) { s.x = std::strtof(w.c_str() + 2, nullptr); continue; }
       if (w.rfind("y=", 0) == 0) { s.y = std::strtof(w.c_str() + 2, nullptr); continue; }
+      if (w.size() > 3 && w[0] == 'g' && w[1] >= 'x' && w[1] <= 'z' && w[2] == '=') {
+        s.gyro[w[1] - 'x'] = std::strtof(w.c_str() + 3, nullptr);
+        continue;
+      }
+      if (w.rfind("accel=", 0) == 0) {
+        s.accel = std::sscanf(w.c_str() + 6, "%f,%f,%f", &s.accel_g[0], &s.accel_g[1], &s.accel_g[2]) == 3;
+        if (!s.accel) std::fprintf(stderr, "[input] an acceleration without x,y,z: %s\n", w.c_str());
+        continue;
+      }
       if (w.rfind("touch=", 0) == 0) {
         unsigned tx = 0, ty = 0;
         s.touch = std::sscanf(w.c_str() + 6, "%u,%u", &tx, &ty) == 2 && tx < 320 && ty < 240;
@@ -80,6 +90,8 @@ void TestInput::apply(uint64_t frame, Services::Input& input) const {
     if (frame >= s.from && frame < s.to) {
       input.buttons |= s.buttons, input.circle_x += s.x, input.circle_y += s.y;
       if (s.touch) input.touching = true, input.touch_x = s.touch_x, input.touch_y = s.touch_y;
+      for (int i = 0; i < 3; ++i) input.gyro[i] += s.gyro[i];
+      if (s.accel) std::copy(s.accel_g, s.accel_g + 3, input.accel);
     }
 }
 

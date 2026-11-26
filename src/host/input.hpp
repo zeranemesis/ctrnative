@@ -5,6 +5,9 @@
 //   CTRN_TAP_AT=x,y         a touch there for 6 frames every 60 (bottom screen pixels)
 //   CTRN_INPUT_SCRIPT=file  lines "from to BUTTON... [x=..] [y=..] [touch=x,y]": held on frames [from, to)
 //                           (x, y: the circle pad, -1 to 1; touch: a bottom screen pixel, held as long)
+//                           also "gx=.. gy=.. gz=..": the console turning, in degrees per second about its x, y, z
+//                           axes (added, like x and y), and "accel=x,y,z": its acceleration in G (gravity included;
+//                           without it, a console lying still: 0,-1,0); read only by a game that enabled the sensor
 //                           also "w32=ADDRESS:VALUE" / "w8=ADDRESS:VALUE" (hex): written into the game's memory on each
 //                           of those frames, to put a test where a player would take hours (a level, a course);
 //                           ADDRESS "*P+O" is O past the pointer stored at P
@@ -28,6 +31,8 @@ private:
     float x = 0, y = 0;
     bool touch = false;
     uint16_t touch_x = 0, touch_y = 0;
+    float gyro[3] = {0, 0, 0}, accel_g[3] = {0, 0, 0};
+    bool accel = false;
     struct Write { uint32_t pointer = 0, address = 0, value = 0, size = 4; bool indirect = false; };
     std::vector<Write> writes;
   };
