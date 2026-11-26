@@ -26,6 +26,9 @@ public:
     float circle_x = 0, circle_y = 0; // -1 to 1, up and right positive
     uint16_t touch_x = 0, touch_y = 0;
     bool touching = false;
+    // the motion sensors, in the console's axes: acceleration in G (a console lying still, screen up: gravity,
+    // -1 on y, as Citra reads it, inferred) and angular rate in degrees per second
+    float accel[3] = {0, -1, 0}, gyro[3] = {0, 0, 0};
   };
   // the screens' vertical blank: the inputs into HID's shared memory, then its events
   void vblank(Kernel& kernel, const Input& input);
@@ -62,6 +65,9 @@ private:
   uint32_t hid_previous_ = 0;     // the buttons of the last entry
   uint32_t hid_index_ = 7;        // the last entry written, of 8
   uint64_t hid_reset_tick_ = 0;   // when the index last came back to 0
+  // the accelerometer's and gyroscope's rings (8 and 32 entries): the last index, the last reset, the next sample
+  uint32_t accel_index_ = 7, gyro_index_ = 31;
+  uint64_t accel_reset_tick_ = 0, gyro_reset_tick_ = 0, accel_next_ = 0, gyro_next_ = 0;
   std::shared_ptr<Event> hid_events_[5];
   std::shared_ptr<Event> ir_events_[3]; // ir:USER's receive, send and connection status: never signaled, nothing plugged
   std::shared_ptr<Event> nfc_events_[2]; // nfc:u's tag in range, out of range: never signaled, no amiibo

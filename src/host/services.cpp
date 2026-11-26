@@ -1144,6 +1144,14 @@ bool Services::cfg(Kernel& kernel, uint32_t* c) {
   }
 }
 
+namespace {
+// the motion sensors' units in HID's entries. Sure: the gyroscope's, the coefficient a console's hid:USER gives
+// (14.375, the ITG-3270's datasheet sensitivity too). Inferred from Citra (measured by its authors on a console, not
+// here): 512 per G for the accelerometer, and the sample periods, about 104 Hz and 101 Hz
+constexpr float kGyroRawPerDps = 14.375f, kAccelPerG = 512.0f;
+constexpr uint64_t kAccelPeriod = kTicksPerSecond / 104, kGyroPeriod = kTicksPerSecond / 101;
+} // namespace
+
 bool Services::hid(Kernel& kernel, uint32_t* c) {
   const uint32_t command = c[0] >> 16;
   switch (command) {
@@ -1161,18 +1169,26 @@ bool Services::hid(Kernel& kernel, uint32_t* c) {
     for (int i = 0; i < 5; ++i) c[4 + i] = kernel.add_handle(hid_events_[i]);
     return true;
   }
-  case 0x0011: ++accelerometer_users_, reply(c, command); return true;
+  // Enable/DisableAccelerometer, Enable/DisableGyroscopeLow: the sensor is sampled from the first user on (vblank)
+  case 0x0011: accel_next_ = accelerometer_users_++ ? accel_next_ : kernel.ticks(), reply(c, command); return true;
   case 0x0012: accelerometer_users_ -= accelerometer_users_ > 0, reply(c, command); return true;
-  case 0x0013: ++gyroscope_users_, reply(c, command); return true;
+  case 0x0013: gyro_next_ = gyroscope_users_++ ? gyro_next_ : kernel.ticks(), reply(c, command); return true;
   case 0x0014: gyroscope_users_ -= gyroscope_users_ > 0, reply(c, command); return true;
-  case 0x0015: { // GetGyroscopeLowRawToDpsCoefficient
-    const float coefficient = 14.375f;
+  case 0x0015: { // GetGyroscopeLowRawToDpsCoefficient: the raw units per degree per second the entries hold
     uint32_t bits;
-    std::memcpy(&bits, &coefficient, 4);
+    std::memcpy(&bits, &kGyroRawPerDps, 4);
     reply(c, command, {bits});
     return true;
   }
-  case 0x0016: reply(c, command, {0, 0, 0, 0, 0}); return true; // GetGyroscopeLowCalibrateParam
+  case 0x0016: { // GetGyroscopeLowCalibrateParam: per axis (s16) zero point, positive and negative unit points
+    // inferred: no drift and +-6700, the values Citra's authors read from a console (their meaning is not documented);
+    // all zeros, as before, is no console's calibration
+    const int16_t param[10] = {0, 6700, -6700, 0, 6700, -6700, 0, 6700, -6700, 0};
+    uint32_t w[5];
+    std::memcpy(w, param, sizeof w);
+    reply(c, command, {w[0], w[1], w[2], w[3], w[4]});
+    return true;
+  }
   case 0x0017: reply(c, command, {0x3F}); return true;          // GetSoundVolume
   default: return false;
   }
@@ -1342,9 +1358,6 @@ bool Services::section_in_rom(uint32_t kind, const char* name, HostFile& out) {
   return true;
 }
 
-// HID's shared memory, as the console's HID module fills it (3dbrew, "HID Shared Memory"):
-// the pad at 0x00 and the touch screen at 0xA8, each a ring of 8 entries the game reads
-// from the latest index; the tick at the head changes each time the index comes back to 0
 std::filesystem::path Services::save_root(uint64_t id) const {
   const char* user = std::getenv("CTRN_USER_DIR");
   char name[17];
@@ -1359,8 +1372,12 @@ std::filesystem::path Services::extdata_root(bool shared, uint64_t id) const {
   return std::filesystem::path(user ? user : "user") / "extdata" / (shared ? "shared" : "game") / name;
 }
 
+// HID's shared memory, as the console's HID module fills it (3dbrew, "HID Shared Memory"):
+// the pad at 0x00 and the touch screen at 0xA8, each a ring of 8 entries the game reads
+// from the latest index; the tick at the head changes each time the index comes back to 0
 void Services::vblank(Kernel& kernel, const Input& input) {
   if (!hid_events_[0]) return;
+  bool accel = false, gyro = false; // new samples
   if (uint8_t* m = kernel.memory().physical(hid_physical_, 0x1000)) {
     auto put32 = [&](uint32_t at, uint32_t v) { std::memcpy(m + at, &v, 4); };
     auto put16 = [&](uint32_t at, int32_t v) { const uint16_t w = static_cast<uint16_t>(v); std::memcpy(m + at, &w, 2); };
@@ -1393,11 +1410,42 @@ void Services::vblank(Kernel& kernel, const Input& input) {
       put16(at, input.touching ? input.touch_x : 0), put16(at + 2, input.touching ? input.touch_y : 0);
       put32(at + 4, input.touching ? 1 : 0);
     }
+    // the accelerometer at 0x108, a ring of 8, and the gyroscope at 0x158, a ring of 32 (3dbrew; Citra's layout
+    // agrees): x, y, z s16 entries from 0x20, the latest at the index (0x10), the head's ticks as the pad's. Sampled
+    // at each sensor's own rate up to now, only while a game has it enabled, as the console's HID module does
+    const auto s16 = [](float v) { return static_cast<int32_t>(v > 32767 ? 32767 : v < -32768 ? -32768 : v); };
+    const auto sample = [&](uint32_t base, uint32_t ring, uint64_t period, uint64_t& next, uint32_t& index,
+                            uint64_t& reset, const int32_t (&entry)[3], const int32_t (&raw)[3]) {
+      const uint64_t now = kernel.ticks();
+      if (now > next + ring * period) next = now - (ring - 1) * period; // a long stall: the ring's worth, not more
+      bool any = false;
+      for (; next <= now; next += period, any = true) {
+        index = (index + 1) % ring;
+        if (index == 0) put64(base + 8, reset), put64(base, next), reset = next;
+        for (int i = 0; i < 3; ++i) put16(base + 0x20 + index * 6 + i * 2, entry[i]);
+        put32(base + 0x10, index);
+      }
+      for (int i = 0; i < 3; ++i) put16(base + 0x18 + i * 2, raw[i]);
+      return any;
+    };
+    // inferred from Citra (its authors compared with a console): the raw entries, the sensor's own axes, about
+    // twice the accelerometer's entries and the gyroscope's as they are, both reordered
+    if (accelerometer_users_) {
+      const int32_t a[3] = {s16(input.accel[0] * kAccelPerG), s16(input.accel[1] * kAccelPerG),
+                            s16(input.accel[2] * kAccelPerG)};
+      accel = sample(0x108, 8, kAccelPeriod, accel_next_, accel_index_, accel_reset_tick_, a,
+                     {-2 * a[0], -2 * a[2], 2 * a[1]});
+    }
+    if (gyroscope_users_) {
+      const int32_t g[3] = {s16(input.gyro[0] * kGyroRawPerDps), s16(input.gyro[1] * kGyroRawPerDps),
+                            s16(input.gyro[2] * kGyroRawPerDps)};
+      gyro = sample(0x158, 32, kGyroPeriod, gyro_next_, gyro_index_, gyro_reset_tick_, g, {g[0], g[2], -g[1]});
+    }
   }
   kernel.signal(*hid_events_[0]); // the pad
   kernel.signal(*hid_events_[1]); // the touch screen
-  if (accelerometer_users_) kernel.signal(*hid_events_[2]);
-  if (gyroscope_users_) kernel.signal(*hid_events_[3]);
+  if (accel) kernel.signal(*hid_events_[2]);
+  if (gyro) kernel.signal(*hid_events_[3]);
 }
 
 namespace cec {

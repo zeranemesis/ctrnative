@@ -106,7 +106,7 @@ code, décompressé, l'exheader, le titre et la RomFS dans la ROM).
 | `CTRN_LAYOUT` | `stacked`, `side`, `large` ou `top` (F10 change) |
 | `CTRN_SHOT_EVERY=n`, `CTRN_SHOT_DIR` | les deux écrans toutes les n images (`f*.ppm`, `b*.ppm`) |
 | `CTRN_PRESS_A=1`, `CTRN_TAP_AT=x,y` | essais sans joueur : A, ou un toucher, 6 images sur 60 |
-| `CTRN_INPUT_SCRIPT` | essais : lignes `début fin TOUCHES… [x=..] [y=..]`, en images |
+| `CTRN_INPUT_SCRIPT` | essais : lignes `début fin TOUCHES… [x=..] [y=..] [touch=x,y] [gx=.. gy=.. gz=..] [accel=x,y,z]`, en images (gx/gy/gz : la console tourne, en degrés par seconde ; accel : son accélération en G, sinon posée à plat 0,-1,0 ; détail dans `src/host/input.hpp`) |
 | `CTRN_LOG_THREADS=1` | chaque thread créé, avec sa priorité et sa pile |
 | `CTRN_LOG_IPC=1` | chaque requête aux services, au fil de la partie (sauf GPU, DSP, fichiers) |
 | `CTRN_SVC_STATS=1` | en fin de partie : appels système, requêtes, et ce que chaque thread attend |
