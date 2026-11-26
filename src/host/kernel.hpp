@@ -90,8 +90,9 @@ struct Thread : Object {
   std::condition_variable baton; // notified when it may run
   void* fiber = nullptr;         // with fibers: its stack and registers, switched to when it may run
   // a wait
-  std::vector<std::shared_ptr<Object>> waiting;
+  std::vector<std::shared_ptr<Object>> waiting; // the objects of a WaitSynchronization, or the arbiter waited on
   bool wait_all = false;
+  uint32_t arbiter_address = 0; // the address waited on, with an arbiter
   Clock::time_point wake_at = Clock::time_point::max();
   uint32_t result0 = 0, result1 = 0; // what the blocking svc returns when it wakes
   Clock::time_point running_since{};

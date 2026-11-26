@@ -458,7 +458,14 @@ void Kernel::pass() {
       break;
     }
     case Thread::State::WaitArbiter:
-      if (now >= t->wake_at) t->state = Thread::State::Ready, t->result0 = kTimeout;
+      if (now >= t->wake_at) {
+        t->state = Thread::State::Ready, t->result0 = kTimeout;
+        if (!t->waiting.empty()) { // its place in the arbiter's line goes with it
+          auto& line = static_cast<Arbiter&>(*t->waiting[0]).waiting;
+          line.erase(std::remove_if(line.begin(), line.end(), [&](auto& w) { return w.first == t.get(); }), line.end());
+          t->waiting.clear();
+        }
+      }
       break;
     default: break;
     }
@@ -1236,11 +1243,16 @@ void Kernel::svc(Thread& self, uint32_t number) {
       if (arbiter)
         for (auto it = arbiter->waiting.begin(); it != arbiter->waiting.end() && (value < 0 || woken < value);) {
           Thread* t = it->first;
-          if (it->second == address && t->state == Thread::State::WaitArbiter) {
+          // a thread waits here while its own wait is on this arbiter and address: a stale place (its wait timed out,
+          // it waits elsewhere now) woken in place of the waiter here left that one asleep for good
+          const bool here = t->state == Thread::State::WaitArbiter && !t->waiting.empty() &&
+                            t->waiting[0].get() == arbiter && t->arbiter_address == it->second;
+          if (here && it->second == address) {
             t->state = Thread::State::Ready, t->result0 = kOk;
+            t->waiting.clear();
             ++woken;
           }
-          if (it->second == address || t->state != Thread::State::WaitArbiter) it = arbiter->waiting.erase(it);
+          if (it->second == address || !here) it = arbiter->waiting.erase(it);
           else ++it;
         }
       r[0] = kOk;
@@ -1253,7 +1265,8 @@ void Kernel::svc(Thread& self, uint32_t number) {
       break;
     }
     if (type == 2 || type == 4) memory_.write32(address, static_cast<uint32_t>(current - 1));
-    if (arbiter) arbiter->waiting.emplace_back(&self, address);
+    if (arbiter) arbiter->waiting.emplace_back(&self, address), self.waiting = {o};
+    self.arbiter_address = address;
     self.wake_at = (type == 3 || type == 4) && timeout >= 0 ? after_ns(now(), static_cast<uint64_t>(timeout))
                                                              : Clock::time_point::max();
     self.state = Thread::State::WaitArbiter;
