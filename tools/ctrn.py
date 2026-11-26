@@ -1088,9 +1088,15 @@ def main():
         code_returned = run.wait()
         if saved is not None:
             print(f"[ctrn] module {saved}: translating it with the others, rebuilding", flush=True)
+            # still without code after this build (a module with none): the host goes on with it, no new build
+            # shortcut: forgotten at the next launch, which builds such a module once more
+            env["CTRN_MODULES_REBUILT"] = ";".join(filter(None, [env.get("CTRN_MODULES_REBUILT"), saved]))
             build()
             continue
         if missing is None or not text_start <= missing < text_start + text_pages * 0x1000:
+            if missing is not None:
+                print(f"[ctrn] {missing:08X} is outside the game's code (a loaded module, data): no hint for it",
+                      flush=True)
             sys.exit(code_returned)
         if missing in [int(word, 16) for word in hints.read_text().split()]:
             sys.exit(f"[ctrn] {missing:08X} is a hint already and still not translated: 3dsrecomp needs a fix")

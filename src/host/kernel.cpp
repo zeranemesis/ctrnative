@@ -374,12 +374,19 @@ void Kernel::stop(const std::string& why) {
 void Kernel::native_call(Thread& self, const std::function<void()>& work) {
   auto lock = this->lock();
   work();
-  if (std::any_of(threads_.begin(), threads_.end(),
-                  [&](auto& t) { return t.get() != &self && t->state == Thread::State::Ready; })) {
-    self.wake_at = now() + kRequest;
-    self.state = Thread::State::Sleeping;
-    block(self, lock);
-  }
+  after_request(self, lock);
+}
+
+// the time the console's service took (delay_reply) the client sleeps out, its other threads running; without
+// one, as Zakuro, a request lets the others run a little while
+void Kernel::after_request(Thread& self, std::unique_lock<std::mutex>& lock) {
+  const uint64_t delay = std::exchange(reply_delay_ns_, 0);
+  if (!delay && std::none_of(threads_.begin(), threads_.end(),
+                             [&](auto& t) { return t.get() != &self && t->state == Thread::State::Ready; }))
+    return;
+  self.wake_at = now() + (delay ? std::chrono::nanoseconds(delay) : kRequest);
+  self.state = Thread::State::Sleeping;
+  block(self, lock);
 }
 
 void Kernel::report() const {
@@ -1005,7 +1012,10 @@ void Kernel::svc(Thread& self, uint32_t number) {
   }
   test_stall();
   auto lock = this->lock();
-  ++svc_sites_[{number, r[14]}];
+  // counted for CTRN_SVC_STATS's report only: a map lookup at each call is the host's own cost, millions a second
+  // under a thread that yields in a loop (Paper Mario: Sticker Star's idle thread)
+  static const bool stats = std::getenv("CTRN_SVC_STATS") != nullptr;
+  if (stats) ++svc_sites_[{number, r[14]}];
   // the game's time moves on as it works; the host's natives (0xF0) cost it nothing: with or without them, the same run
   if (virtual_ && number != 0xF0) vt_ns_ += kSvcNanoseconds;
   auto signed64 = [](uint32_t low, uint32_t high) { return static_cast<int64_t>(uint64_t{high} << 32 | low); };
@@ -1114,6 +1124,10 @@ void Kernel::svc(Thread& self, uint32_t number) {
     const int64_t ns = signed64(r[0], r[1]);
     r[0] = kOk;
     if (ns <= 0) {
+      // real time: a yield is where a thread woken meanwhile (its deadline passed, the host signaled) takes the core,
+      // as on the console. Without this look, a thread yielding in a loop with nobody else ready (Paper Mario: Sticker
+      // Star's prio 63 idle thread, millions of times a second) kept the core up to its budget's end, ~10 ms of calls
+      if (!virtual_) pass();
       const bool others = std::any_of(threads_.begin(), threads_.end(), [&](auto& t) {
         return t.get() != &self && (t->state == Thread::State::Ready || t->state == Thread::State::Running);
       });
@@ -1403,7 +1417,7 @@ void Kernel::svc(Thread& self, uint32_t number) {
     {
       char key[64];
       std::snprintf(key, sizeof key, "%s %04x from %08x", service.c_str(), command[0] >> 16, r[14]);
-      ++requests_[key];
+      if (stats) ++requests_[key];
       // CTRN_LOG_IPC=1: every request as it goes (what a game that stops was asking last)
       // (CTRN_LOG_IPC=all: GPU, DSP and file requests too)
       static const char* log_ipc = std::getenv("CTRN_LOG_IPC");
@@ -1422,13 +1436,7 @@ void Kernel::svc(Thread& self, uint32_t number) {
       return;
     }
     r[0] = kOk;
-    // as Zakuro: a request lets the others run a little while
-    if (std::any_of(threads_.begin(), threads_.end(),
-                    [&](auto& t) { return t.get() != &self && t->state == Thread::State::Ready; })) {
-      self.wake_at = now() + kRequest;
-      self.state = Thread::State::Sleeping;
-      block(self, lock);
-    }
+    after_request(self, lock);
     break;
   }
   case 0x2B: { // GetProcessInfo(_, process, type) -> s64

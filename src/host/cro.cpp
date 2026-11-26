@@ -82,6 +82,16 @@ bool Cro::tag_address(uint32_t base, uint32_t tag, uint32_t& out) const {
   return true;
 }
 
+// Where a relocation of the module being loaded is written: one in its data goes to the copy still in the module's
+// buffer, which the game copies to the data's address once the load returns (as the internal ones, below). Written
+// at that address they were lost: Mario Sports Superstars' uniform_core called a null import (6 of them, from the
+// static module) and stopped after 12 frames
+uint32_t Cro::written_at(uint32_t base, uint32_t tag, uint32_t target) const {
+  Segment s;
+  if (base != loading_base_ || !loading_data_ || !segment(base, tag_segment(tag), s) || s.kind != kData) return target;
+  return loading_data_ + tag_offset(tag);
+}
+
 uint32_t Cro::unresolved_handler(uint32_t base) const {
   uint32_t address = 0;
   tag_address(base, field(base, kOnUnresolved), address);
@@ -112,7 +122,7 @@ void Cro::relocate_batch(uint32_t base, uint32_t batch, uint32_t symbol, bool re
     const uint8_t kind = read8(address + 4);
     const bool end = read8(address + 5) != 0;
     uint32_t target;
-    if (tag_address(base, tag, target)) relocate(target, kind, addend, symbol, target);
+    if (tag_address(base, tag, target)) relocate(written_at(base, tag, target), kind, addend, symbol, target);
     if (end) break;
     if (address > batch + kRelocationEntry * 0x1000) { // a malformed table must not loop forever
       std::printf("[host] ldr:ro: the relocation batch at %08x has no end\n", batch);
@@ -145,6 +155,7 @@ bool Cro::rebase(uint32_t base, uint32_t size, uint32_t data, uint32_t data_size
         return false;
       }
       previous_data = s.offset + base;
+      loading_base_ = base, loading_data_ = previous_data;
       s.offset = data;
     } else if (s.kind == kBss && s.size) {
       if (s.size > bss_size) {
@@ -211,7 +222,8 @@ void Cro::reset_external_relocations(uint32_t base) {
     if (handler) {
       uint32_t target;
       if (tag_address(base, memory_.read32(entry), target))
-        relocate(target, read8(entry + 4), memory_.read32(entry + 8), handler, target);
+        relocate(written_at(base, memory_.read32(entry), target), read8(entry + 4), memory_.read32(entry + 8), handler,
+                 target);
     }
     write8(entry + 6, 0);
   }
@@ -440,6 +452,7 @@ bool Cro::load(uint32_t base, uint32_t size, uint32_t data, uint32_t data_size, 
   import_named(base);
   import_from_modules(base);
   export_to_loaded(index);
+  loading_base_ = loading_data_ = 0; // the game copies the data out next: from then on it is at its address
   fixed = fix(base, size, fix_level);
   return true;
 }
