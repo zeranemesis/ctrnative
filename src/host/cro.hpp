@@ -53,6 +53,7 @@ private:
   bool segment(uint32_t base, uint32_t index, Segment& out) const;
   void set_segment(uint32_t base, uint32_t index, const Segment& s);
   bool tag_address(uint32_t base, uint32_t tag, uint32_t& out) const;
+  uint32_t written_at(uint32_t base, uint32_t tag, uint32_t target) const;
   uint32_t unresolved_handler(uint32_t base) const;
 
   void relocate(uint32_t target, uint8_t kind, uint32_t addend, uint32_t symbol, uint32_t target_final);
@@ -82,6 +83,7 @@ private:
   uint32_t crs_ = 0;
   std::vector<Module> modules_; // the static module first, then the loaded ones, oldest first
   std::vector<std::string> unresolved_;
+  uint32_t loading_base_ = 0, loading_data_ = 0; // the module being loaded and its data still in its buffer
 };
 
 } // namespace host

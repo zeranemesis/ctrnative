@@ -942,12 +942,17 @@ bool Services::ldr_ro(Kernel& kernel, uint32_t* c) {
       if (const char* dir = std::getenv("CTRN_MODULES_DIR")) {
         const std::filesystem::path path = std::filesystem::path(dir) / (name + ".cro");
         std::error_code ignored;
-        if (!std::filesystem::exists(path, ignored)) {
+        const bool saved = std::filesystem::exists(path, ignored);
+        if (!saved) {
           std::filesystem::create_directories(dir, ignored);
           std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(original.data()),
                                                       static_cast<std::streamsize>(original.size()));
-          kernel.stop("module " + name + " saved for translation");
         }
+        // saved by an earlier start yet not in the module (one built before it, or with a stale object): built
+        // again, once; the launcher names in CTRN_MODULES_REBUILT those it built again this start
+        const char* rebuilt = std::getenv("CTRN_MODULES_REBUILT");
+        if (!saved || (";" + std::string(rebuilt ? rebuilt : "") + ";").find(";" + name + ";") == std::string::npos)
+          kernel.stop("module " + name + " saved for translation");
       }
     }
     static const bool log = std::getenv("CTRN_LOG_CRO") != nullptr;
