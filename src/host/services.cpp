@@ -25,6 +25,16 @@ void reply(uint32_t* c, uint32_t command, std::initializer_list<uint32_t> values
 
 std::string read_path(Kernel& kernel, uint32_t type, uint32_t size, uint32_t address);
 
+// The console's time for a file request, which its client waits out while its other threads run: Azahar's
+// measures of an O3DS (its archives' delay generators), an open by archive, a read by length on the game card
+// (RomFS) or the SD card (save data, extra data, SD). A job that reports its progress as it goes is seen going:
+// Super Mario Maker's pigeon eats its beans as the 221 course files go by, and waits for the last ones.
+constexpr uint64_t kOpenRomFsNs = 9438006, kOpenExtDataNs = 3085068, kOpenSdNs = 269082;
+uint64_t read_ns(bool rom, uint32_t size) {
+  return rom ? std::max<uint64_t>(uint64_t{size} * 94 + 582778, 663124)
+             : std::max<uint64_t>(uint64_t{size} * 183 + 524879, 631826);
+}
+
 // A RomFS (level 3) holding files at its root, laid out as Zakuro's builder
 // lays them out (its romfs_build.rs): the root, a nameless content directory,
 // the files' data 16-aligned after the metadata.
@@ -337,6 +347,7 @@ bool Services::handle(Kernel& kernel, Thread& thread, const std::string& service
       return true;
     }
     case 0x0803: { // OpenFileDirectly(transaction, archive, archive path type, size, file path type, size, flags, attributes, <archive path>, <file path>)
+      kernel.delay_reply(kOpenRomFsNs); // the game's or a system title's NCCH
       uint32_t archive_path[4] = {}, file_path[5] = {};
       kernel.memory().read(c[10], archive_path, std::min<uint32_t>(c[4], sizeof archive_path));
       kernel.memory().read(c[12], file_path, std::min<uint32_t>(c[6], sizeof file_path));
@@ -406,6 +417,9 @@ bool Services::handle(Kernel& kernel, Thread& thread, const std::string& service
       const uint64_t archive = c[2] | uint64_t{c[3]} << 32;
       const auto found = archives_.find(archive);
       if (found == archives_.end()) return false;
+      kernel.delay_reply(found->second == kSelfNcch                                         ? kOpenRomFsNs
+                         : found->second.parent_path().parent_path().filename() == "extdata" ? kOpenExtDataNs
+                                                                                              : kOpenSdNs);
       const uint32_t flags = c[6];
       if (found->second == kSelfNcch) { // a 12-byte binary path, its first word 0: the RomFS, from its level 3
         // a 12-byte binary path: kind 0 the RomFS (from its level 3), kind 2 an ExeFS file by name
@@ -1251,6 +1265,7 @@ bool Services::fs_file(Kernel& kernel, uint32_t id, uint32_t* c) {
       const uint32_t size = c[3], to = c[5];
       const uint32_t read = offset < bytes.size() ? static_cast<uint32_t>(std::min<uint64_t>(size, bytes.size() - offset)) : 0;
       if (read) kernel.memory().write(to, bytes.data() + offset, read);
+      kernel.delay_reply(read_ns(true, size));
       c[0] = header(command, 2, 2), c[1] = kOk, c[2] = read, c[3] = size << 4 | 0xC, c[4] = to;
       return true;
     }
@@ -1277,6 +1292,7 @@ bool Services::fs_file(Kernel& kernel, uint32_t id, uint32_t* c) {
     in.read(bytes.data(), wanted);
     const uint32_t read = static_cast<uint32_t>(std::max<std::streamsize>(in.gcount(), 0));
     kernel.memory().write(to, bytes.data(), read);
+    kernel.delay_reply(read_ns(host_file.slice, size));
     c[0] = header(command, 2, 2), c[1] = kOk, c[2] = read, c[3] = size << 4 | 0xC, c[4] = to;
     return true;
   }

@@ -135,6 +135,8 @@ public:
   // runs `work` with the lock, then lets the others run a little while, as a
   // request does (so scheduling stays as it was)
   void native_call(Thread& self, const std::function<void()>& work);
+  // a service, with the lock: the console takes this long to answer the request under way (its client waits)
+  void delay_reply(uint64_t ns) { reply_delay_ns_ = ns; }
 
   // for services and the host: objects, handles, events
   uint32_t add_handle(std::shared_ptr<Object> object);
@@ -183,6 +185,8 @@ private:
   void hand_to(Thread* next);
   void block(Thread& self, std::unique_lock<std::mutex>& lock);
   void give_way(Thread& self, std::unique_lock<std::mutex>& lock);
+  void after_request(Thread& self, std::unique_lock<std::mutex>& lock);
+  uint64_t reply_delay_ns_ = 0;
   void spend_slice(Thread& self, std::unique_lock<std::mutex>& lock);
   bool signaled(const Object& object, const Thread& waiter) const;
   void acquire(Object& object, Thread& waiter);
