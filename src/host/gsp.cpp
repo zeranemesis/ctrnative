@@ -292,7 +292,7 @@ bool Gsp::handle(Thread& thread, uint32_t* c) {
     reply();
     return true;
   case 0x0008: // FlushDataCache(address, size): the CPU wrote what the GPU will read
-    { Timed t{kind_seconds[1]}; pn_cpu_wrote(engine_, physical(c[1]), c[2]); }
+    { Timed t{kind_seconds[1]}; pn_cpu_flushed(engine_, physical(c[1]), c[2]); }
     reply();
     return true;
   case 0x0009: // InvalidateDataCache(address, size): the CPU will read what the GPU wrote
