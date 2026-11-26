@@ -523,8 +523,18 @@ int main(int argc, char** argv) {
   const auto start_presenter = [&] {
     pn_window_set_vsync(window, 1);
     presenter = std::thread([&] {
-      const auto step = std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(1.0 / (present_hz * 1.002)));
+      // the rate is the display's the window is on: moved to another (144 Hz to 60), it follows within a second
+      double hz = present_hz;
+      auto step = std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(1.0 / (hz * 1.002)));
+      std::printf("[host] presenting %.1f times a second (the display's rate)\n", hz);
+      uint64_t count = 0;
       for (auto at = std::chrono::steady_clock::now(); !presenter_stop; at += step) {
+        if (++count % 64 == 0)
+          if (const double now_hz = pn_window_present_hz(window); now_hz > 0 && now_hz != hz) {
+            hz = now_hz;
+            step = std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(1.0 / (hz * 1.002)));
+            std::printf("[host] presenting %.1f times a second now (the window is on another display)\n", hz);
+          }
         std::this_thread::sleep_until(at);
         std::array<pn_screen, 2> screens;
         {
