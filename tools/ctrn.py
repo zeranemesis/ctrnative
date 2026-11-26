@@ -258,40 +258,87 @@ def unpacked(data):
                     out.append(c)
                     ring[r], r = c, (r + 1) & 0xFFF
         return bytes(out)
-    if len(data) > 8 and data[0] in (0x10, 0x11):  # Nintendo's LZ: flags most significant bit first
-        size, i = struct.unpack_from("<I", data, 0)[0] >> 8, 4
-        if size == 0:
-            size, i = struct.unpack_from("<I", data, 4)[0], 8
+    if len(data) > 8 and data[0] in (0x10, 0x11):
+        size = struct.unpack_from("<I", data, 0)[0] >> 8 or struct.unpack_from("<I", data, 4)[0]
         if not len(data) < size <= 16 * len(data):  # what a compressed file would be
             return None
-        try:
-            while len(out) < size:
-                flags = data[i]
-                i += 1
-                for b in range(7, -1, -1):
-                    if len(out) >= size:
-                        break
-                    if not flags >> b & 1:
-                        out.append(data[i])
-                        i += 1
-                        continue
-                    b0, b1 = data[i], data[i + 1]
-                    if data[0] == 0x10 or b0 >> 4 > 1:
-                        n, distance, i = (b0 >> 4) + (3 if data[0] == 0x10 else 1), ((b0 & 0xF) << 8 | b1) + 1, i + 2
-                    elif b0 >> 4 == 0:
-                        n, distance, i = ((b0 & 0xF) << 4 | b1 >> 4) + 0x11, ((b1 & 0xF) << 8 | data[i + 2]) + 1, i + 3
-                    else:
-                        b2, b3 = data[i + 2], data[i + 3]
-                        n, distance, i = ((b0 & 0xF) << 12 | b1 << 4 | b2 >> 4) + 0x111, ((b2 & 0xF) << 8 | b3) + 1, i + 4
-                    start = len(out) - distance
-                    if start < 0:
-                        return None
+        return (lz(data, 0) or (None,))[0]
+    return None
+
+
+def lz(data, at, holds=None):
+    """(output, end) of Nintendo's LZ10/LZ11 stream at data[at] (flags most significant bit first), else None; with
+    holds, None as soon as its input is past holds without "DVLB" in its output"""
+    kind, out = data[at], bytearray()
+    size, i = struct.unpack_from("<I", data, at)[0] >> 8, at + 4
+    if size == 0:
+        size, i = struct.unpack_from("<I", data, at + 4)[0], at + 8
+    if not 16 <= size <= min(16 * (len(data) - at), 64 << 20):  # what a compressed stream would be (a 3DS has 128 MiB)
+        return None
+    try:
+        while len(out) < size:
+            if holds is not None and i > holds:
+                if b"DVLB" not in out:
+                    return None
+                holds = None
+            flags = data[i]
+            i += 1
+            if flags == 0 and len(out) + 8 <= size:  # eight literals
+                out += data[i:i + 8]
+                i += 8
+                continue
+            for b in range(7, -1, -1):
+                if len(out) >= size:
+                    break
+                if not flags >> b & 1:
+                    out.append(data[i])
+                    i += 1
+                    continue
+                b0, b1 = data[i], data[i + 1]
+                if kind == 0x10 or b0 >> 4 > 1:
+                    n, distance, i = (b0 >> 4) + (3 if kind == 0x10 else 1), ((b0 & 0xF) << 8 | b1) + 1, i + 2
+                elif b0 >> 4 == 0:
+                    n, distance, i = ((b0 & 0xF) << 4 | b1 >> 4) + 0x11, ((b1 & 0xF) << 8 | data[i + 2]) + 1, i + 3
+                else:
+                    b2, b3 = data[i + 2], data[i + 3]
+                    n, distance, i = ((b0 & 0xF) << 12 | b1 << 4 | b2 >> 4) + 0x111, ((b2 & 0xF) << 8 | b3) + 1, i + 4
+                start = len(out) - distance
+                if start < 0:
+                    return None
+                if distance >= n:
+                    out += out[start:start + n]
+                else:
                     for k in range(n):
                         out.append(out[start + k])
-        except IndexError:
-            return None
-        return bytes(out)
-    return None
+    except IndexError:
+        return None
+    return bytes(out[:size]), i
+
+
+# the shader search's version: a game's binaries are searched again when it changes (2: streams inside files)
+SHADER_SEARCH = "2"
+
+# "DVLB" as LZ literals: whole, or with the flag byte of the next eight tokens inside
+DVLB_LITERAL = re.compile(rb"DVLB|D.VLB|DV.LB|DVL.B", re.S)
+
+
+def embedded(data):
+    """the LZ10/LZ11 streams inside a file (an archive's entries: Puzzle & Dragons Z's .obt, Pokemon X's GARC) that
+    hold a shader binary, unpacked: each from the closest start before a "DVLB" in its literals"""
+    covered = 0
+    for m in DVLB_LITERAL.finditer(data):
+        # a binary there as it is (found already), inside a stream found already, or close after a look that found
+        # none (Mario Kart 7's Gctr_SandTown.szs: eight "D?VLB" in 0.5 KiB, 2 s each)
+        if m.start() < covered or next(shader_binaries(data[m.start():m.start() + (1 << 20)]), None):
+            continue
+        covered = m.end() + 4096
+        # an archive's entries start at multiples of 4; the farthest found, 0.9 MiB before its first "DVLB"
+        for at in range(m.start() - 5 & ~3, max(-1, m.start() - (2 << 20)), -4):
+            if data[at] in (0x10, 0x11) and (got := lz(data, at, m.end() + 8)):
+                if any(shader_binaries(got[0])):
+                    covered = got[1]
+                    yield got[0]
+                    break
 
 
 def shader_binaries(data):
@@ -319,13 +366,60 @@ def shader_binaries(data):
         at = data.find(b"DVLB", at + 4)
 
 
+# a command setting the vertex program's upload offset (register 0x2CB, all bytes, no other parameter)
+PROGRAM_OFFSET = re.compile(rb"\xcb\x02\x0f\x00")
+
+
+def uploaded_programs(data):
+    """the vertex programs a prepared PICA200 command list uploads (Pokemon X's code holds one: program words to
+    0x2CC, the upload ended at 0x2BF, its descriptors to 0x2D6), each as a shader binary of one vertex shader (the
+    layout picanative's played-*.shbin have), its entry point the list's (0x2BA), else 0"""
+    for m in PROGRAM_OFFSET.finditer(data):
+        i, program, descriptors, pc, d, entry, ended = m.start() - 4, {}, {}, 0, 0, 0, False
+        if i < 0 or i % 4:
+            continue
+        # each command: its first parameter, its header (register, byte mask, extra parameters, consecutive
+        # registers), its extra parameters, padded to 8 bytes; a header no list has ends it
+        while i + 8 <= len(data):
+            first, header = struct.unpack_from("<II", data, i)
+            register, n = header & 0xFFFF, header >> 20 & 0xFF
+            if register >= 0x300 or not header >> 16 & 0xF or i + 8 + 4 * n > len(data):
+                break
+            values = (first, *struct.unpack_from(f"<{n}I", data, i + 8))
+            for k, v in enumerate(values):
+                r = register + k if header >> 31 else register
+                if r == 0x2CB:
+                    pc = v & 0xFFF
+                elif 0x2CC <= r <= 0x2D3:
+                    program[pc], pc = v, pc + 1
+                elif r == 0x2BF:
+                    ended = True
+                elif r == 0x2D5:
+                    d = v & 0x7F
+                elif 0x2D6 <= r <= 0x2DD:
+                    descriptors[d], d = v, d + 1
+                elif r == 0x2BA:
+                    entry = v & 0xFFFF
+            i += 4 * (2 + n + (n & 1))
+        # what a list uploading a program writes: the program, ending (an "end" in it), and the upload's end
+        if not ended or not any(w >> 26 == 0x22 for w in program.values()) or max(program) >= 4096:
+            continue
+        words = [program.get(k, 0) for k in range(4096)]
+        dvle = 12 + 0x18 + 4096 * 4 + 128 * 8
+        out = struct.pack("<4sII4sIIIII", b"DVLB", 1, dvle, b"DVLP", 0, 0x18, 4096, 0x18 + 4096 * 4, 128)
+        out += struct.pack("<4096I", *words)
+        out += b"".join(struct.pack("<II", descriptors.get(k, 0) & 0xFFFFFFFF, 0) for k in range(128))
+        yield out + struct.pack("<4sII", b"DVLE", 0, entry) + bytes(0x40 - 12)
+
+
 def extract_shaders(rom, code, folder):
-    """every shader binary of a game, from its code and RomFS files (whole, or unpacked), into folder (by content)"""
+    """every shader binary of a game, from its code and RomFS files (whole, unpacked, or in the compressed streams
+    inside them), into folder (by content)"""
     folder.mkdir(parents=True, exist_ok=True)
     found = {}
 
     def keep(data, where):
-        for binary in shader_binaries(data):
+        for binary in (*shader_binaries(data), *uploaded_programs(data)):
             found.setdefault(hashlib.sha256(binary).hexdigest()[:16], (binary, where))
 
     keep(code, "code")
@@ -341,6 +435,8 @@ def extract_shaders(rom, code, folder):
             keep(data, name)
             if inner := unpacked(data):
                 keep(inner, name + " (unpacked)")
+            for stream in embedded(inner or data):
+                keep(stream, name + " (inside)")
     for digest, (binary, where) in found.items():
         (folder / f"{digest}.shbin").write_bytes(binary)
     places = sorted({where for _, where in found.values()})
@@ -1028,9 +1124,14 @@ def main():
         build()
     # the GPU programs, translated ahead (picanative loads them at start); again when picanative changes
     shaders, translator = game / "shaders", args.host.parent / ("pn_shaders.exe" if os.name == "nt" else "pn_shaders")
-    if not shaders.is_dir():
+    # again when the search finds more (SHADER_SEARCH): what it found before, and the programs the game translated
+    # as it went (played-*.shbin, written by picanative), stay
+    searched, found_again = game / "shaders.search", False
+    if not shaders.is_dir() or not searched.is_file() or searched.read_text() != SHADER_SEARCH:
         start = time.monotonic()
         extract_shaders(rom, code, shaders)
+        searched.write_text(SHADER_SEARCH)
+        found_again = True
         print(f"[ctrn] shaders found in {time.monotonic() - start:.0f} s", flush=True)
     translated = game / "shaders.pnvs"
     # also when the engine beside the host is of another build than the file (its version, after the magic): one
@@ -1038,7 +1139,8 @@ def main():
     engine = next(args.host.parent.glob("*picanative_engine.*"), None)
     head = translated.open("rb").read(64) if translated.is_file() else b""
     version = head[12:12 + struct.unpack_from("<I", head, 8)[0]] if len(head) >= 12 else b""
-    if translator.is_file() and (not translated.is_file() or translated.stat().st_mtime < translator.stat().st_mtime
+    if translator.is_file() and (found_again or not translated.is_file()
+                                 or translated.stat().st_mtime < translator.stat().st_mtime
                                  or engine and version not in engine.read_bytes()):
         subprocess.run([str(translator), str(translated), str(shaders)], check=True)
     if args.build_only:
