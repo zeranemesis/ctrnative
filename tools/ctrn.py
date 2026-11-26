@@ -1042,6 +1042,12 @@ def main():
         sys.exit(f"{args.host}: build ctrnative first (README)")
     env = dict(os.environ)
     env.setdefault("CTRN_USER_DIR", str(args.cache / "user"))
+    # the owner's Mii, asked the first time as a console does (made, imported or refused: mii_setup.py); not in a
+    # run nobody watches (a test), which keeps the generic one
+    user = Path(env["CTRN_USER_DIR"])
+    watched = not any(env.get(v) for v in ("CTRN_HEADLESS", "CTRN_FIXED_STEP", "CTRN_FRAMES"))
+    if watched and not (user / "mii.bin").is_file() and not (user / "mii.skipped").is_file():
+        subprocess.run([sys.executable, str(HERE / "mii_setup.py"), str(user)])
     # the system's shared font: a dump of the console's (<cache>/sysdata/shared_font.bin), else a stand-in made once
     dump, stand_in = args.cache / "sysdata" / "shared_font.bin", args.cache / "shared_font_stand_in.bin"
     if not dump.is_file() and not stand_in.is_file():

@@ -956,6 +956,21 @@ std::vector<uint8_t> owner_mii() {
   mii[0x40] = 0x00, mii[0x41] = 0x0D;
   mii[0x42] = 0x29, mii[0x44] = 0x52;    // beard, glasses
   mii[0x46] = 0x50, mii[0x47] = 0x48;    // mole
+  // the one the owner made or brought from their console (tools/mii_setup.py, asked at the first start): those
+  // 0x5C bytes in place of the generic one above
+  if (const char* user = std::getenv("CTRN_USER_DIR")) {
+    std::ifstream own(std::filesystem::path(user) / "mii.bin", std::ios::binary);
+    uint8_t bytes[0x5C];
+    const bool read = own.read(reinterpret_cast<char*>(bytes), sizeof bytes) && bytes[0] == 3;
+    if (read) std::memcpy(mii, bytes, sizeof bytes);
+    static bool told = false;
+    if (!told) {
+      told = true;
+      char shown[11] = {};
+      for (size_t i = 0; i < 10 && mii[0x1A + i * 2]; ++i) shown[i] = mii[0x1B + i * 2] || mii[0x1A + i * 2] > 126 ? '?' : char(mii[0x1A + i * 2]);
+      std::printf("[host] the owner's Mii: %s (%s)\n", shown, read ? "mii.bin" : "the generic one");
+    }
+  }
   // CRC-16/CCITT (0x1021, from 0) of the Mii and the 2 bytes after it, stored big-endian
   uint16_t crc = 0;
   for (size_t i = 0; i < 0x5E; ++i) {
