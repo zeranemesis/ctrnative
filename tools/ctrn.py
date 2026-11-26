@@ -1033,7 +1033,13 @@ def main():
         extract_shaders(rom, code, shaders)
         print(f"[ctrn] shaders found in {time.monotonic() - start:.0f} s", flush=True)
     translated = game / "shaders.pnvs"
-    if translator.is_file() and (not translated.is_file() or translated.stat().st_mtime < translator.stat().st_mtime):
+    # also when the engine beside the host is of another build than the file (its version, after the magic): one
+    # cache run with two hosts kept a file the engine refused, and the game translated all its programs as it went
+    engine = next(args.host.parent.glob("*picanative_engine.*"), None)
+    head = translated.open("rb").read(64) if translated.is_file() else b""
+    version = head[12:12 + struct.unpack_from("<I", head, 8)[0]] if len(head) >= 12 else b""
+    if translator.is_file() and (not translated.is_file() or translated.stat().st_mtime < translator.stat().st_mtime
+                                 or engine and version not in engine.read_bytes()):
         subprocess.run([str(translator), str(translated), str(shaders)], check=True)
     if args.build_only:
         print(module)
