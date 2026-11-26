@@ -517,6 +517,7 @@ int main(int argc, char** argv) {
   const double present_hz = window && !fixed_step ? pn_window_present_hz(window) : 0;
   std::mutex shown_mutex;
   std::array<pn_screen, 2> shown_now{};
+  double shown_at = 0; // the console's refresh they are of
   std::atomic<bool> presenter_stop{false};
   std::thread presenter;
   const auto start_presenter = [&] {
@@ -529,6 +530,7 @@ int main(int argc, char** argv) {
         {
           std::lock_guard lock(shown_mutex);
           screens = shown_now;
+          pn_window_picture_time(window, shown_at);
         }
         pn_window_present_time(window, std::chrono::duration<double>(at.time_since_epoch()).count());
         pn_window_present(window, screens.data());
@@ -713,7 +715,7 @@ int main(int argc, char** argv) {
         static uint64_t presents = 0;
         const double end = (frames + 1) * 16713668e-9;
         for (double at; (at = 1.0 + presents / test_hz) < 1.0 + end; ++presents)
-          pn_window_present_time(window, at), pn_window_present(window, screens.data());
+          pn_window_picture_time(window, 1.0 + frames * 16713668e-9), pn_window_present_time(window, at), pn_window_present(window, screens.data());
       } else if (window && fixed_step) pn_window_present(window, screens.data());
       else if (!window && look) pn_window_present(look, screens.data()); // no surface: only PN_INTERP's frames told apart
       // the game's frame rate: a new top-screen picture is a frame it finished
@@ -793,6 +795,8 @@ int main(int argc, char** argv) {
     if (present_hz > 0) {
       {
         std::lock_guard lock(shown_mutex);
+        if (shown_now[0].address != shown_screens[0].address || !shown_at)
+          shown_at = std::chrono::duration<double>(next.time_since_epoch()).count();
         shown_now = shown_screens;
       }
       if (!presenter.joinable()) start_presenter();
