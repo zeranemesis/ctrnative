@@ -31,6 +31,8 @@ constexpr int32_t kBudget = 1 << 20;        // instructions between looks at the
 // counts the console's time in cycles of its 268 MHz ARM11; at that scale an instruction costs one cycle at least
 // (the ARM11 issues one per cycle): kBudget cycles, 3.9 ms, the least the console would have spent on them
 constexpr uint64_t kSliceNanoseconds = (uint64_t{kBudget} * 1000000000ull + kTicksPerSecond / 2) / kTicksPerSecond;
+// a slice of that many instructions, in the game's time
+uint64_t cycles_ns(int32_t cycles) { return (uint64_t(cycles) * 1000000000ull + kTicksPerSecond / 2) / kTicksPerSecond; }
 // Zakuro's: Sleep(0) with others ready waits this long (lower priorities run),
 // and so does each service request; a thread running this long without
 // blocking lets the others of its priority or lower run every other pass
@@ -519,7 +521,7 @@ void Kernel::share_cores(Thread& self) {
   core1_share_ns_ = std::min(cap, core1_share_ns_ + (now_ns - core1_share_at_) * limit / 100);
   core1_share_at_ = now_ns;
   if (self.core == 1) {
-    core1_share_ns_ -= kSliceNanoseconds;
+    core1_share_ns_ -= int64_t(cycles_ns(self.grant));
     slice_core_ = core1_share_ns_ < 0 ? 0 : -1;
   } else if (core1_share_ns_ >= int64_t{kSliceNanoseconds}) {
     slice_core_ = 1; // the system core's threads were kept waiting by a loop here: a slice of their share
@@ -752,7 +754,7 @@ void Kernel::thread_main(Thread* self) {
       break;
     }
     c.exit = EXIT_NONE;
-    c.budget = kBudget;
+    c.budget = self->grant;
     self->last_pc = pc;
     code(&c);
     const bool sharing = core1_threads_ && core1_limit; // both cores' threads, a share to keep (share_cores)
@@ -808,7 +810,7 @@ void Kernel::give_way(Thread& self, std::unique_lock<std::mutex>& lock) {
 // and waits while the host takes its turn, as an interrupt would; then a higher priority that woke takes the core.
 // Every decision falls on a count of instructions: the same run, the same game. Lower priorities still never run
 void Kernel::spend_slice(Thread& self, std::unique_lock<std::mutex>& lock) {
-  vt_ns_ += kSliceNanoseconds;
+  vt_ns_ += cycles_ns(self.grant);
   while (vt_ns_ >= target_ns_ && !stopped_) {
     holding_ = true;
     reached_.notify_all();
@@ -816,6 +818,17 @@ void Kernel::spend_slice(Thread& self, std::unique_lock<std::mutex>& lock) {
   }
   holding_ = false;
   reschedule(self, lock);
+  // its next slice ends no later than the console would have interrupted it: when the host takes its turn (the
+  // refresh, an audio block) or a thread of higher priority wakes by its deadline. Whole slices held them up to
+  // 3.9 ms late each time: Mario Tennis Open's prio-63 delay loop (0x10713C) let it draw 12 pictures in 60 frames
+  uint64_t until = target_ns_;
+  for (auto& t : threads_)
+    if (t->priority < self.priority && t->wake_at != Clock::time_point::max() &&
+        (t->state == Thread::State::Sleeping || t->state == Thread::State::WaitSync || t->state == Thread::State::WaitArbiter))
+      until = std::min(until, static_cast<uint64_t>(std::max<int64_t>(
+                                  0, std::chrono::duration_cast<std::chrono::nanoseconds>(t->wake_at - start_).count())));
+  const uint64_t cycles = until > vt_ns_ ? (until - vt_ns_) * kTicksPerSecond / 1000000000ull : 0;
+  self.grant = static_cast<int32_t>(std::clamp<uint64_t>(cycles, kBudget / 256, kBudget));
 }
 
 void Kernel::end_thread(Thread& thread) {

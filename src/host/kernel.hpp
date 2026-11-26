@@ -93,6 +93,7 @@ struct Thread : Object {
   std::vector<std::shared_ptr<Object>> waiting; // the objects of a WaitSynchronization, or the arbiter waited on
   bool wait_all = false;
   uint32_t arbiter_address = 0; // the address waited on, with an arbiter
+  int32_t grant = 1 << 20; // the instructions of its slice (fixed step: up to the next event, spend_slice)
   Clock::time_point wake_at = Clock::time_point::max();
   uint32_t result0 = 0, result1 = 0; // what the blocking svc returns when it wakes
   Clock::time_point running_since{};
