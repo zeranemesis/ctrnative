@@ -397,9 +397,9 @@ int main(int argc, char** argv) {
     warming = true;
     const std::string recipes = (std::filesystem::path(argv[1]).parent_path() / "pipelines.pnpl").string();
     std::printf("[host] %u GPU pipelines of earlier runs made again ahead\n", pn_warm_pipelines(engine, recipes.c_str()));
-    // the first of them before the game starts, a second and a half at most: those its first screens need at once
+    // before the game starts, ten seconds at most (a few ms each): a state met without its pipeline is a draw skipped
     // (the rest at each refresh, below); not in fixed step, which waits for each one it needs
-    if (!std::getenv("CTRN_FIXED_STEP")) pn_warm_some(engine, 1500000);
+    if (!std::getenv("CTRN_FIXED_STEP")) pn_warm_some(engine, 10000000);
   }
   // the internal resolution: CTRN_SCALE times the console's (1 by default, the console's pixels: an improvement is an option)
   const char* scale_env = std::getenv("CTRN_SCALE");
