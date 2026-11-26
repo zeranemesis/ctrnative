@@ -548,6 +548,7 @@ int main(int argc, char** argv) {
     auto due = std::chrono::steady_clock::now() + audio_period;
     while (!kernel.stopped()) {
       std::this_thread::sleep_until(due);
+      host::test_stall();
       for (int late = 0; std::chrono::steady_clock::now() >= due && late < 8 && !kernel.stopped(); ++late) {
         audio_block();
         due += audio_period;
@@ -630,6 +631,7 @@ int main(int argc, char** argv) {
       }
       continue;
     }
+    if (!fixed_step) host::test_stall();
     host::Services::Input frame_input{input.buttons, input.circle_x, input.circle_y, input.touch_x, input.touch_y,
                                       input.touching != 0};
     test_input.apply(frames, frame_input);

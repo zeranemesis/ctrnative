@@ -2,6 +2,7 @@
 #include "kernel.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <ctime>
 #include <cstdio>
@@ -94,6 +95,29 @@ void start_host_thread(void (*body)(void*), void* argument) {
   pthread_attr_destroy(&attributes);
 #endif
 }
+
+} // namespace
+
+// CTRN_TEST_STALL=period_ms,stall_ms[,from_s,until_s]: for tests of a starved host, each host thread that calls this
+// (the game's, the refresh loop, the audio clock) stops stall_ms of real time every period_ms of its own (from_s to
+// until_s after the start), without the kernel's lock, as when a busy machine gives it no CPU while the others go on
+void test_stall() {
+  static const auto setting = [] {
+    double v[4] = {0, 0, 0, 1e9};
+    if (const char* e = std::getenv("CTRN_TEST_STALL")) std::sscanf(e, "%lf,%lf,%lf,%lf", &v[0], &v[1], &v[2], &v[3]);
+    return std::array<double, 4>{v[0], v[1], v[2], v[3]};
+  }();
+  if (setting[1] <= 0) return;
+  static const auto start = std::chrono::steady_clock::now();
+  thread_local auto next = start; // each host thread starved on its own
+  const auto now = std::chrono::steady_clock::now();
+  const double at = std::chrono::duration<double>(now - start).count();
+  if (now < next || at < setting[2] || at > setting[3]) return;
+  next = now + std::chrono::microseconds(static_cast<int64_t>(setting[0] * 1000));
+  std::this_thread::sleep_for(std::chrono::microseconds(static_cast<int64_t>(setting[1] * 1000)));
+}
+
+namespace {
 
 Clock::time_point after_ns(Clock::time_point now, uint64_t ns) {
   if (ns > uint64_t(365) * 24 * 3600 * 1000000000ull) return Clock::time_point::max();
@@ -757,6 +781,7 @@ void Kernel::thread_main(Thread* self) {
     c.budget = self->grant;
     self->last_pc = pc;
     code(&c);
+    test_stall();
     const bool sharing = core1_threads_ && core1_limit; // both cores' threads, a share to keep (share_cores)
     if (c.exit == EXIT_BUDGET &&
         (preempt_ || virtual_ || sharing || (fibers_ && (poked_ || Clock::now() >= check_at_)))) {
@@ -978,6 +1003,7 @@ void Kernel::svc(Thread& self, uint32_t number) {
           std::fflush(stdout); // a crash may follow
     return;
   }
+  test_stall();
   auto lock = this->lock();
   ++svc_sites_[{number, r[14]}];
   // the game's time moves on as it works; the host's natives (0xF0) cost it nothing: with or without them, the same run

@@ -40,6 +40,9 @@ enum : uint32_t {
 
 struct Thread;
 
+// CTRN_TEST_STALL (kernel.cpp): the calling host thread starved a while, for tests
+void test_stall();
+
 struct Object {
   enum class Kind { Thread, Event, Mutex, Semaphore, Timer, Arbiter, SharedMemory, Session, Port, Process, ResourceLimit };
   explicit Object(Kind k) : kind(k) {}
