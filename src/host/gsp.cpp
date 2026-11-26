@@ -130,11 +130,17 @@ struct Timed {
 };
 struct TimedEngine {
   Gsp& gsp;
+  uint32_t id = 0xFFFF; // the request, the screen refresh if none
   std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
   ~TimedEngine() {
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    if (id & 0x100) goto told; // a command of the queue, within a request: counted with it
     gsp.engine_seconds += seconds, gsp.engine_longest = std::max(gsp.engine_longest, seconds);
     gsp.engine_long += seconds > 0.008;
+  told:
+    // PN_LOG_SLOW=1: which request it was (the engine says where a command list's time went)
+    static const bool log = std::getenv("PN_LOG_SLOW") != nullptr;
+    if (log && seconds > 0.008) std::fprintf(stderr, "[host] slow GPU request %04x: %.0f ms\n", id, 1000 * seconds);
   }
 };
 } // namespace
@@ -152,6 +158,7 @@ void Gsp::run_ring() {
     uint32_t d[7];
     m.read(entry + 4, d, sizeof d);
     m.write32(ring, (index + 1) % 15 | (count - 1) << 8); // taken before it runs
+    TimedEngine each{*this, 0x100 | id}; // PN_LOG_SLOW: the queue's command (0 DMA, 1 list, 2 fill, 3 transfer, 4 copy)
     switch (id) {
     case 0x00: { // RequestDma(source, destination, size)
       std::vector<uint8_t> bytes(d[2]);
@@ -221,6 +228,7 @@ bool Gsp::handle(Thread& thread, uint32_t* c) {
   TimedEngine timed{*this};
   Memory& m = kernel_.memory();
   const uint32_t id = c[0] >> 16;
+  timed.id = id;
   auto reply = [&](uint32_t words = 0, uint32_t value = 0) {
     c[0] = header(id, 1 + words, 0), c[1] = kOk;
     if (words) c[2] = value;
