@@ -13,6 +13,7 @@
 #include "module.hpp"
 #include "native.hpp"
 #include "rom.hpp"
+#include "report.hpp"
 #include "input.hpp"
 #include "overlay.hpp"
 #include "services.hpp"
@@ -178,6 +179,10 @@ LONG WINAPI report_crash(EXCEPTION_POINTERS* e) {
                static_cast<unsigned long long>(static_cast<char*>(pc) - reinterpret_cast<char*>(module)),
                e->ExceptionRecord->NumberParameters > 1 ? static_cast<unsigned long long>(e->ExceptionRecord->ExceptionInformation[1]) : 0ull);
   std::fflush(stderr);
+  char why[96];
+  const char* file = std::strrchr(name, '\\');
+  std::snprintf(why, sizeof why, "exception %08lx dans %s", e->ExceptionRecord->ExceptionCode, file ? file + 1 : name);
+  host::report::write(why);
   return EXCEPTION_CONTINUE_SEARCH;
 }
 #endif
@@ -358,6 +363,7 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "usage: ctrnative <module> <rom.3ds>\n       ctrnative <module> <code.bin> <exheader.bin>  (with CTRN_ROM for the RomFS)\n");
     return 2;
   }
+  host::report::start(argv[2], argv[1]);
   // the game: a decrypted ROM, or its code and exheader already extracted
   host::Rom rom;
   std::string rom_error;
@@ -1281,6 +1287,9 @@ int main(int argc, char** argv) {
     engine_frame_counter.store(frames + 1, std::memory_order_relaxed);
     ++frames;
     if (limit && frames >= limit) kernel.stop("frame limit reached");
+    // CTRN_TEST_CRASH=n: a crash at frame n, to try the crash report
+    static const uint64_t test_crash = std::getenv("CTRN_TEST_CRASH") ? std::strtoull(std::getenv("CTRN_TEST_CRASH"), nullptr, 10) : 0;
+    if (test_crash && frames == test_crash) *static_cast<volatile int*>(nullptr) = 0;
     if (guest_deadlines) { // Advance through each audio interrupt before the next refresh.
       const uint64_t frame_at = frames * static_cast<uint64_t>(period.count());
       while (!kernel.stopped() && audio_at + audio_ns <= frame_at) {
@@ -1436,6 +1445,10 @@ int main(int argc, char** argv) {
               static_cast<unsigned long long>(programs[1]), programs[2] / 1000.0, times[2]);
   std::printf("[host] stopped after %llu frames: %s\n", static_cast<unsigned long long>(frames), why.c_str());
   std::fflush(stdout);
+  // a report for a stop that is not the player's nor a tool's (a function not translated yet is the launcher's to learn)
+  if (why != "frame limit reached" && why != "the window was closed" && why != "the game exited" &&
+      why.find("no recompiled code") == std::string::npos && why.find("saved for translation") == std::string::npos)
+    host::report::write(why);
   module.finish();
 #if defined(__ANDROID__)
   ctrn_android_game_over(); // android.cpp: the menu again when the game was chosen there

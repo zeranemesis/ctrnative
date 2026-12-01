@@ -1562,7 +1562,8 @@ void Kernel::svc(Thread& self, uint32_t number) {
     // a game waiting by reading the clock in a loop (Pokémon Super Mystery Dungeon: 17 ms a step) is where a more
     // urgent thread takes the core on the console; with fibers nobody else looks while this one runs, and the loop
     // did not reach a budget exit: the refresh was not counted during it, a step in three one refresh short
-    if (fibers_ && !virtual_ && (poked_ || Clock::now() >= check_at_)) give_way(self, lock);
+    static const bool tick_yield = std::getenv("CTRN_NO_TICK_YIELD") == nullptr; // CTRN_NO_TICK_YIELD=1: not, for diagnosis
+    if (tick_yield && fibers_ && !virtual_ && (poked_ || Clock::now() >= check_at_)) give_way(self, lock);
     break;
   }
   case 0x2D: { // ConnectToPort(_, name) -> handle
