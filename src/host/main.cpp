@@ -604,6 +604,10 @@ int main(int argc, char** argv) {
   // CTRN_FIXED_STEP=1: the game's time is virtual, moved frame by frame and audio block by audio block: a run
   // replays the same (same inputs, same pictures), to compare two builds picture by picture
   const bool fixed_step = std::getenv("CTRN_FIXED_STEP") != nullptr;
+  // the PC's camera as the console's once a game captures, in real time with a window; a test's picture
+  // (CTRN_CAMERA_TEST_PPM) everywhere. CTRN_NO_CAMERA=1: black pictures, as without one
+  services.camera_on = std::getenv("CTRN_NO_CAMERA") == nullptr &&
+                       ((window && !fixed_step) || std::getenv("CTRN_CAMERA_TEST_PPM") != nullptr);
   // Mario Tennis Open (EUR) underruns its streaming voices when audio and guest scheduling run independently.
   // Advance through each DSP deadline in guest time while pacing the window by the host clock.
   const bool guest_deadlines = fixed_step || mario_tennis;

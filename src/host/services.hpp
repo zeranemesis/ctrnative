@@ -69,9 +69,22 @@ private:
   struct CameraPort {
     uint32_t address = 0, size = 0, transfer_bytes = 256;
     bool active = false;
+    bool trimming = false;
+    int16_t trim[4] = {0, 0, 0, 0}; // x0, y0, x1, y1 in the camera's picture
     std::shared_ptr<Event> vsync, error, complete;
   };
   CameraPort camera_ports_[2];
+  // the three cameras (outer right, inner, outer left), as the game set them: size (CAMU_Size), output format (0
+  // YUV422, 1 RGB565), flip (CAMU_Flip). shortcut: one set of settings, not context A and B apart
+  struct CameraSettings {
+    uint32_t size = 0, format = 0, flip = 0;
+  } cameras_[3];
+  uint32_t cameras_active_ = 0; // ActivateCamera: CAMU_CameraSelect bits
+public:
+  bool camera_on = false; // the PC's camera as the console's (a window in real time, set by main); else black
+private:
+  // a camera port's picture at the next refresh, into the game's buffer
+  void camera_picture(Kernel& kernel, unsigned port);
 
   // the console's settings (as the runtime had them for Zakuro)
   static constexpr uint8_t kRegionEurope = 2, kLanguage = 2; // French

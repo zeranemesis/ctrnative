@@ -1,4 +1,5 @@
 #include "services.hpp"
+#include "pc_camera.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -1614,6 +1615,8 @@ bool Services::camera(Kernel& kernel, uint32_t* c) {
       if (command == 1 || command == 2) {
         port.active = command == 1;
         if (!port.active) port.size = 0;
+        // the PC's camera on while a port captures, as the console's light
+        if (camera_on) pc_camera::run(camera_ports_[0].active || camera_ports_[1].active);
       } else {
         const uint32_t unit = c[2] & 0xFFFFu;
         port.transfer_bytes = command == 9 ? unit * (c[3] & 0xFFFFu) * 2 : unit;
@@ -1644,6 +1647,46 @@ bool Services::camera(Kernel& kernel, uint32_t* c) {
     reply_handle(c, command, kernel.add_handle(event));
     return true;
   }
+  case 0x0E: case 0x0F: case 0x10: case 0x11: case 0x12: { // trimming: on, is it, its corners, around the centre
+    if (ports != 1 && ports != 2 && command != 0x0E && command != 0x10 && command != 0x12) return reject(kInvalidEnum);
+    for (unsigned i = 0; i < 2; ++i) {
+      if (!(ports & (1u << i))) continue;
+      auto& port = camera_ports_[i];
+      if (command == 0x0E) port.trimming = c[2] & 0xFF;
+      if (command == 0x10)
+        for (unsigned k = 0; k < 4; ++k) port.trim[k] = int16_t(c[2 + k]);
+      if (command == 0x12) {
+        const int16_t tw = int16_t(c[2]), th = int16_t(c[3]), cw = int16_t(c[4]), ch = int16_t(c[5]);
+        port.trim[0] = int16_t((cw - tw) / 2), port.trim[1] = int16_t((ch - th) / 2);
+        port.trim[2] = int16_t(port.trim[0] + tw), port.trim[3] = int16_t(port.trim[1] + th);
+      }
+    }
+    const auto& port = camera_ports_[(ports & 1) ? 0 : 1];
+    if (command == 0x0F) reply(c, command, {port.trimming});
+    else if (command == 0x11) reply(c, command, {uint32_t(port.trim[0]), uint32_t(port.trim[1]), uint32_t(port.trim[2]), uint32_t(port.trim[3])});
+    else reply(c, command);
+    return true;
+  }
+  case 0x13: cameras_active_ = c[1] & 7, reply(c, command); return true; // Activate(select): 0 turns them off
+  case 0x2B: { // GetStereoCameraCalibrationData: a console's factory calibration (as Citra hands it), not zeroes
+    struct {
+      uint8_t valid_rotation_xy = 0, padding[3] = {};
+      float scale = 1.001776f, rotation_z = 0.008322f, translation_x = -87.70484f, translation_y = -7.640977f,
+            rotation_x = 0.0f, rotation_y = 0.0f, view_right = 64.66875f, view_left = 64.76067f, chart = 250.0f,
+            between = 35.0f;
+      int16_t width = 640, height = 480;
+      uint8_t reserved[16] = {};
+    } data;
+    static_assert(sizeof data == 0x40);
+    c[0] = header(0x2B, 17, 0), c[1] = kOk;
+    std::memcpy(c + 2, &data, sizeof data);
+    return true;
+  }
+  case 0x1D: case 0x1F: case 0x25: // SetFlip, SetSize, SetOutputFormat(select, value, context)
+    for (unsigned i = 0; i < 3; ++i)
+      if (c[1] & (1u << i)) (command == 0x1D ? cameras_[i].flip : command == 0x1F ? cameras_[i].size : cameras_[i].format) = c[2] & 0xFF;
+    reply(c, command);
+    return true;
   case 10: { // GetMaxLines: choose a whole number of aligned lines per transfer.
     const uint32_t width = c[1] & 0xFFFFu, height = c[2] & 0xFFFFu;
     uint32_t lines = width ? std::min(height, 2560u / width) : 0;
@@ -1685,21 +1728,69 @@ void Services::vblank(Kernel& kernel, const Input& input) {
       kernel.memory().write(base + mic_.block->size - 4, &next, 4);
     }
   }
-  // Without a camera source, supply a black YUV422 frame at the next refresh.
-  for (auto& port : camera_ports_) {
+  for (unsigned i = 0; i < 2; ++i) {
+    auto& port = camera_ports_[i];
     if (!port.active) continue;
     if (port.vsync) kernel.signal(*port.vsync);
     if (!port.size) continue;
-    static const auto black = [] {
-      std::vector<uint8_t> frame(kCameraFrameBytes);
-      for (size_t i = 0; i < frame.size(); i += 2) frame[i] = 16, frame[i + 1] = 128;
-      return frame;
-    }();
-    kernel.memory().write(port.address, black.data(), port.size);
+    camera_picture(kernel, i);
     port.size = 0;
     kernel.signal(*port.complete);
   }
   hid(kernel, input);
+}
+
+// the picture of a camera port: the PC's camera brought to the size the game set (the middle of the PC's picture
+// when their shapes differ), trimmed, flipped, in YUV422 or RGB565; without it, black
+void Services::camera_picture(Kernel& kernel, unsigned index) {
+  auto& port = camera_ports_[index];
+  // port 1 takes the outer right camera or the inner one, port 2 the outer left
+  const CameraSettings& cam = cameras_[index == 1 ? 2 : (cameras_active_ & 2) ? 1 : 0];
+  static const uint16_t sizes[8][2] = {{640, 480}, {320, 240}, {160, 120}, {352, 288}, {176, 144}, {256, 192}, {512, 384}, {400, 240}};
+  const int cw = sizes[cam.size & 7][0], ch = sizes[cam.size & 7][1];
+  int x0 = 0, y0 = 0, w = cw, h = ch;
+  if (port.trimming && port.trim[2] > port.trim[0] && port.trim[3] > port.trim[1])
+    x0 = std::clamp<int>(port.trim[0], 0, cw - 1), y0 = std::clamp<int>(port.trim[1], 0, ch - 1),
+    w = std::min<int>(port.trim[2], cw) - x0, h = std::min<int>(port.trim[3], ch) - y0;
+  static std::vector<uint8_t> rgb, out;
+  int pw = 0, ph = 0;
+  const bool seen = camera_on && pc_camera::latest(rgb, pw, ph);
+  out.assign(size_t(w) * h * 2, 0);
+  // the PC's picture cropped to the camera's shape, then sampled at each of its points
+  double sx = 0, sy = 0, step = 1;
+  if (seen) {
+    step = std::min(double(pw) / cw, double(ph) / ch);
+    sx = (pw - cw * step) / 2, sy = (ph - ch * step) / 2;
+  }
+  for (int y = 0; y < h; ++y)
+    for (int x = 0; x < w; ++x) {
+      int cx = x0 + x, cy = y0 + y;
+      if (cam.flip == 1 || cam.flip == 3) cx = cw - 1 - cx;
+      if (cam.flip == 2 || cam.flip == 3) cy = ch - 1 - cy;
+      int r = 0, g = 0, b = 0;
+      if (seen) {
+        const int px = std::clamp(int(sx + (cx + 0.5) * step), 0, pw - 1), py = std::clamp(int(sy + (cy + 0.5) * step), 0, ph - 1);
+        const uint8_t* p = rgb.data() + (size_t(py) * pw + px) * 3;
+        r = p[0], g = p[1], b = p[2];
+      }
+      uint8_t* o = out.data() + (size_t(y) * w + x) * 2;
+      if (cam.format == 1) { // RGB565, little-endian
+        const uint16_t v = uint16_t((r >> 3) << 11 | (g >> 2) << 5 | (b >> 3));
+        o[0] = uint8_t(v), o[1] = uint8_t(v >> 8);
+      } else { // YUV422 (Y U Y V), BT.601 studio range as the console's camera
+        o[0] = uint8_t(std::clamp(16 + (66 * r + 129 * g + 25 * b + 128) / 256, 16, 235));
+        const int chroma = (x & 1) ? 128 + (112 * r - 94 * g - 18 * b + 128) / 256 : 128 + (-38 * r - 74 * g + 112 * b + 128) / 256;
+        o[1] = uint8_t(std::clamp(chroma, 16, 240));
+      }
+    }
+  const uint32_t size = std::min<uint32_t>(port.size, uint32_t(out.size()));
+  kernel.memory().write(port.address, out.data(), size);
+  if (port.size > size) { // a buffer larger than the picture: the rest left black
+    std::vector<uint8_t> rest(port.size - size, 0);
+    if (cam.format != 1)
+      for (size_t i = 0; i < rest.size(); i += 2) rest[i] = 16, rest[i + 1] = 128;
+    kernel.memory().write(port.address + size, rest.data(), uint32_t(rest.size()));
+  }
 }
 
 void Services::hid(Kernel& kernel, const Input& input) {
