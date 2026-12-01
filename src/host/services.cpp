@@ -1,5 +1,6 @@
 #include "services.hpp"
 #include "pc_camera.hpp"
+#include "pc_mic.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -755,10 +756,10 @@ bool Services::handle(Kernel& kernel, Thread& thread, const std::string& service
     default: return false;
     }
   }
-  // mic: the console's microphone. With no sound source yet, silence: the buffer the game gave fills at the rate it
-  // asked for and its event is raised when full, as with a quiet room.
-  // shortcut: silence only; the PC's own microphone (SDL recording) is to come, a game that waits for a sound waits.
+  // mic: the console's microphone, the PC's own while the game samples (mic_on); otherwise silence. The buffer the
+  // game gave fills at the rate it asked for and its event is raised when full.
   if (service == "mic:u") {
+    if (mic_on && (command == 0x0002 || command == 0x0003 || command == 0x0005)) pc_mic::run(command == 0x0003);
     switch (command) {
     case 0x0001: // MapSharedMem(size, handle)
       mic_.block = nullptr;
@@ -1709,12 +1710,27 @@ void Services::vblank(Kernel& kernel, const Input& input) {
     mic_.owed += rates[mic_.rate] / 59.834 * width;
     uint32_t count = static_cast<uint32_t>(mic_.owed) & ~(width - 1);
     mic_.owed -= count;
-    const uint8_t quiet = mic_.encoding == 0 ? 0x80 : 0; // unsigned 8-bit: the middle; the others: 0 (unsigned 16-bit: 0x8000)
     while (count && mic_.sampling && base) {
       const uint32_t run = std::min(count, mic_.size - mic_.at);
-      std::vector<uint8_t> samples(run, quiet);
-      if (mic_.encoding == 1)
-        for (uint32_t i = 1; i < run; i += 2) samples[i] = 0x80;
+      // the PC's sound (or silence), signed 16-bit, in the game's encoding: 0 PCM8 unsigned, 1 PCM16 unsigned, 2
+      // PCM8 signed, 3 PCM16 signed. shortcut: the gain the game set is not applied
+      std::vector<int16_t> heard(run / width);
+      if (mic_on) pc_mic::take(heard.data(), uint32_t(heard.size()), rates[mic_.rate]);
+      static const bool level_log = std::getenv("CTRN_MIC_LOG") != nullptr; // the loudest sample each second, to check
+      if (level_log) {
+        static int loudest = 0, refreshes = 0;
+        for (int16_t s : heard) loudest = std::max(loudest, std::abs(int(s)));
+        if (++refreshes >= 60) std::printf("[mic] loudest %d of 32767%c", loudest, 10), loudest = refreshes = 0;
+      }
+      std::vector<uint8_t> samples(run, 0);
+      for (size_t i = 0; i < heard.size(); ++i) {
+        const int s = heard[i];
+        if (width == 1) samples[i] = uint8_t(mic_.encoding == 0 ? (s >> 8) + 128 : (s >> 8) & 0xFF);
+        else {
+          const uint16_t v = uint16_t(mic_.encoding == 1 ? s + 32768 : s);
+          samples[i * 2] = uint8_t(v), samples[i * 2 + 1] = uint8_t(v >> 8);
+        }
+      }
       kernel.memory().write(base + mic_.offset + mic_.at, samples.data(), run);
       mic_.at += run, count -= run;
       if (mic_.at >= mic_.size) {

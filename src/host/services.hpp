@@ -82,6 +82,7 @@ private:
   uint32_t cameras_active_ = 0; // ActivateCamera: CAMU_CameraSelect bits
 public:
   bool camera_on = false; // the PC's camera as the console's (a window in real time, set by main); else black
+  bool mic_on = false;    // the PC's microphone as the console's (a window in real time, set by main); else silence
 private:
   // a camera port's picture at the next refresh, into the game's buffer
   void camera_picture(Kernel& kernel, unsigned port);

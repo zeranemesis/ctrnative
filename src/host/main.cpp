@@ -608,6 +608,8 @@ int main(int argc, char** argv) {
   // (CTRN_CAMERA_TEST_PPM) everywhere. CTRN_NO_CAMERA=1: black pictures, as without one
   services.camera_on = std::getenv("CTRN_NO_CAMERA") == nullptr &&
                        ((window && !fixed_step) || std::getenv("CTRN_CAMERA_TEST_PPM") != nullptr);
+  // the PC's microphone as the console's while a game samples, in real time with a window. CTRN_NO_MIC=1: silence
+  services.mic_on = window && !fixed_step && std::getenv("CTRN_NO_MIC") == nullptr;
   // Mario Tennis Open (EUR) underruns its streaming voices when audio and guest scheduling run independently.
   // Advance through each DSP deadline in guest time while pacing the window by the host clock.
   const bool guest_deadlines = fixed_step || mario_tennis;
