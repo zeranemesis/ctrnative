@@ -937,6 +937,7 @@ ENGINE_PROFILES = {
     0x00040000001D1F00: ("kirby_eey_144hz.c", 30),  # Kirby's Extra Epic Yarn (EUR)
     0x000400000007C800: ("mto_144hz.c",       30),  # Mario Tennis Open (EUR Rev 1)
     0x0004000000174400: ("pmd_144hz.c",       30),  # Pokemon Super Mystery Dungeon (EUR)
+    0x00040000000EC400: ("albw_144hz.c",      60),  # The Legend of Zelda: A Link Between Worlds (EUR)
 }
 
 
