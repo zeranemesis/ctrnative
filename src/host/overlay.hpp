@@ -2,6 +2,8 @@
 // paused, each change applied at once. Windows only: a window of its own over the game's, drawn by GDI.
 #pragma once
 #include <functional>
+#include <string>
+#include <vector>
 
 namespace host {
 
@@ -23,5 +25,19 @@ bool overlay_asked();
 // the menu over the game's window until it is closed (F1, Escape); apply at each change; frame between messages
 // (the window kept alive, the console's buttons it read), false once the game's window is closed
 void overlay_run(Look& look, const std::function<void(const Look&)>& apply, const std::function<bool(unsigned& buttons)>& frame);
+
+// the console's software keyboard, as a game opens it: what it shows and allows
+struct KeyboardAsk {
+  std::u16string hint, text;          // the greyed hint, the text it starts with
+  std::vector<std::u16string> labels; // its buttons, left to right (1 to 3)
+  unsigned max_length = 0;            // 0: no limit
+  bool numbers = false, password = false, multiline = false;
+  int valid = 0; // what the right button accepts: 0 anything, 1 not empty, 2 not empty nor blank, 3 not blank, 4 full length
+};
+// true when the keyboard can be shown over the game's window (Windows)
+bool keyboard_available();
+// the keyboard over the game's window, typed on the PC's keyboard: text, and the button pressed (its index from
+// the left); false once the game's window is closed. frame as for overlay_run
+bool keyboard_run(const KeyboardAsk& ask, std::u16string& text, int& button, const std::function<bool(unsigned& buttons)>& frame);
 
 } // namespace host

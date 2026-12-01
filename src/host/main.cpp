@@ -1131,6 +1131,40 @@ int main(int argc, char** argv) {
       }
       continue;
     }
+    // the software keyboard a game opened: shown over its window, the game paused as the console pauses it, until the
+    // player confirms. CTRN_KEYBOARD_AUTO=1: answered at once as without a window (a name typed and confirmed)
+    if (window && !fixed_step) {
+      static const bool keyboard = [&] {
+        const bool on = std::getenv("CTRN_KEYBOARD_AUTO") == nullptr && host::keyboard_available();
+        auto lock = kernel.lock();
+        services.keyboard_on = on;
+        return on;
+      }();
+      if (keyboard && services.keyboard_waiting()) { // read without the lock: keyboard_answer looks again under it
+        stop_presenter();
+        bool open = true;
+        {
+          auto lock = kernel.lock();
+          const auto screens = gsp.screens();
+          open = services.keyboard_answer(kernel, [&](host::KeyboardAsk& ask, std::u16string& text, int& button) {
+            return host::keyboard_run(ask, text, button, [&](unsigned& buttons) {
+              pn_input now{};
+              const bool still = pn_window_poll(window, &now) != 0;
+              buttons = now.buttons;
+              if (still) pn_window_present(window, screens.data());
+              return still;
+            });
+          });
+        }
+        if (active_present_hz.load(std::memory_order_relaxed) > 0.0 && !presenter.joinable()) start_presenter();
+        next = std::chrono::steady_clock::now();
+        if (!open) {
+          kernel.stop("the window was closed");
+          break;
+        }
+        continue;
+      }
+    }
     if (!fixed_step) host::test_stall();
     host::Services::Input frame_input{input.buttons, input.circle_x, input.circle_y, input.touch_x, input.touch_y,
                                       input.touching != 0};

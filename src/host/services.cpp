@@ -865,6 +865,13 @@ bool Services::apt(Kernel& kernel, Thread& thread, uint32_t* c) {
     std::vector<uint8_t> config(std::min<uint32_t>(c[2], 0x10000));
     kernel.memory().read(c[6], config.data(), static_cast<uint32_t>(config.size()));
     const uint32_t applet = c[1], memory = c[4];
+    // the keyboard shown to the player: the title waits for its parameter until they confirm (main, keyboard_answer)
+    if (applet == 0x401 && keyboard_on && config.size() >= 0x14C) {
+      std::printf("[apt] the software keyboard opened: shown to the player\n");
+      keyboard_.waiting = true, keyboard_.config = std::move(config), keyboard_.memory = memory;
+      reply(c, command);
+      return true;
+    }
     std::printf("[apt] library applet %03x started (%zu bytes of settings): it answers at once\n", applet, config.size());
     // the applet closes: the title wakes with what it handed back (WakeupByExit)
     post_parameter(kernel, {applet, 0xA, run_applet(kernel, applet, std::move(config), memory), 0});
@@ -1202,27 +1209,9 @@ std::vector<uint8_t> Services::run_applet(Kernel& kernel, uint32_t applet, std::
     return v;
   };
   switch (applet) {
-  case 0x401: { // the software keyboard: the confirm button, with a name typed into the shared memory
+  case 0x401: { // the software keyboard, no one to show it to: the confirm button, a name typed
     if (config.size() < 0x14C) break;
-    auto block = kernel.resolve(memory);
-    const bool numbers = get32(0) == 1;
-    const uint32_t limit = static_cast<uint16_t>(get32(0x20));
-    std::string text = numbers ? "0" : "Player";
-    if (limit && text.size() > limit) text.resize(limit);
-    if (block && block->kind == Object::Kind::SharedMemory) {
-      auto& shared = static_cast<SharedMemory&>(*block);
-      if (uint8_t* to = kernel.memory().physical(shared.physical, shared.size))
-        // the text ends with a 0, as the applet leaves it: titles read up to it (A Link Between Worlds showed
-        // "Playerous n", the rest of what the block held before)
-        for (size_t i = 0; i <= text.size() && i * 2 + 2 <= shared.size; ++i)
-          to[i * 2] = i < text.size() ? uint8_t(text[i]) : 0, to[i * 2 + 1] = 0;
-    } else {
-      text.clear();
-    }
-    static const uint32_t confirm[] = {0, 2, 5}; // the rightmost button of 1, 2 or 3
-    put32(config, 0x138, confirm[std::min<uint32_t>(get32(4), 2)]);
-    put32(config, 0x144, 0);
-    config[0x148] = uint8_t(text.size()), config[0x149] = 0;
+    keyboard_result(kernel, config, memory, get32(0) == 2 ? u"0" : u"Player", int(std::min<uint32_t>(get32(4), 2)));
     break;
   }
   case 0x402: { // the Mii selector: the console owner's Mii chosen ("none chosen" sends titles back to their menu)
@@ -1238,6 +1227,95 @@ std::vector<uint8_t> Services::run_applet(Kernel& kernel, uint32_t applet, std::
   default: break; // others: their settings back, unchanged
   }
   return config;
+}
+
+// the layout is libctru's SwkbdState: type 0, buttons - 1 at 4, valid input 8, password 0xC, max length 0x20 (16
+// bits), button texts 0x26 (3 x 17 UTF-16), hint 0x90 (65), multiline 0x113, initial text's offset 0x120 (in the
+// shared memory, -1 none), result 0x138, text's offset 0x144, its length 0x148
+void Services::keyboard_result(Kernel& kernel, std::vector<uint8_t>& config, uint32_t memory, std::u16string text, int button) {
+  uint32_t buttons = 0, limit = 0;
+  std::memcpy(&buttons, config.data() + 4, 4);
+  limit = uint32_t(config[0x20]) | uint32_t(config[0x21]) << 8;
+  buttons = std::min<uint32_t>(buttons, 2);
+  if (limit && text.size() > limit) text.resize(limit);
+  auto block = kernel.resolve(memory);
+  if (block && block->kind == Object::Kind::SharedMemory) {
+    auto& shared = static_cast<SharedMemory&>(*block);
+    if (uint8_t* to = kernel.memory().physical(shared.physical, shared.size)) {
+      // the text ends with a 0, as the applet leaves it: titles read up to it (A Link Between Worlds showed
+      // "Playerous n", the rest of what the block held before)
+      if (text.size() * 2 + 2 > shared.size) text.resize(shared.size / 2 - 1);
+      for (size_t i = 0; i <= text.size(); ++i) {
+        const char16_t ch = i < text.size() ? text[i] : 0;
+        to[i * 2] = uint8_t(ch), to[i * 2 + 1] = uint8_t(ch >> 8);
+      }
+    }
+  } else {
+    text.clear();
+  }
+  static const uint32_t first[] = {0, 1, 3}; // SwkbdResult: D0_CLICK; D1_CLICK0, 1; D2_CLICK0, 1, 2
+  const uint32_t result = first[buttons] + uint32_t(std::clamp(button, 0, int(buttons)));
+  std::memcpy(config.data() + 0x138, &result, 4);
+  std::memset(config.data() + 0x144, 0, 4);
+  config[0x148] = uint8_t(text.size()), config[0x149] = uint8_t(text.size() >> 8);
+}
+
+bool Services::keyboard_answer(Kernel& kernel, const std::function<bool(KeyboardAsk&, std::u16string&, int&)>& ui) {
+  if (!keyboard_.waiting) return true;
+  std::vector<uint8_t>& config = keyboard_.config;
+  auto get32 = [&](size_t at) {
+    uint32_t v = 0;
+    std::memcpy(&v, config.data() + at, 4);
+    return v;
+  };
+  auto utf16 = [&](const uint8_t* from, size_t most) {
+    std::u16string s;
+    for (size_t i = 0; i < most; ++i) {
+      const char16_t ch = char16_t(from[i * 2] | from[i * 2 + 1] << 8);
+      if (!ch) break;
+      s += ch;
+    }
+    return s;
+  };
+  KeyboardAsk ask;
+  ask.numbers = get32(0) == 2; // SwkbdType: normal, QWERTY, numpad, western
+  const uint32_t buttons = std::min<uint32_t>(get32(4), 2) + 1;
+  ask.valid = int(get32(8));
+  ask.password = get32(0xC) != 0;
+  ask.max_length = uint32_t(config[0x20]) | uint32_t(config[0x21]) << 8;
+  ask.multiline = config[0x113] != 0;
+  ask.hint = utf16(config.data() + 0x90, 65);
+  static const char16_t* defaults[3][3] = {{u"OK"}, {u"Annuler", u"OK"}, {u"Annuler", u"Je ne sais pas", u"OK"}};
+  for (uint32_t i = 0; i < buttons; ++i) {
+    std::u16string label = utf16(config.data() + 0x26 + i * 34, 17);
+    ask.labels.push_back(label.empty() ? defaults[buttons - 1][i] : label);
+  }
+  auto block = kernel.resolve(keyboard_.memory);
+  const uint32_t initial = get32(0x120);
+  if (block && block->kind == Object::Kind::SharedMemory && initial != 0xFFFFFFFFu) {
+    auto& shared = static_cast<SharedMemory&>(*block);
+    if (const uint8_t* from = kernel.memory().physical(shared.physical, shared.size); from && initial < shared.size)
+      ask.text = utf16(from + initial, (shared.size - initial) / 2);
+  }
+  std::printf("[apt] the keyboard: type %u, %u buttons, valid %d, at most %u, initial %zu characters%c", get32(0), buttons,
+              ask.valid, ask.max_length, ask.text.size(), 10);
+  if (std::getenv("CTRN_KEYBOARD_LOG")) // its settings as the game wrote them
+    for (size_t at = 0; at < 0x150; at += 16) {
+      std::printf("[apt]   %03zx:", at);
+      for (size_t i = at; i < at + 16; ++i) std::printf(" %02x", config[i]);
+      std::printf("%c", 10);
+    }
+  std::fflush(stdout);
+  std::u16string text;
+  int button = 0;
+  if (!ui(ask, text, button)) return false;
+  keyboard_result(kernel, config, keyboard_.memory, text, button);
+  std::printf("[apt] the software keyboard closed: button %d, %zu characters\n", button, text.size());
+  keyboard_.waiting = false;
+  // the applet closes: the title wakes with what it handed back (WakeupByExit)
+  post_parameter(kernel, {0x401, 0xA, std::move(config), 0});
+  keyboard_.config.clear();
+  return true;
 }
 
 // cfg: the console's configuration blocks

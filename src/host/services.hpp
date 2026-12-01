@@ -4,6 +4,7 @@
 // added when the game reaches it; until then the run stops there, saying
 // which service and command, rather than inventing an answer.
 #include "cro.hpp"
+#include "overlay.hpp"
 #include "kernel.hpp"
 #include "module.hpp"
 
@@ -32,6 +33,13 @@ public:
   };
   // the screens' vertical blank: the inputs into HID's shared memory, then its events
   void vblank(Kernel& kernel, const Input& input);
+  // the software keyboard shown to the player (a window in real time, set by main): a game opening it waits until
+  // keyboard_answer; otherwise it answers at once, a name typed and confirmed
+  bool keyboard_on = false;
+  bool keyboard_waiting() const { return keyboard_.waiting; }
+  // with the kernel's lock: the keyboard the game opened, through ui (what it shows, the text, the button pressed);
+  // false when ui says the window closed
+  bool keyboard_answer(Kernel& kernel, const std::function<bool(KeyboardAsk&, std::u16string&, int&)>& ui);
   // the pad, the touch screen and the sensors into HID's shared memory (vblank's own, and between two refreshes:
   // the console's HID module samples the pad every 4 ms, a host doing it at each refresh hands the game buttons up
   // to 16.7 ms old)
@@ -136,6 +144,13 @@ private:
   Parameter parameter_;
   std::vector<uint8_t> capture_info_;
   std::shared_ptr<struct SharedMemory> capture_block_; // what a library applet would draw into
+  struct { // the software keyboard a game opened, waiting for the player
+    bool waiting = false;
+    std::vector<uint8_t> config;
+    uint32_t memory = 0;
+  } keyboard_;
+  // the keyboard's answer written as the applet does: the text into its shared memory, the button into config
+  void keyboard_result(Kernel& kernel, std::vector<uint8_t>& config, uint32_t memory, std::u16string text, int button);
   struct { // mic:u
     std::shared_ptr<struct SharedMemory> block;
     std::shared_ptr<struct Event> event;

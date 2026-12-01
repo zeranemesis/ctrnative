@@ -256,11 +256,168 @@ void overlay_run(Look& look, const std::function<void(const Look&)>& apply, cons
   g_overlay = nullptr, g_f1 = false; // the F1 that closed it does not open it again
 }
 
+namespace {
+// the software keyboard: a panel over the bottom screen, the game paused, an edit box typed on the PC's keyboard
+struct Keyboard {
+  const KeyboardAsk* ask = nullptr;
+  HWND edit = nullptr;
+  int pressed = -1;
+  WNDPROC edit_proc = nullptr;
+  HFONT font = nullptr, title = nullptr;
+} kb;
+
+std::u16string edit_text() {
+  std::wstring s(size_t(GetWindowTextLengthW(kb.edit)) + 1, L'\0');
+  s.resize(size_t(GetWindowTextW(kb.edit, s.data(), int(s.size()))));
+  return std::u16string(s.begin(), s.end());
+}
+// what the right button accepts (SwkbdValidInput); the others take anything
+bool accepted(const std::u16string& t) {
+  const bool blank = std::all_of(t.begin(), t.end(), [](char16_t c) { return c == u' ' || c == 0x3000 || c == u'\n'; });
+  switch (kb.ask->valid) {
+  case 1: return !t.empty();
+  case 2: return !t.empty() && !blank;
+  case 3: return t.empty() || !blank;
+  case 4: return kb.ask->max_length == 0 || t.size() == kb.ask->max_length;
+  default: return true;
+  }
+}
+// shortcut: the check is on the right button only (the console's is per button, button_submits_text): the games
+// seen give it to the confirm button
+void press(int i) {
+  if (i == int(kb.ask->labels.size()) - 1 && !accepted(edit_text())) return MessageBeep(MB_ICONWARNING), void();
+  kb.pressed = i;
+}
+
+LRESULT CALLBACK keyboard_edit(HWND w, UINT message, WPARAM wp, LPARAM lp) {
+  const int last = int(kb.ask->labels.size()) - 1;
+  // Enter confirms; Shift+Enter makes a new line where several are allowed (Zelda A Link Between Worlds asks for
+  // that on a name, its flag at 0x113 set)
+  const bool new_line = kb.ask->multiline && GetKeyState(VK_SHIFT) < 0;
+  if (message == WM_KEYDOWN && wp == VK_RETURN && !new_line) return press(last), 0;
+  if (message == WM_KEYDOWN && wp == VK_ESCAPE && last > 0) return press(0), 0;
+  if (message == WM_CHAR && ((wp == L'\r' && !new_line) || wp == 27)) return 0; // no beep
+  return CallWindowProcW(kb.edit_proc, w, message, wp, lp);
+}
+
+LRESULT CALLBACK keyboard_proc(HWND w, UINT message, WPARAM wp, LPARAM lp) {
+  switch (message) {
+  case WM_COMMAND:
+    if (LOWORD(wp) >= 100 && LOWORD(wp) < 103 && HIWORD(wp) == BN_CLICKED) press(LOWORD(wp) - 100), SetFocus(kb.edit);
+    return 0;
+  case WM_CTLCOLOREDIT:
+    SetTextColor(HDC(wp), RGB(20, 20, 20)), SetBkColor(HDC(wp), RGB(250, 250, 250));
+    return LRESULT(GetStockObject(WHITE_BRUSH));
+  case WM_ERASEBKGND: return 1;
+  case WM_PAINT: {
+    PAINTSTRUCT ps;
+    HDC dc = BeginPaint(w, &ps);
+    RECT r;
+    GetClientRect(w, &r);
+    HBRUSH back = CreateSolidBrush(RGB(29, 34, 40));
+    FillRect(dc, &r, back);
+    DeleteObject(back);
+    SetBkMode(dc, TRANSPARENT);
+    SelectObject(dc, kb.title);
+    SetTextColor(dc, RGB(240, 243, 246));
+    const std::u16string& hint = kb.ask->hint;
+    std::wstring head = hint.empty() ? L"Clavier" : std::wstring(hint.begin(), hint.end());
+    if (kb.ask->max_length) head += L"   (" + std::to_wstring(kb.ask->max_length) + L" caractères au plus)";
+    RECT t{12, 6, r.right - 12, 30};
+    DrawTextW(dc, head.c_str(), -1, &t, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+    EndPaint(w, &ps);
+    return 0;
+  }
+  }
+  return DefWindowProcW(w, message, wp, lp);
+}
+} // namespace
+
+bool keyboard_available() { return game_window() != nullptr; }
+
+bool keyboard_run(const KeyboardAsk& ask, std::u16string& text, int& button, const std::function<bool(unsigned&)>& frame) {
+  text = ask.text, button = int(ask.labels.size()) - 1;
+  HWND game = game_window();
+  static const bool registered = [] {
+    WNDCLASSW c{};
+    c.lpfnWndProc = keyboard_proc;
+    c.hInstance = GetModuleHandleW(nullptr);
+    c.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)) /* IDC_ARROW */;
+    c.lpszClassName = L"ctrnative_keyboard";
+    return RegisterClassW(&c) != 0;
+  }();
+  if (!game || !registered || ask.labels.empty()) return true;
+  kb = Keyboard{};
+  kb.ask = &ask;
+  // over the bottom screen of the default layout, as the console shows its keyboard there
+  RECT at;
+  GetClientRect(game, &at);
+  MapWindowPoints(game, nullptr, reinterpret_cast<POINT*>(&at), 2);
+  const float u = std::max(1.0f, std::min((at.right - at.left) / 400.0f, (at.bottom - at.top) / 480.0f) * 0.75f);
+  const int w = int(300 * u), line = int(18 * u), edit_h = ask.multiline ? line * 4 : line, button_h = int(20 * u);
+  const int h = 34 + edit_h + 14 + button_h + 12;
+  const int x = (at.left + at.right) / 2 - w / 2, y = at.top + (at.bottom - at.top) * 3 / 4 - h / 2;
+  HWND panel = CreateWindowExW(WS_EX_TOOLWINDOW, L"ctrnative_keyboard", L"Clavier", WS_POPUP | WS_BORDER, x, y, w, h, game,
+                               nullptr, GetModuleHandleW(nullptr), nullptr);
+  if (!panel) return true;
+  auto font = [&](float size, bool bold) {
+    return CreateFontW(-int(size * u + 0.5f), 0, 0, 0, bold ? FW_SEMIBOLD : FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
+                       OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+  };
+  kb.font = font(11, false), kb.title = font(11, true);
+  DWORD style = WS_CHILD | WS_VISIBLE | WS_BORDER | (ask.multiline ? ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN : ES_AUTOHSCROLL);
+  if (ask.numbers) style |= ES_NUMBER;
+  if (ask.password) style |= ES_PASSWORD;
+  kb.edit = CreateWindowExW(0, L"EDIT", L"", style, 12, 34, w - 24, edit_h, panel, HMENU(INT_PTR(99)), GetModuleHandleW(nullptr), nullptr);
+  SendMessageW(kb.edit, WM_SETFONT, WPARAM(kb.font), TRUE);
+  if (ask.max_length) SendMessageW(kb.edit, EM_SETLIMITTEXT, ask.max_length, 0);
+  SetWindowTextW(kb.edit, std::wstring(ask.text.begin(), ask.text.end()).c_str());
+  SendMessageW(kb.edit, EM_SETSEL, 0, -1);
+  kb.edit_proc = WNDPROC(SetWindowLongPtrW(kb.edit, GWLP_WNDPROC, LONG_PTR(keyboard_edit)));
+  const int n = int(ask.labels.size()), gap = 8, bw = (w - 24 - gap * (n - 1)) / n;
+  for (int i = 0; i < n; ++i) {
+    HWND b = CreateWindowExW(0, L"BUTTON", std::wstring(ask.labels[i].begin(), ask.labels[i].end()).c_str(),
+                             WS_CHILD | WS_VISIBLE | (i == n - 1 ? BS_DEFPUSHBUTTON : BS_PUSHBUTTON), 12 + i * (bw + gap),
+                             34 + edit_h + 14, bw, button_h, panel, HMENU(INT_PTR(100 + i)), GetModuleHandleW(nullptr), nullptr);
+    SendMessageW(b, WM_SETFONT, WPARAM(kb.font), TRUE);
+  }
+  ShowWindow(panel, SW_SHOW);
+  SetForegroundWindow(panel);
+  SetFocus(kb.edit);
+  bool open = true;
+  unsigned before = ~0u; // buttons held when it opened do nothing until let go
+  while (kb.pressed < 0) {
+    unsigned buttons = 0;
+    if (!(open = frame(buttons))) break; // the game's window closed (its messages and ours are pumped there)
+    const unsigned now = buttons & ~before; // a gamepad: A the right button, B the left one
+    before = buttons;
+    if (now & 1u) press(n - 1);
+    if (now & 2u && n > 1) press(0);
+    if (GetFocus() != kb.edit && GetForegroundWindow() == panel) SetFocus(kb.edit);
+    // the thread's messages, ours with them (the game's window does not hand its pump typed characters): SDL's go to
+    // its own window procedure all the same
+    for (MSG m; PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE);) TranslateMessage(&m), DispatchMessageW(&m);
+    Sleep(15);
+  }
+  if (open) text = edit_text(), button = kb.pressed;
+  DestroyWindow(panel);
+  DeleteObject(kb.font), DeleteObject(kb.title);
+  SetForegroundWindow(game);
+  g_f1 = false;
+  return open;
+}
+
 } // namespace host
 
 #else
 namespace host {
 bool overlay_asked() { return false; }
 void overlay_run(Look&, const std::function<void(const Look&)>&, const std::function<bool(unsigned&)>&) {}
+// shortcut: no keyboard shown on Android yet (the game gets its text back at once), until a touch keyboard is drawn
+bool keyboard_available() { return false; }
+bool keyboard_run(const KeyboardAsk& ask, std::u16string& text, int& button, const std::function<bool(unsigned&)>&) {
+  text = ask.text, button = int(ask.labels.size()) - 1;
+  return true;
+}
 } // namespace host
 #endif
