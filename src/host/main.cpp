@@ -1143,6 +1143,8 @@ int main(int argc, char** argv) {
     // real time: the window presents after the kernel's lock is let go (the game's code runs meanwhile; the engine
     // has its own lock). Fixed step: under it, each picture what the game had made at that refresh exactly
     std::array<pn_screen, 2> shown_screens{};
+    bool new_picture = false;
+    auto picture_before = picture_at;
     {
       auto lock = kernel.lock();
       test_input.write(frames, memory);
@@ -1194,6 +1196,7 @@ int main(int argc, char** argv) {
       pictures += screens[0].address != last_top;
       // the longest wait between two pictures: a stutter the rate does not show (a pipeline compiled in the game)
       if (const auto at = std::chrono::steady_clock::now(); screens[0].address != last_top) {
+        new_picture = true, picture_before = picture_at;
         const double gap = std::chrono::duration<double, std::milli>(at - picture_at).count();
         if (usual_gap > 0) longest_gap = std::max(longest_gap, gap), late_pictures += gap > 1.5 * usual_gap;
         usual_gap = usual_gap > 0 ? usual_gap * 0.9 + std::min(gap, 2 * usual_gap) * 0.1 : gap;
@@ -1282,6 +1285,17 @@ int main(int argc, char** argv) {
     // flag says. The game ended the step it was in after the change and set the flag again: nothing was shown any more.
     } else if (window && !fixed_step && (!engine_presented.load(std::memory_order_relaxed) || !engine_interp.enabled())) {
       pn_window_present(window, shown_screens.data());
+      // CTRN_ENGINE_PRESENT_LOG=1 in the game's own mode too, as the engine mode writes it: each new picture's age.
+      // The game's step began at the refresh that showed the picture before, reading the buttons that refresh wrote:
+      // from there to this hand-over (an estimate: a game reading them later in its step is younger by that much)
+      static const bool origin_log = std::getenv("CTRN_ENGINE_PRESENT_LOG") != nullptr;
+      if (origin_log && new_picture) {
+        static auto shown = std::chrono::steady_clock::now();
+        const auto at = std::chrono::steady_clock::now();
+        std::fprintf(stderr, "[engine-shown] %.2f ms, 0 waiting, age %.2f ms%c", std::chrono::duration<double, std::milli>(at - shown).count(),
+                     std::chrono::duration<double, std::milli>(at - picture_before).count(), 10);
+        shown = at;
+      }
     }
     gfx_natives.frame();
     engine_frame_counter.store(frames + 1, std::memory_order_relaxed);
