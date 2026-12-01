@@ -667,6 +667,25 @@ bool Services::handle(Kernel& kernel, Thread& thread, const std::string& service
     reply(c, command);
     return true;
   }
+  // ptm: the power and the pedometer of a console on its charger, lid open, that has counted no step. Answered
+  // "neutrally" a battery level of 0 and a closed lid were told, and the step history's buffer was left as it was
+  if (service == "ptm:u" || service == "ptm:sysm" || service == "ptm:gets" || service == "ptm:play") {
+    switch (command) {
+    case 0x0005: reply(c, command, {1}); return true; // GetAdapterState: plugged in
+    case 0x0006: reply(c, command, {1}); return true; // GetShellState: open
+    case 0x0007: reply(c, command, {5}); return true; // GetBatteryLevel: full
+    case 0x0008: reply(c, command, {0}); return true; // GetBatteryChargeState: not charging
+    case 0x0009: reply(c, command, {0}); return true; // GetPedometerState: not counting
+    case 0x000B: { // GetStepHistory(hours, start time; mapped buffer of a u16 an hour)
+      const std::vector<uint8_t> none(std::min<uint32_t>(c[1], 0x1000) * 2, 0);
+      if (!none.empty()) kernel.memory().write(c[5], none.data(), static_cast<uint32_t>(none.size()));
+      reply(c, command);
+      return true;
+    }
+    case 0x000C: reply(c, command, {0}); return true; // GetTotalStepCount
+    default: return false;
+    }
+  }
   if (service == "ndm:u") {
     switch (command) {
     case 0x0001: case 0x0002: case 0x0006: case 0x0007: case 0x0008: case 0x0009: case 0x000A: case 0x000E:
