@@ -1,0 +1,218 @@
+#include "overrides.h"
+
+/*
+ * Mario Party: Island Tour (EUR, 00040000000F8200) - engine mode: the step's command list replayed
+ *
+ * Nd Cube's graphics system (its object gfx; 30 steps a second, the game waits for two refreshes a step) ends each step
+ * in f_0010A7BC(gfx): the previous list waited for, the display buffers of the pictures it made bound (gfx+0x420
+ * top left, +0x424 top right, +0x428 bottom: three of each, ids 1-3, 4-6, 7-9 in turn) and swapped (nngxSwapBuffers
+ * 0x0011F1F8 called at 0x0010AABC), then f_001114A0(gfx+0x204) binds and runs the step's list (nngxRunCmdlist
+ * 0x0029DA54 called at 0x00111540, not waited for).
+ * Here, at that run only (lr 0x00111544), the list is run K times at once, one image per refresh of the display, each
+ * with its moving matrices placed at its time by the host, waited for, and shown: the display buffers its transfers
+ * write into (found by address among nngx's display buffers) bound and swapped, the bindings put back after, handed to
+ * the host's queue. The step's last image is the game's own list; the swap of f_0010A7BC at the next step (the same
+ * pictures) is then left out. nngx (the same code as A Link Between Worlds' and Mario Tennis Open's): its state
+ * 0x0048EE08, WaitCmdlistDone 0x002A72B8, ActiveDisplay 0x002A30FC, BindDisplaybuffer 0x002A2FF4.
+ */
+
+enum {
+    MPIT_G_NNGX = 0x0048EE08u, MPIT_RUN = 0x0029DA54u, MPIT_SENTINEL = 0x0029DA58u, MPIT_WAIT = 0x002A72B8u,
+    MPIT_SWAP = 0x0011F1F8u, MPIT_ACTIVE = 0x002A30FCu, MPIT_BIND = 0x002A2FF4u
+};
+
+static uint32_t g_mpit_reenter = 0u;
+static uint32_t g_mpit_swapped = 0u; /* the step's pictures shown here: the next step's swap of them left out */
+
+static inline int mpit_call_arm(Context *ctx, uint32_t entry) {
+    ctx->r[14] = MPIT_SENTINEL;
+    ctx->thumb = entry & 1u;
+    ctx->r[15] = entry & (ctx->thumb ? ~1u : ~3u);
+    for (;;) {
+        ctx->exit = 0;
+        ctx->budget = 65536;
+        recomp_call(ctx);
+        if (ctx->exit == EXIT_BUDGET) {
+            ctx->exit = 0;
+            ctx->host->svc(ctx, 0xFFu);
+            if (ctx->exit) return 0;
+            continue;
+        }
+        if (ctx->r[15] == MPIT_SENTINEL && !ctx->thumb) {
+            ctx->exit = 0;
+            return 1;
+        }
+        /* the translated code came back for the host to carry on from r15 (calls nested too deep): carried on here */
+        if (ctx->exit == EXIT_UNWIND && ctx->host->lookup(ctx, ctx->r[15] | ctx->thumb)) continue;
+        if (ctx->exit) return 0;
+    }
+}
+
+/* the display buffer (nngx's objects: id, address...; listed by id & 31 from the state +0xA4) whose picture holds the
+ * address `dest`: the nearest below it, 0 none */
+static uint32_t mpit_buffer_at(Context *ctx, uint32_t dest) {
+    uint32_t found = 0u, best = 0x100000u;
+    for (uint32_t b = 0; b < 32u; ++b) {
+        uint32_t o = mem_read32(ctx, MPIT_G_NNGX + 0xA4u + b * 4u);
+        for (int n = 0; o && n < 64; ++n, o = mem_read32(ctx, o + 0x18u)) {
+            const uint32_t a = mem_read32(ctx, o + 4u);
+            if (a && dest >= a && dest - a < best) best = dest - a, found = mem_read32(ctx, o);
+        }
+    }
+    return found;
+}
+
+/* nngxRunCmdlist() */
+RECOMP_OVERRIDE(0x0029DA54) {
+    const uint32_t saved_lr = ctx->r[14];
+    if (g_mpit_reenter || saved_lr != 0x00111544u) {
+        CALL(RECOMP_ORIGINAL(0x0029DA54));
+        return;
+    }
+
+    ctx->r[12] = 50u; /* engine mode on? (marks it used by the game) */
+    SVC(0x0029DA54u, 0xF0u);
+    const uint32_t enabled = ctx->r[12] ? ctx->r[0] : 0u;
+
+    const uint32_t cur_cl = mem_read32(ctx, MPIT_G_NNGX + 0x9Cu);
+    const uint32_t saved_20 = cur_cl ? mem_read32(ctx, cur_cl + 0x20u) : 0u;
+    const uint32_t saved_24 = cur_cl ? mem_read32(ctx, cur_cl + 0x24u) : 0u;
+    const uint32_t saved_28 = cur_cl ? mem_read32(ctx, cur_cl + 0x28u) : 0u;
+    enum { MPIT_REQS = 64, MPIT_REQ_WORDS = 7 };
+    const uint32_t req_arr = cur_cl ? mem_read32(ctx, cur_cl + 0x18u) : 0u;
+    if (!enabled || !cur_cl || !req_arr || mem_read8(ctx, MPIT_G_NNGX + 0x11u) || saved_20 > MPIT_REQS ||
+        saved_24 || saved_28 || !saved_20) {
+        g_mpit_swapped = 0u;
+        ctx->r[14] = saved_lr;
+        CALL(RECOMP_ORIGINAL(0x0029DA54));
+        return;
+    }
+
+    /* The list's requests (28 bytes each: kind, then for a transfer, kind 3, source, destination, sizes in and out):
+     * the top screen's first transfer, the right eye's (its second, to another picture), the bottom screen's (320 wide
+     * out). Left out as in Mario Tennis Open: the bottom screen's after the top screen's last transfer at every image
+     * but the step's last (60 pictures a second at most there, the host shows the last bottom picture made), the
+     * right eye's at every image while the 3D slider is at 0. */
+    uint32_t reqs[MPIT_REQS * MPIT_REQ_WORDS];
+    for (uint32_t i = 0; i < saved_20 * MPIT_REQ_WORDS; ++i) reqs[i] = mem_read32(ctx, req_arr + i * 4u);
+    int32_t top[2] = {-1, -1}, bot = -1;
+    uint32_t tops = 0u, bot_from = 0u, bot_to = 0u, right_from = 0u, right_to = 0u;
+    for (uint32_t i = 0; i < saved_20; ++i) {
+        const uint32_t *r = reqs + i * MPIT_REQ_WORDS;
+        if ((r[0] & 0xFFu) != 3u) continue;
+        if ((r[4] >> 16) == 0x0140u) { /* the bottom screen's */
+            bot = (int32_t)i;
+            if (tops) bot_from = (uint32_t)top[tops > 1u] + 1u, bot_to = i + 1u;
+            if (tops == 2u && !mem_read32(ctx, 0x1FF81080u) && reqs[top[0] * MPIT_REQ_WORDS + 2] != reqs[top[1] * MPIT_REQ_WORDS + 2] &&
+                reqs[top[0] * MPIT_REQ_WORDS + 4] == reqs[top[1] * MPIT_REQ_WORDS + 4])
+                right_from = (uint32_t)top[0] + 1u, right_to = (uint32_t)top[1] + 1u;
+            break;
+        }
+        if (tops == 2u) break; /* not the layout known */
+        top[tops++] = (int32_t)i;
+    }
+
+    /* the display buffers the transfers write into: top left, top right (the second top transfer), bottom */
+    const uint32_t id_tl = tops ? mpit_buffer_at(ctx, reqs[top[0] * MPIT_REQ_WORDS + 2]) : 0u;
+    const uint32_t id_tr = tops == 2u ? mpit_buffer_at(ctx, reqs[top[1] * MPIT_REQ_WORDS + 2]) : 0u;
+    const uint32_t id_b = bot >= 0 ? mpit_buffer_at(ctx, reqs[bot * MPIT_REQ_WORDS + 2]) : 0u;
+    if (!id_tl) { /* not a picture of the known buffers: the game's own run */
+        g_mpit_swapped = 0u;
+        ctx->r[14] = saved_lr;
+        CALL(RECOMP_ORIGINAL(0x0029DA54));
+        return;
+    }
+
+    const uint32_t saved_30 = mem_read32(ctx, cur_cl + 0x30u);
+    const uint32_t saved_34 = mem_read32(ctx, cur_cl + 0x34u);
+    const uint8_t saved_18 = mem_read8(ctx, MPIT_G_NNGX + 0x18u);
+    uint32_t bound[4]; /* nngx's active display and its three bound display buffers, put back after */
+    for (uint32_t w = 0; w < 4u; ++w) bound[w] = mem_read32(ctx, MPIT_G_NNGX + 0x124u + w * 4u);
+
+    if (bot_to) {
+        ctx->r[12] = 75u;
+        SVC(0x0029DA54u, 0xF0u);
+    }
+
+    ctx->r[0] = 3u; /* a replayed list, one image per refresh of the display */
+    ctx->r[12] = 51u;
+    SVC(0x0029DA54u, 0xF0u);
+    const uint32_t sub_count = ctx->r[0] ? ctx->r[0] : 1u;
+
+    for (uint32_t sub = 0; sub < sub_count; ++sub) {
+        ctx->r[0] = sub;
+        ctx->r[1] = sub_count;
+        ctx->r[12] = 52u;
+        SVC(0x0029DA54u, 0xF0u);
+        const uint32_t is_last = ctx->r[1];
+
+        uint32_t n = 0u; /* the list without the requests run for nothing */
+        for (uint32_t i = 0; i < saved_20; ++i) {
+            /* memory fills (kind 2) kept: a buffer cleared there for the next picture */
+            if (!is_last && i >= bot_from && i < bot_to && (reqs[i * MPIT_REQ_WORDS] & 0xFFu) != 2u) continue;
+            if (i >= right_from && i < right_to) continue;
+            for (uint32_t w = 0; w < MPIT_REQ_WORDS; ++w)
+                mem_write32(ctx, req_arr + (n * MPIT_REQ_WORDS + w) * 4u, reqs[i * MPIT_REQ_WORDS + w]);
+            ++n;
+        }
+        mem_write32(ctx, cur_cl + 0x20u, n);
+        mem_write32(ctx, cur_cl + 0x24u, saved_24);
+        mem_write32(ctx, cur_cl + 0x28u, saved_28);
+        mem_write32(ctx, cur_cl + 0x30u, saved_30);
+        mem_write32(ctx, cur_cl + 0x34u, saved_34);
+        mem_write8(ctx, MPIT_G_NNGX + 0x18u, saved_18);
+        mem_write8(ctx, MPIT_G_NNGX + 0x11u, 0u);
+        mem_write8(ctx, MPIT_G_NNGX + 0x12u, 0u);
+
+        g_mpit_reenter = 1u;
+        int ok = mpit_call_arm(ctx, MPIT_RUN);        /* nngxRunCmdlist */
+        if (ok) ok = mpit_call_arm(ctx, MPIT_WAIT);   /* nngxWaitCmdlistDone */
+        g_mpit_reenter = 0u;
+
+        ctx->r[12] = 53u; /* subframe_end */
+        SVC(0x0029DA54u, 0xF0u);
+        if (!ok) return;
+
+        /* the pictures made shown: their buffers bound and swapped as f_0010A7BC does, the swap's indexes kept but at
+         * the step's last image (the bottom screen's picture of a step but its last is an older one: kept bound) */
+        const uint32_t displays[3] = {0x400u, 0x410u, 0x401u}, ids[3] = {id_tl, id_tr, is_last ? id_b : 0u};
+        for (uint32_t d = 0; d < 3u; ++d) {
+            if (!ids[d]) continue;
+            ctx->r[0] = displays[d];
+            if (!mpit_call_arm(ctx, MPIT_ACTIVE)) return;
+            ctx->r[0] = ids[d];
+            if (!mpit_call_arm(ctx, MPIT_BIND)) return;
+        }
+        const uint32_t swap0 = mem_read32(ctx, MPIT_G_NNGX + 0x14Cu), swap1 = mem_read32(ctx, MPIT_G_NNGX + 0x150u);
+        ctx->r[0] = 0x402u;
+        if (!mpit_call_arm(ctx, MPIT_SWAP)) return;
+        if (!is_last) {
+            mem_write32(ctx, MPIT_G_NNGX + 0x14Cu, swap0);
+            mem_write32(ctx, MPIT_G_NNGX + 0x150u, swap1);
+        }
+
+        ctx->r[0] = 2u; /* into the host's queue, shown from there at the display's own pace */
+        ctx->r[12] = 54u;
+        SVC(0x0029DA54u, 0xF0u);
+
+        if (!is_last) { /* straight to the last image when late */
+            ctx->r[12] = 63u;
+            SVC(0x0029DA54u, 0xF0u);
+            if (ctx->r[2] && sub + 1u < sub_count - 1u) sub = sub_count - 2u;
+        }
+    }
+    /* the game's bindings back (its next step binds its own); the list left as the last image ran it (waited for at
+     * the next step) */
+    for (uint32_t w = 0; w < 4u; ++w) mem_write32(ctx, MPIT_G_NNGX + 0x124u + w * 4u, bound[w]);
+    g_mpit_swapped = 1u;
+    RETURN_TO(saved_lr);
+}
+
+/* nngxSwapBuffers(r0 = displays): f_0010A7BC's at the next step left out when the pictures were shown above */
+RECOMP_OVERRIDE(0x0011F1F8) {
+    if (g_mpit_swapped && ctx->r[14] == 0x0010AAC0u) {
+        g_mpit_swapped = 0u;
+        RETURN_TO(ctx->r[14]);
+    }
+    CALL(RECOMP_ORIGINAL(0x0011F1F8));
+}

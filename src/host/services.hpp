@@ -136,6 +136,13 @@ private:
   Parameter parameter_;
   std::vector<uint8_t> capture_info_;
   std::shared_ptr<struct SharedMemory> capture_block_; // what a library applet would draw into
+  struct { // mic:u
+    std::shared_ptr<struct SharedMemory> block;
+    std::shared_ptr<struct Event> event;
+    bool sampling = false, loop = false, power = false, clamp = false;
+    uint32_t encoding = 0, rate = 0, offset = 0, size = 0, at = 0, gain = 43;
+    double owed = 0;
+  } mic_;
   uint32_t library_applet_ = 0;
 };
 

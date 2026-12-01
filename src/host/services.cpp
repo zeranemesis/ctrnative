@@ -754,10 +754,37 @@ bool Services::handle(Kernel& kernel, Thread& thread, const std::string& service
     default: return false;
     }
   }
+  // mic: the console's microphone. With no sound source yet, silence: the buffer the game gave fills at the rate it
+  // asked for and its event is raised when full, as with a quiet room.
+  // shortcut: silence only; the PC's own microphone (SDL recording) is to come, a game that waits for a sound waits.
   if (service == "mic:u") {
     switch (command) {
-    case 0x0001: case 0x0002: case 0x0003: case 0x0004: case 0x0005: case 0x0008: case 0x0009: case 0x000A:
-    case 0x000D: reply(c, command); return true;
+    case 0x0001: // MapSharedMem(size, handle)
+      mic_.block = nullptr;
+      if (auto o = kernel.resolve(c[3]); o && o->kind == Object::Kind::SharedMemory) mic_.block = std::static_pointer_cast<SharedMemory>(o);
+      reply(c, command);
+      return true;
+    case 0x0002: mic_.block = nullptr, mic_.sampling = false, reply(c, command); return true; // UnmapSharedMem
+    case 0x0003: // StartSampling(encoding, rate, offset, size, loop)
+      mic_.encoding = c[1] & 3, mic_.rate = c[2] & 3, mic_.offset = c[3], mic_.size = c[4], mic_.loop = (c[5] & 0xFF) != 0;
+      mic_.at = 0, mic_.owed = 0, mic_.sampling = true;
+      reply(c, command);
+      return true;
+    case 0x0004: mic_.rate = c[1] & 3, reply(c, command); return true;  // AdjustSampling
+    case 0x0005: mic_.sampling = false, reply(c, command); return true; // StopSampling
+    case 0x0006: reply(c, command, {mic_.sampling ? 1u : 0u}); return true; // IsSampling
+    case 0x0007: // GetEventHandle: raised when the buffer is full
+      if (!mic_.event) mic_.event = std::make_shared<Event>();
+      reply_handle(c, command, kernel.add_handle(mic_.event));
+      return true;
+    case 0x0008: mic_.gain = c[1] & 0xFF, reply(c, command); return true;  // SetGain
+    case 0x0009: reply(c, command, {mic_.gain}); return true;              // GetGain
+    case 0x000A: mic_.power = (c[1] & 0xFF) != 0, reply(c, command); return true; // SetPower
+    case 0x000B: reply(c, command, {mic_.power ? 1u : 0u}); return true;   // GetPower
+    case 0x000C: reply(c, command); return true;                           // SetIirFilterMic
+    case 0x000D: mic_.clamp = (c[1] & 0xFF) != 0, reply(c, command); return true; // SetClamp
+    case 0x000E: reply(c, command, {mic_.clamp ? 1u : 0u}); return true;   // GetClamp
+    case 0x000F: case 0x0010: reply(c, command); return true;              // SetAllowShellClosed, SetClientVersion
     default: return false;
     }
   }
@@ -1552,6 +1579,34 @@ bool Services::camera(Kernel& kernel, uint32_t* c) {
 }
 
 void Services::vblank(Kernel& kernel, const Input& input) {
+  // the microphone's samples of this refresh: silence, written where the game listens (the buffer's last word is
+  // where the next sample goes)
+  if (mic_.sampling && mic_.block && mic_.size) {
+    static const double rates[4] = {32728.498, 16364.479, 10909.499, 8182.1245};
+    const uint32_t width = (mic_.encoding & 1) ? 2 : 1;
+    const uint32_t base = mic_.block->mapped_at ? mic_.block->mapped_at : mic_.block->own_address;
+    mic_.owed += rates[mic_.rate] / 59.834 * width;
+    uint32_t count = static_cast<uint32_t>(mic_.owed) & ~(width - 1);
+    mic_.owed -= count;
+    const uint8_t quiet = mic_.encoding == 0 ? 0x80 : 0; // unsigned 8-bit: the middle; the others: 0 (unsigned 16-bit: 0x8000)
+    while (count && mic_.sampling && base) {
+      const uint32_t run = std::min(count, mic_.size - mic_.at);
+      std::vector<uint8_t> samples(run, quiet);
+      if (mic_.encoding == 1)
+        for (uint32_t i = 1; i < run; i += 2) samples[i] = 0x80;
+      kernel.memory().write(base + mic_.offset + mic_.at, samples.data(), run);
+      mic_.at += run, count -= run;
+      if (mic_.at >= mic_.size) {
+        mic_.at = 0;
+        if (mic_.event) kernel.signal(*mic_.event);
+        if (!mic_.loop) mic_.sampling = false;
+      }
+    }
+    if (base && mic_.block->size >= 4) {
+      const uint32_t next = mic_.offset + mic_.at;
+      kernel.memory().write(base + mic_.block->size - 4, &next, 4);
+    }
+  }
   // Without a camera source, supply a black YUV422 frame at the next refresh.
   for (auto& port : camera_ports_) {
     if (!port.active) continue;

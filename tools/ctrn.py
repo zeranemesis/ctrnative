@@ -938,6 +938,9 @@ ENGINE_PROFILES = {
     0x000400000007C800: ("mto_144hz.c",       30),  # Mario Tennis Open (EUR Rev 1)
     0x0004000000174400: ("pmd_144hz.c",       30),  # Pokemon Super Mystery Dungeon (EUR)
     0x00040000000EC400: ("albw_144hz.c",      60),  # The Legend of Zelda: A Link Between Worlds (EUR)
+    0x0004000000177000: ("tfh_144hz.c",       60),  # The Legend of Zelda: Tri Force Heroes (EUR)
+    0x00040000000D9000: ("mldt_144hz.c",      30),  # Mario & Luigi: Dream Team Bros. (EUR)
+    0x00040000000F8200: ("mpit_144hz.c",      30),  # Mario Party: Island Tour (EUR)
 }
 
 
