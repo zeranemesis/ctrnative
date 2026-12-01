@@ -80,6 +80,48 @@ static int pmss_show(Context *ctx, uint32_t d, uint32_t left, uint32_t right) {
     return ok;
 }
 
+/* Tests only (load any map directly, bench-ref/agent-pmss/tp-carte.py). f_00334F28(field, r1) loads the map the field
+ * was asked for: kind +4 (1: through a link), the map's name +0x90, the link it enters by +0x94. A link, loaded from
+ * Data/kdm_link_data.bin: 0, n, -1, then map A and its entrance, map B and its entrance, the events; the field enters
+ * map A by entrance A. While the last 256 bytes of the game's .bss, never used by it, hold "PMTP" then a map name (+4),
+ * that map is loaded instead of the one named at +0x20 of that box (see below for the link it is entered by).
+ * Without that word (the game's own run) nothing changes. */
+enum { PMSS_TP_BOX = 0x00495F00u, PMSS_TP_MAGIC = 0x50544D50u };
+
+static int pmss_same(Context *ctx, uint32_t a, uint32_t b) {
+    uint32_t i = 0u;
+    if (!a || !b) return 0;
+    while (i < 28u && mem_read8(ctx, a + i) && mem_read8(ctx, a + i) == mem_read8(ctx, b + i)) ++i;
+    return i && !mem_read8(ctx, a + i) && !mem_read8(ctx, b + i);
+}
+
+RECOMP_OVERRIDE(0x00334F28) {
+    const uint32_t f = ctx->r[0];
+    if (f && mem_read32(ctx, PMSS_TP_BOX) == PMSS_TP_MAGIC && mem_read8(ctx, PMSS_TP_BOX + 4u) &&
+        pmss_same(ctx, mem_read32(ctx, f + 0x90u), PMSS_TP_BOX + 0x20u)) {
+        /* entered by no link, or with +0x1C of the box set by the first loaded link whose map A it is (searched near
+         * the link the game gave). Some maps want one, some the other: by a link whose enter event (+0x1C) is not one
+         * of the map's script (the houses), the field calls a function not found (f_002B30E8 on a null); without a
+         * link, World 1's levels go back to the opening */
+        uint32_t link = 0u;
+        const uint32_t given = mem_read32(ctx, f + 0x94u);
+        if (mem_read8(ctx, PMSS_TP_BOX + 0x1Cu) && given >= 0x14000000u)
+            for (uint32_t a = given - 0x10000u; a < given + 0x14000u && !link; a += 4u)
+                if (mem_read32(ctx, a) == 0xFFFFFFFFu && mem_read32(ctx, a - 8u) == 0u && mem_read32(ctx, a + 4u) >= 0x14000000u &&
+                    pmss_same(ctx, mem_read32(ctx, a + 4u), PMSS_TP_BOX + 4u))
+                    link = a - 8u;
+        mem_write32(ctx, f + 0x90u, link ? mem_read32(ctx, link + 0xCu) : PMSS_TP_BOX + 4u);
+        mem_write32(ctx, f + 0x94u, link);
+        mem_write32(ctx, f + 0x9Cu, 0u);
+        /* the field's fade ([[0x0043E75C]+0x10]): its fade-in started by itself again (+0), which the opening turns
+         * off (FIELD_FADE_SET_NEXT_FADE_IN_IGNORE_AUTO_START, f_002D3C14) for the town's own script to start it */
+        const uint32_t g = mem_read32(ctx, 0x0043E75Cu);
+        const uint32_t fade = g ? mem_read32(ctx, g + 0x10u) : 0u;
+        if (fade) mem_write8(ctx, fade, 1u);
+    }
+    CALL(RECOMP_ORIGINAL(0x00334F28));
+}
+
 /* f_003137F0(this, ring, right ring): the rings noted for the display they set */
 RECOMP_OVERRIDE(0x003137F0) {
     const uint32_t ring = ctx->r[1];
