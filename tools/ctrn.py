@@ -941,6 +941,9 @@ ENGINE_PROFILES = {
     0x0004000000177000: ("tfh_144hz.c",       60),  # The Legend of Zelda: Tri Force Heroes (EUR)
     0x00040000000D9000: ("mldt_144hz.c",      30),  # Mario & Luigi: Dream Team Bros. (EUR)
     0x00040000000F8200: ("mpit_144hz.c",      30),  # Mario Party: Island Tour (EUR)
+    0x00040000000A5F00: ("pmss_144hz.c",      30),  # Paper Mario: Sticker Star (EUR)
+    0x0004000000132800: ("mlpj_144hz.c",      30),  # Mario & Luigi: Paper Jam Bros. (EUR)
+    0x00040000001B9000: ("mlss_144hz.c",      60),  # Mario & Luigi: Superstar Saga + Bowser's Minions (EUR)
 }
 
 
