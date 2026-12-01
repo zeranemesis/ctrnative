@@ -36,9 +36,14 @@ const Row kRows[] = {
    L"Textures et interface agrandies en suivant leurs contours au lieu d'être étirées. Appliqué à la reprise."},
   {L"Suréchantillonnage", 2, {L"Désactivé", L"2×"},
    L"Le rendu fait deux fois plus fin puis réduit : bords des objets 3D lissés. Coûteux pour la carte graphique."},
+  {L"Fréquence (FPS)", 5, {L"Original", L"60 FPS", L"90 FPS", L"120 FPS", L"144 FPS"},
+   L"Cadence d'affichage : Original (30/60 Hz natif du jeu) ou rendu fluide à 60, 90, 120 ou 144 FPS."},
+  {L"Fluidité (haut FPS)", 3, {L"Fluide (SLERP)", L"Équilibré", L"Faible latence"},
+   L"Mode des images intermédiaires (jeux sans profil moteur) : Fluide, Équilibré demi-latence, ou Faible latence."},
 };
 constexpr int kCount = sizeof kRows / sizeof kRows[0];
 constexpr int kAniso[5] = {0, 2, 4, 8, 16};
+constexpr int kFps[5] = {0, 60, 90, 120, 144};
 
 int get(const Look& l, int row) {
   if (row == 0) return l.filter;
@@ -46,6 +51,8 @@ int get(const Look& l, int row) {
   if (row == 5) return int(std::find(kAniso, kAniso + 5, l.anisotropy) - kAniso) % 5;
   if (row == 9) return l.upscale >= 4 ? 2 : l.upscale >= 2 ? 1 : 0;
   if (row == 10) return l.ssaa - 1;
+  if (row == 11) return l.target_fps >= 135 ? 4 : l.target_fps >= 105 ? 3 : l.target_fps >= 75 ? 2 : l.target_fps >= 45 ? 1 : 0;
+  if (row == 12) return std::clamp(l.interp_mode, 0, 2);
   return row == 6 ? l.mipmaps : row == 7 ? l.stereo : l.scale - 1;
 }
 void set(Look& l, int row, int v) {
@@ -56,6 +63,8 @@ void set(Look& l, int row, int v) {
   else if (row == 7) l.stereo = v;
   else if (row == 9) l.upscale = v == 2 ? 4 : v + 1;
   else if (row == 10) l.ssaa = v + 1;
+  else if (row == 11) l.target_fps = kFps[std::clamp(v, 0, 4)];
+  else if (row == 12) l.interp_mode = v;
   else l.scale = v + 1;
 }
 
@@ -95,7 +104,7 @@ void paint(HWND w, HDC out) {
   DeleteObject(key);
   // the panel over the bottom half (the console's bottom screen, in the default layout): the top screen stays seen
   const float u = std::min(cw / 400.0f, ch / 480.0f);
-  const int px = int(cw / 2 - 170 * u), pw = int(340 * u), py = int(ch / 2 + 4 * u), ph = int(232 * u);
+  const int px = int(cw / 2 - 170 * u), pw = int(340 * u), py = int(ch / 2 + 2 * u), ph = int(236 * u);
   auto box = [&](int x, int y, int bw, int bh, COLORREF c) {
     RECT b{x, y, x + bw, y + bh};
     HBRUSH brush = CreateSolidBrush(c);
@@ -118,7 +127,7 @@ void paint(HWND w, HDC out) {
   const int m = int(10 * u);
   say(title, RGB(240, 243, 246), px + m, py + int(4 * u), px + pw - m, py + int(22 * u), L"Réglages  ·  jeu en pause",
       DT_SINGLELINE | DT_VCENTER);
-  g.row_top = py + 24 * u, g.row_h = 14.5f * u;
+  g.row_top = py + 23 * u, g.row_h = 12.6f * u;
   for (int i = 0; i < kCount; ++i) {
     const int y = int(g.row_top + i * g.row_h), h = int(g.row_h) - 1;
     const bool on = i == g.selected;

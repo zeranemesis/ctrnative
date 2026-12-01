@@ -919,19 +919,61 @@ def natives_source(found, cursor=None):
     return "\n".join(out)
 
 
+# Verified native engine-level decoupled high-FPS overrides (30/60 Hz logic + live Original/60/120/144 FPS rendering).
+# Stored under tools/engine_overrides/<TITLE_ID>.c and installed automatically into <game>/natives/.
+ENGINE_PROFILES = {
+    0x0004000000053F00: ("sm3dl_144hz.c",     30),  # Super Mario 3D Land (EUR Rev 2)
+    0x000400000007AF00: ("nsmb2_144hz.c",     60),  # New Super Mario Bros. 2 (EUR)
+    0x0004000000030700: ("mk7_144hz.c",       60),  # Mario Kart 7 (EUR Rev 1)
+    0x0004000000033600: ("oot3d_144hz.c",     30),  # The Legend of Zelda: Ocarina of Time 3D (EUR Rev 1)
+    0x0004000000125600: ("mm3d_144hz.c",      30),  # The Legend of Zelda: Majora's Mask 3D (EUR Rev 0)
+    0x0004000000055D00: ("pkx_144hz.c",       30),  # Pokemon X (EUR)
+    0x0004000000055E00: ("pkx_144hz.c",       30),  # Pokemon Y (EUR)
+    0x000400000011C400: ("pkoras_144hz.c",    30),  # Pokemon Omega Ruby (EUR Rev 2)
+    0x000400000011C500: ("pkoras_144hz.c",    30),  # Pokemon Alpha Sapphire (EUR Rev 2)
+    0x000400000010C000: ("kirby_td_144hz.c",  60),  # Kirby: Triple Deluxe (EUR)
+    0x0004000000183600: ("kirby_pr_144hz.c",  60),  # Kirby: Planet Robobot (EUR)
+    0x00040000001C2100: ("kirby_br_144hz.c",  30),  # Kirby Battle Royale (EUR)
+    0x00040000001D1F00: ("kirby_eey_144hz.c", 30),  # Kirby's Extra Epic Yarn (EUR)
+    0x000400000007C800: ("mto_144hz.c",       30),  # Mario Tennis Open (EUR Rev 1)
+    0x0004000000174400: ("pmd_144hz.c",       30),  # Pokemon Super Mystery Dungeon (EUR)
+}
+
+
 def default_cache():
     base = os.environ.get("LOCALAPPDATA")
     return Path(base) / "ctrnative" if base else Path.home() / ".cache" / "ctrnative"
 
 
+def default_recomp():
+    if env := os.environ.get("CTRN_3DSRECOMP"):
+        return env
+    if found := shutil.which("3dsrecomp"):
+        return found
+    local = HERE.parent.parent / "3dsrecomp" / "target" / "release" / ("3dsrecomp.exe" if os.name == "nt" else "3dsrecomp")
+    return str(local) if local.is_file() else "3dsrecomp"
+
+
+def default_compiler():
+    if found := shutil.which("clang"):
+        return found
+    if os.name == "nt":
+        llvm = Path(r"C:\Program Files\LLVM\bin\clang.exe")
+        if llvm.is_file():
+            return str(llvm)
+    return "clang"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("rom", type=Path)
-    parser.add_argument("--3dsrecomp", dest="recomp", default=os.environ.get("CTRN_3DSRECOMP", "3dsrecomp"))
-    parser.add_argument("--compiler", default="clang")
+    parser.add_argument("--3dsrecomp", dest="recomp", default=default_recomp())
+    parser.add_argument("--compiler", default=default_compiler())
     parser.add_argument("--cache", type=Path, default=default_cache())
     parser.add_argument("--host", type=Path,
                         default=HERE.parent / "build" / ("ctrnative.exe" if os.name == "nt" else "ctrnative"))
+    parser.add_argument("--fps", choices=["original", "60", "120", "144"], default=None,
+                        help="Target framerate: original (native 30/60 Hz), 60, 120, or 144 (also changeable live via F1)")
     parser.add_argument("--build-only", action="store_true")
     args = parser.parse_args()
     rom = args.rom.resolve()
@@ -1001,7 +1043,7 @@ def main():
         # be compiled with the new ones
         for old in [*(game / "recomp").glob("code_*.c"), *(game / "recomp" / "hand").glob("*.c")]:
             old.unlink()
-        overrides = ["--overrides", str(natives_dir)] if (natives_dir / "gfx_natives.c").is_file() else []
+        overrides = ["--overrides", str(natives_dir)] if any(natives_dir.glob("*.c")) else []
         # modules the game loaded that its RomFS has not as files (saved by the host when it met them)
         modules = ["--modules", str(modules_dir)] if any(modules_dir.glob("*.cro")) else []
         mod_args = []
@@ -1074,7 +1116,13 @@ def main():
     if cursor is not None:  # where nngx keeps the next command's place (the host's natives write marks there)
         os.environ["CTRN_COMMAND_CURSOR"] = f"{cursor:08X}"
     # the same for a host started without this launcher (Android reads game.env beside the game's files)
-    (game / "game.env").write_text(f"CTRN_COMMAND_CURSOR={cursor:08X}\n" if cursor is not None else "", newline="\n")
+    engine_profile = ENGINE_PROFILES.get(title_id)
+    env_lines = []
+    if cursor is not None:
+        env_lines.append(f"CTRN_COMMAND_CURSOR={cursor:08X}\n")
+    if engine_profile is not None:
+        env_lines.append(f"CTRN_ENGINE_TICK_HZ={engine_profile[1]}\n")
+    (game / "game.env").write_text("".join(env_lines), newline="\n")
     # only the natives checked on this game (a game works first): CTRN_ALL_NATIVES=1 takes them all, to check them
     checked = CHECKED_NATIVES.get(title_id, set())
     if not os.environ.get("CTRN_ALL_NATIVES"):
@@ -1114,6 +1162,16 @@ def main():
                    f"    RETURN_TO(back);\n"
                    f"}}\n")
     natives_dir.mkdir(exist_ok=True)
+    if engine_profile is not None:
+        override_src = HERE / "engine_overrides" / f"{title_id:016X}.c"
+        override_dst = natives_dir / engine_profile[0]
+        if override_src.is_file():
+            want = override_src.read_text(encoding="utf-8")
+            have = override_dst.read_text(encoding="utf-8") if override_dst.is_file() else ""
+            if have != want:
+                override_dst.write_text(want, encoding="utf-8")
+                natives_changed = True
+            print(f"[ctrn] native high-FPS engine profile: {engine_profile[0]} (native {engine_profile[1]} Hz)", flush=True)
     old = (natives_dir / "gfx_natives.c").read_text() if (natives_dir / "gfx_natives.c").is_file() else ""
     if old != source:
         (natives_dir / "gfx_natives.c").write_text(source)
@@ -1149,6 +1207,14 @@ def main():
     if not args.host.is_file():
         sys.exit(f"{args.host}: build ctrnative first (README)")
     env = dict(os.environ)
+    if engine_profile is not None:
+        env.setdefault("CTRN_ENGINE_TICK_HZ", str(engine_profile[1]))
+    fps_choice = args.fps or env.get("CTRN_FPS")
+    if fps_choice is not None:
+        fps_norm = str(fps_choice).strip().lower()
+        env["CTRN_FPS"] = fps_norm
+        if engine_profile is not None:
+            env["CTRN_ENGINE_HZ"] = "0" if fps_norm in ("original", "0") else fps_norm
     env.setdefault("CTRN_USER_DIR", str(args.cache / "user"))
     # the owner's Mii, asked the first time as a console does (made, imported or refused: mii_setup.py); not in a
     # run nobody watches (a test), which keeps the generic one

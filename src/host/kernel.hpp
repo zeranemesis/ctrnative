@@ -100,6 +100,12 @@ struct Thread : Object {
   Clock::time_point wake_at = Clock::time_point::max();
   uint32_t result0 = 0, result1 = 0; // what the blocking svc returns when it wakes
   Clock::time_point running_since{};
+  // threads on their own host threads (no fibers): the core is this thread's (hand_to), read without the lock by
+  // wait_for_core, which looks for it a moment before sleeping when the thread's last wait was a short one (a
+  // sleeping thread's wake took the AYN Thor longer than the wait itself: seven a picture, for the game's GPU
+  // interrupt thread)
+  std::atomic<bool> core_given{false};
+  bool waits_short = false;
   uint32_t last_pc = 0; // the last address the host loop dispatched, for a bad-pc report
 };
 
@@ -151,7 +157,16 @@ public:
   // with the lock: a thread waiting on what was just signaled may preempt
   // the running one at its next budget check (for the host's own signals)
   void wake();
+  // called at each pass (with the lock): what another thread left for the kernel's own to do (Gsp's worker: the
+  // interrupts of the requests it ended; it calls wake(), which needs no lock)
+  std::function<void()> on_pass;
+  // with the lock, from a host thread that just left something for on_pass: the pass and the choice of the thread
+  // to run made here, not by waking the timekeeper to make them (one thread woken less at each interrupt: the
+  // AYN Thor had seven command lists an image, three threads woken in turn after each)
+  void nudge();
   std::unique_lock<std::mutex> lock() { return std::unique_lock<std::mutex>(mutex_); }
+  // the lock if it is free now (Gsp's worker: the thread it would wait for may be waiting for the worker)
+  std::unique_lock<std::mutex> try_lock() { return std::unique_lock<std::mutex>(mutex_, std::try_to_lock); }
   void stop(const std::string& why);   // ends the run with this reason
   void print_threads();                 // each thread's state and what it waits for (the lock held)
   void sample_waits(double period);     // CTRN_WAIT_STATS: where the game's threads spend their time
@@ -216,9 +231,11 @@ private:
   int64_t core1_share_ns_ = 0, core1_share_at_ = 0; // the system core's share left, and when it was counted
   std::atomic<int> core1_threads_{0}; // living threads of the system core (read by running game threads)
   std::atomic<bool> preempt_{false}, stopped_{false}; // read by running game threads without the lock
-  // Windows: the game's threads are fibers of the timekeeper's thread (CTRN_NO_FIBERS=1: a thread each, as
-  // elsewhere). Handing the core over is then a switch of stacks, not a thread woken by the system (half of
-  // the PC's time went there). Every switch is made with the lock held, and each fiber resumes holding it.
+  // Windows and arm64 (Android): the game's threads are fibers of the timekeeper's thread (CTRN_NO_FIBERS=1: a
+  // thread each, as elsewhere). Handing the core over is then a switch of stacks, not a thread woken by the
+  // system (half of the PC's time went there; on the AYN Thor a thread waiting for the core looked for it in a
+  // loop, two thirds of the time of Mario Kart 7's video thread, and the game's threads were busy 71 % of the
+  // time in its menus for 63 %). Every switch is made with the lock held, and each fiber resumes holding it.
   bool fibers_ = false;
   void* keeper_fiber_ = nullptr;
   std::vector<void*> dead_fibers_;          // ended threads' stacks, freed by the timekeeper

@@ -5,6 +5,7 @@
 #include "profiler.hpp"
 #include "cheats.hpp"
 #include "dsp.hpp"
+#include "engine_interp.hpp"
 #include "gfx_native.hpp"
 #include "gsp.hpp"
 #include "kernel.hpp"
@@ -28,6 +29,7 @@
 #include <thread>
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <mutex>
 #include <vector>
 
@@ -43,6 +45,40 @@
 #endif
 
 namespace {
+
+class DeadlineTimer {
+ public:
+  DeadlineTimer() = default;
+  DeadlineTimer(const DeadlineTimer&) = delete;
+  DeadlineTimer& operator=(const DeadlineTimer&) = delete;
+
+  ~DeadlineTimer() {
+#if defined(_WIN32)
+    if (timer_) CloseHandle(timer_);
+#endif
+  }
+
+  void wait_until(std::chrono::steady_clock::time_point at) const {
+#if defined(_WIN32)
+    const auto remaining = at - std::chrono::steady_clock::now();
+    if (remaining <= std::chrono::steady_clock::duration::zero()) return;
+    if (timer_) {
+      using TimerTicks = std::chrono::duration<long long, std::ratio<1, 10000000>>;
+      LARGE_INTEGER due;
+      due.QuadPart = -std::chrono::ceil<TimerTicks>(remaining).count();
+      if (SetWaitableTimer(timer_, &due, 0, nullptr, nullptr, FALSE) &&
+          WaitForSingleObject(timer_, INFINITE) == WAIT_OBJECT_0) return;
+    }
+#endif
+    std::this_thread::sleep_until(at);
+  }
+
+ private:
+#if defined(_WIN32)
+  HANDLE timer_ = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                        TIMER_MODIFY_STATE | SYNCHRONIZE);
+#endif
+};
 
 std::vector<uint8_t> read_file(const char* path) {
   std::ifstream in(path, std::ios::binary);
@@ -309,6 +345,10 @@ LONG WINAPI watch_writes(EXCEPTION_POINTERS* e) {
 
 } // namespace
 
+#if defined(__ANDROID__)
+void ctrn_android_game_over(); // android.cpp
+#endif
+
 int main(int argc, char** argv) {
 #if defined(_WIN32)
   SetUnhandledExceptionFilter(report_crash);
@@ -336,6 +376,19 @@ int main(int argc, char** argv) {
     if (rom.exheader.size() >= 8)
       rom.title.assign(reinterpret_cast<const char*>(rom.exheader.data()), strnlen(reinterpret_cast<const char*>(rom.exheader.data()), 8));
   }
+  // The ROM's bytes into the system's file cache, in the background, from the start. Read only where the game asks
+  // for them, from a hard disk never read before, each read made the whole game wait (the services read with the
+  // kernel's lock held): Majora's Mask 3D stopped 0.2 s, once to three times a zone, at a shop's first words (the
+  // ROMs on a 4 TB hard disk). Not headless (the test runs), nor on Android (flash, and little memory to spare).
+  // CTRN_NO_ROM_WARM=1: not.
+#if !defined(__ANDROID__)
+  if (const char* rom_file = std::getenv("CTRN_ROM"); rom_file && !std::getenv("CTRN_HEADLESS") && !std::getenv("CTRN_NO_ROM_WARM"))
+    std::thread([path = std::string(rom_file)] {
+      std::ifstream in(path, std::ios::binary);
+      std::vector<char> block(4u << 20);
+      while (in.read(block.data(), static_cast<std::streamsize>(block.size()))) {}
+    }).detach();
+#endif
   const std::vector<uint8_t>& code = rom.code;
   const std::vector<uint8_t>& exheader = rom.exheader;
   if (code.empty() || exheader.size() < 0x400) {
@@ -369,6 +422,8 @@ int main(int argc, char** argv) {
   // CTRN_APP_MEMORY_MB=n: another size, to tell a game short of memory from one that is broken (diagnosis only)
   if (const char* mb = std::getenv("CTRN_APP_MEMORY_MB")) image.app_memory = static_cast<uint32_t>(std::atoi(mb)) << 20;
   const std::string& title = rom.title;
+  const uint64_t program_id = uint64_t{u32(exheader, 0x200)} | uint64_t{u32(exheader, 0x204)} << 32;
+  const bool mario_tennis = program_id == 0x000400000007C800ull;
 
   host::Memory memory;
   host::Module module;
@@ -398,15 +453,13 @@ int main(int argc, char** argv) {
   const std::string translated = (std::filesystem::path(argv[1]).parent_path() / "shaders.pnvs").string();
   if (!pn_load_shaders(engine, translated.c_str(), message, sizeof message))
     std::printf("[host] no shaders translated ahead (%s: %s)\n", translated.c_str(), message);
-  // the GPU pipelines of the game's earlier runs made again behind the game, a few at a time: one made only when
-  // the game first needs it holds its picture back (a stutter). CTRN_NO_WARM=1: none ahead, none kept
-  bool warming = false;
+  // Warm pipelines before starting the game. Synchronous compilation can
+  // exceed its budget, so in play the renderer only compiles on demand.
+  // CTRN_NO_WARM=1: none ahead, none kept.
   if (!std::getenv("CTRN_NO_WARM")) {
-    warming = true;
     const std::string recipes = (std::filesystem::path(argv[1]).parent_path() / "pipelines.pnpl").string();
     std::printf("[host] %u GPU pipelines of earlier runs made again ahead\n", pn_warm_pipelines(engine, recipes.c_str()));
-    // before the game starts, ten seconds at most (a few ms each): a state met without its pipeline is a draw skipped
-    // (the rest at each refresh, below); not in fixed step, which waits for each one it needs
+    // Fixed step waits for the pipelines it actually draws with.
     if (!std::getenv("CTRN_FIXED_STEP")) pn_warm_some(engine, 10000000);
   }
   // the internal resolution: CTRN_SCALE times the console's (1 by default, the console's pixels: an improvement is an option)
@@ -447,22 +500,52 @@ int main(int argc, char** argv) {
     settings_look.ssaa = ssaa;
     const int upscale = std::getenv("PN_TEXTURE_UPSCALE") ? std::atoi(std::getenv("PN_TEXTURE_UPSCALE")) : 1;
     settings_look.upscale = upscale >= 4 ? 4 : upscale >= 2 ? 2 : 1; // the menu's steps
+    if (window) settings_look.interp_mode = pn_window_interp_mode(window);
+    auto snap_fps = [](double hz) {
+      return hz >= 135.0 ? 144 : hz >= 105.0 ? 120 : hz >= 75.0 ? 90 : hz >= 45.0 ? 60 : 0;
+    };
+    if (const char* fps_env = std::getenv("CTRN_FPS")) {
+      if (std::strcmp(fps_env, "original") == 0 || std::strcmp(fps_env, "Original") == 0) settings_look.target_fps = 0;
+      else settings_look.target_fps = snap_fps(std::atof(fps_env));
+    } else if (const char* ehz = std::getenv("CTRN_ENGINE_HZ")) {
+      settings_look.target_fps = snap_fps(std::atof(ehz));
+    } else if (const char* pi = std::getenv("PN_INTERP"); pi && std::atoi(pi) >= 2) {
+      settings_look.target_fps = snap_fps(window ? pn_window_present_hz(window) : std::atoi(pi) * 30.0);
+    } else if (mario_tennis && !std::getenv("CTRN_FIXED_STEP")) {
+      // A 144 Hz screen gives a 30 Hz source uneven refresh slots. Replay the
+      // intermediate poses while leaving the guest's native frame rate alone.
+      const double refresh = pn_window_display_hz(window);
+      if (std::lround(refresh) == 144) settings_look.target_fps = 144;
+    }
   }
+  std::function<void(int)> on_fps_change;
   const auto apply_look = [&](const host::Look& l) {
     for (pn_window* target : {window, look})
       if (target) pn_window_set_filter(target, static_cast<uint32_t>(l.filter), static_cast<uint32_t>(l.effects)),
-                  pn_window_set_stereo(target, l.stereo);
+                  pn_window_set_stereo(target, l.stereo),
+                  pn_window_set_interp_mode(target, l.interp_mode);
     pn_set_texture_options(engine, l.anisotropy, l.mipmaps);
     pn_set_texture_upscale(engine, l.upscale);
     pn_set_resolution_scale(engine, static_cast<uint32_t>(l.scale * l.ssaa)); // during a game: a short reload
     // the window at that scale too: a 3x picture shrunk into the 2x window it opened as looked like no change
     static int sized = 0;
     if (window && l.scale != sized) pn_window_set_size_scale(window, static_cast<uint32_t>(sized = l.scale));
+    if (on_fps_change) on_fps_change(l.target_fps);
   };
   // how the screens share the window: CTRN_LAYOUT stacked (the console's), side, large or top (F10 cycles them)
-  if (const char* layout = std::getenv("CTRN_LAYOUT"); window && layout) {
+  if (const char* layout = std::getenv("CTRN_LAYOUT"); (window || look) && layout) {
+    pn_window* const shown = window ? window : look; // (no window: what CTRN_WINDOW_SHOT's would show)
     const std::string name = layout;
-    pn_window_set_layout(window, name == "side" ? PN_LAYOUT_SIDE_BY_SIDE : name == "large" ? PN_LAYOUT_LARGE_TOP
+    // custom: the player's own (the menu's), CTRN_LAYOUT_TOP and CTRN_LAYOUT_BOTTOM each "x,y,width,height" in the
+    // console's pixels (a width of 0 hides the screen)
+    float top[4] = {0, 0, 400, 240}, bottom[4] = {40, 240, 320, 240};
+    const char* top_at = std::getenv("CTRN_LAYOUT_TOP");
+    const char* bottom_at = std::getenv("CTRN_LAYOUT_BOTTOM");
+    if (name == "custom" && top_at && bottom_at && std::sscanf(top_at, "%f,%f,%f,%f", &top[0], &top[1], &top[2], &top[3]) == 4 &&
+        std::sscanf(bottom_at, "%f,%f,%f,%f", &bottom[0], &bottom[1], &bottom[2], &bottom[3]) == 4)
+      pn_window_set_custom_layout(shown, top, bottom);
+    else
+    pn_window_set_layout(shown, name == "side" ? PN_LAYOUT_SIDE_BY_SIDE : name == "large" ? PN_LAYOUT_LARGE_TOP
                                  : name == "top"  ? PN_LAYOUT_TOP_ONLY : PN_LAYOUT_STACKED);
   }
   apply_look(settings_look);
@@ -490,8 +573,13 @@ int main(int argc, char** argv) {
   kernel.set_natives([&](host::Thread& thread, uint32_t which) { return gfx_natives.call(thread, which); });
   host::Services services;
   services.module = &module;
-  services.program_id = uint64_t{u32(exheader, 0x200)} | uint64_t{u32(exheader, 0x204)} << 32;
+  services.program_id = program_id;
   host::Gsp gsp(kernel, engine);
+  host::EngineInterp engine_interp(memory);
+  gfx_natives.set_engine_interp(&engine_interp);
+  gsp.set_engine_interp(&engine_interp);
+  gsp.set_stereo(settings_look.stereo != 0);
+  engine_interp.set_subframe_mode_callback([&](bool on) { pn_engine_set_subframe_mode(engine, on ? 1 : 0); });
   host::Dsp dsp(kernel);
   host::Y2r y2r;
   host::native = {&kernel, &gsp, &dsp, &services}; // the native API the platform layer calls
@@ -510,45 +598,286 @@ int main(int argc, char** argv) {
   // CTRN_FIXED_STEP=1: the game's time is virtual, moved frame by frame and audio block by audio block: a run
   // replays the same (same inputs, same pictures), to compare two builds picture by picture
   const bool fixed_step = std::getenv("CTRN_FIXED_STEP") != nullptr;
-  // PN_INTERP in real time: the window presents at the display's own rate from a thread of its own (picanative draws
-  // the pictures between the game's, each where its time is), whatever this one waits for (the kernel's lock at each
-  // refresh of the console: a request of the game's may hold it some milliseconds). The display paces them (a queue of
-  // one or two): asked a little faster than it shows, each refresh has its picture
-  const double present_hz = window && !fixed_step ? pn_window_present_hz(window) : 0;
+  // Mario Tennis Open (EUR) underruns its streaming voices when audio and guest scheduling run independently.
+  // Advance through each DSP deadline in guest time while pacing the window by the host clock.
+  const bool guest_deadlines = fixed_step || mario_tennis;
+  engine_interp.set_fixed_step(fixed_step);
+  std::atomic<bool> engine_presented{false};
+  std::atomic<uint64_t> engine_frame_counter{0};
+  // Universal FPS control (Original / 60 / 120 / 144 FPS):
+  // - Games with an Option 2 engine override (detected via SVC 50 -> engine_interp.used_by_game()) run native
+  //   decoupled sub-frames directly from the game engine.
+  // - All other 3DS games seamlessly use picanative's universal GPU frame interpolation via the presenter thread.
+  std::atomic<double> active_present_hz{0.0};
   std::mutex shown_mutex;
   std::array<pn_screen, 2> shown_now{};
   double shown_at = 0; // the console's refresh they are of
   std::atomic<bool> presenter_stop{false};
   std::thread presenter;
-  const auto start_presenter = [&] {
-    pn_window_set_vsync(window, 1);
-    presenter = std::thread([&] {
-      // the rate is the display's the window is on: moved to another (144 Hz to 60), it follows within a second
-      double hz = present_hz;
-      auto step = std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(1.0 / (hz * 1.002)));
-      std::printf("[host] presenting %.1f times a second (the display's rate)\n", hz);
-      uint64_t count = 0;
-      for (auto at = std::chrono::steady_clock::now(); !presenter_stop; at += step) {
-        if (++count % 64 == 0)
-          if (const double now_hz = pn_window_present_hz(window); now_hz > 0 && now_hz != hz) {
-            hz = now_hz;
-            step = std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(1.0 / (hz * 1.002)));
-            std::printf("[host] presenting %.1f times a second now (the window is on another display)\n", hz);
-          }
-        std::this_thread::sleep_until(at);
-        std::array<pn_screen, 2> screens;
+  std::atomic<bool> engine_pacer_stop{false};
+  std::mutex age_mu; // CTRN_ENGINE_PRESENT_LOG: the button-read time of each image waiting in the queue
+  std::deque<std::chrono::steady_clock::time_point> age_ticks;
+  // An exact game's images wait in the queue for however long the first present happened to leave them: 5 ms of age
+  // for nothing on the PC at 144 (the presents cannot be drawn sooner: each takes its time). The host's refresh is
+  // moved instead, by what the queue's thread asks here (ns, later when positive): the game's steps, and the images
+  // with them, come that much later, until the shortest wait of half a second of presents is 2 ms.
+  std::deque<std::chrono::steady_clock::time_point> made_at; // when each image of the queue was put in it
+  std::atomic<int64_t> refresh_shift_ns{0};
+  std::deque<long long> queued_ticks; // CTRN_PRESENT_NS_LOG: each queued image's step time (ns)
+  std::thread engine_pacer;
+  std::mutex engine_pacer_mu;
+  std::condition_variable engine_pacer_cv;
+  const auto stop_engine_pacer = [&] {
+    if (engine_pacer.joinable()) {
+      engine_pacer_stop.store(true, std::memory_order_relaxed);
+      engine_pacer_cv.notify_all();
+      engine_pacer.join();
+    }
+    engine_pacer_stop.store(false, std::memory_order_relaxed);
+    if (window) pn_window_clear_queue(window);
+  };
+  const auto ensure_engine_pacer = [&] {
+    if (engine_pacer.joinable() || !window || fixed_step) return;
+    engine_pacer_stop.store(false, std::memory_order_relaxed);
+    engine_pacer = std::thread([&] {
+      auto next_at = std::chrono::steady_clock::now();
+      while (!engine_pacer_stop.load(std::memory_order_relaxed)) {
+        bool display_paced = false;
+        // Android: the next picture at CTRN_PRESENT_OFFSET_US (3000 by default) after one of the display's own
+        // refreshes, each at the same place in it. Handed over whenever they were made, the four images of a step
+        // fell at four places: some reached the display 14 ms later, others 26.
         {
-          std::lock_guard lock(shown_mutex);
-          screens = shown_now;
-          pn_window_picture_time(window, shown_at);
+          static const int64_t offset = (std::getenv("CTRN_PRESENT_OFFSET_US") ? std::atoll(std::getenv("CTRN_PRESENT_OFFSET_US")) : 3000) * 1000;
+          static const bool pacing = std::getenv("CTRN_PRESENT_PACED") != nullptr;
+          int64_t at = 0, lasts = 0;
+          if (pacing && pn_display_refresh(&at, &lasts)) {
+            const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+            int64_t slot = at + offset;
+            slot += ((now_ns + 500000 - slot) / lasts + 1) * lasts; // the first one over half a millisecond away
+            next_at = std::chrono::steady_clock::time_point(std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::nanoseconds(slot)));
+            std::this_thread::sleep_until(next_at);
+            display_paced = true;
+            // the newest picture only: one made while another waited replaces it (not an exact game's: each of its
+            // images is one refresh's, and those of a step are made together)
+            if (const int dropped = engine_interp.exact() ? 0 : pn_window_queue_keep(window, 1)) {
+              std::lock_guard<std::mutex> lk(age_mu);
+              for (int k = 0; k < dropped && !queued_ticks.empty(); ++k) queued_ticks.pop_front();
+            }
+          }
         }
-        pn_window_present_time(window, std::chrono::duration<double>(at.time_since_epoch()).count());
-        pn_window_present(window, screens.data());
-        if (const auto now = std::chrono::steady_clock::now(); at < now - step * 8) at = now; // far behind: no burst
+        const auto present_from = std::chrono::steady_clock::now();
+        const int rem = pn_window_present_queued(window);
+        if (std::getenv("CTRN_ENGINE_PRESENT_LOG")) {
+          const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - present_from).count();
+          if (ms > 2.0) std::fprintf(stderr, "[engine-slow-show] %.2f ms%c", ms, 10);
+        }
+        if (rem < 0) {
+          {
+            std::lock_guard<std::mutex> lk(age_mu);
+            made_at.clear();
+          }
+          std::unique_lock lk(engine_pacer_mu);
+          engine_pacer_cv.wait_for(lk, std::chrono::milliseconds(8),
+                                   [&] { return engine_pacer_stop.load(std::memory_order_relaxed); });
+          next_at = std::chrono::steady_clock::now();
+          continue;
+        }
+        {
+          static double least_wait = 1e9;
+          static int waits = 0;
+          {
+            std::lock_guard<std::mutex> lk(age_mu);
+            if (!made_at.empty()) {
+              least_wait = std::min(least_wait, std::chrono::duration<double, std::milli>(present_from - made_at.front()).count());
+              made_at.pop_front();
+            }
+          }
+          if (++waits >= static_cast<int>(engine_interp.pace_hz() * 0.5)) {
+            static const bool shifting = std::getenv("CTRN_NO_REFRESH_SHIFT") == nullptr;
+            if (shifting && engine_interp.exact() && pn_display_refresh_hz() <= 0.0 && least_wait < 1e8) {
+              const double shift_ms = std::clamp((least_wait - 2.0) * 0.5, -0.5, 0.5);
+              refresh_shift_ns.fetch_add(static_cast<int64_t>(shift_ms * 1e6), std::memory_order_relaxed);
+              if (std::getenv("CTRN_ENGINE_PRESENT_LOG"))
+                std::fprintf(stderr, "[engine-queue] shortest wait %.2f ms: the refresh moved %.2f ms%c", least_wait, shift_ms, 10);
+            }
+            waits = 0, least_wait = 1e9;
+          }
+        }
+        if (std::getenv("CTRN_ENGINE_PRESENT_LOG")) { // when the queue showed an image, and how many wait in it
+          static auto shown = std::chrono::steady_clock::now();
+          const auto at = std::chrono::steady_clock::now();
+          double age = -1.0; // since the game read the buttons for this image
+          {
+            std::lock_guard<std::mutex> lk(age_mu);
+            if (!age_ticks.empty()) age = std::chrono::duration<double, std::milli>(at - age_ticks.front()).count(), age_ticks.pop_front();
+          }
+          std::fprintf(stderr, "[engine-shown] %.2f ms, %d waiting, age %.2f ms%c", std::chrono::duration<double, std::milli>(at - shown).count(), rem, age, 10);
+          shown = at;
+        }
+        {
+          static const bool ns_log = std::getenv("CTRN_PRESENT_NS_LOG") != nullptr;
+          if (ns_log) {
+            long long tick = 0;
+            {
+              std::lock_guard<std::mutex> lk(age_mu);
+              if (!queued_ticks.empty()) tick = queued_ticks.front(), queued_ticks.pop_front();
+            }
+            if (tick) std::fprintf(stderr, "[present-ns] %lld %lld%c", tick,
+                                   static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()), 10);
+          }
+        }
+        const uint32_t k_sub = std::max(1u, engine_interp.subframes());
+        // A display whose rate is measured as it runs (Android) is known to 1 in 3 000 at best over a few seconds:
+        // the queue is shown 1 in 2 000 faster than that, so that it empties now and then rather than fills. Shown
+        // that little slower than the images were made (118.59 a second read for 118.63), one more waited every
+        // 25 s: 53 to 61 ms from the buttons to the display on the AYN Thor for 44.6.
+        const double nominal_hz = engine_interp.pace_hz() * (engine_interp.exact() && pn_display_refresh_hz() > 0.0 ? 1.0005 : 1.0);
+        // An exact game makes as many images as the display shows, so the queue no longer empties by itself (it did
+        // every 2.5 s when the game made 143.6 for 144, a picture shown twice each time). A present held back once
+        // (the renderer busy) then leaves one more image waiting for good: 7 ms of age for nothing. Over a second and
+        // a half with two images or more left waiting after every present: all but one of those are given up, once.
+        // One is left: with none (given up as soon as the queue was seldom empty) the next late image left the
+        // display without a picture, and on the AYN Thor one was given up every 4 s and a refresh missed as often.
+        // Shown faster instead, the presents could not be: each takes its time.
+        static int presents = 0, lowest = 1 << 20;
+        lowest = std::min(lowest, rem);
+        if (++presents >= static_cast<int>(nominal_hz * 1.5)) {
+          if (engine_interp.exact() && lowest >= 2 && lowest < (1 << 20)) {
+            const int dropped = pn_window_queue_keep(window, rem - (lowest - 1));
+            {
+              std::lock_guard<std::mutex> lk(age_mu);
+              for (int k = 0; k < dropped && !age_ticks.empty(); ++k) age_ticks.pop_front();
+              for (int k = 0; k < dropped && !queued_ticks.empty(); ++k) queued_ticks.pop_front();
+              for (int k = 0; k < dropped && !made_at.empty(); ++k) made_at.pop_front();
+            }
+            if (std::getenv("CTRN_ENGINE_PRESENT_LOG"))
+              std::fprintf(stderr, "[engine-queue] %d or more waiting for 1.5 s: %d given up%c", lowest, dropped, 10);
+          }
+          presents = 0, lowest = 1 << 20;
+        }
+        // Gently trim cadence if queue exceeds 1 logic tick so latency stays low with zero drops.
+        const double pace_hz = rem > static_cast<int>(k_sub) ? nominal_hz * 1.12 : nominal_hz;
+        const auto step = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::duration<double>(1.0 / pace_hz));
+        next_at += step;
+        // An exact game's images, one per refresh of the display at the console's own speed, are handed over by this
+        // clock: at any place in a refresh, another at each run (45 to 54 ms from the buttons to the display on the
+        // AYN Thor, Android keeping one more picture waiting or not). The clock is drawn towards one place in the
+        // display's refresh (CTRN_PRESENT_OFFSET_US after it), 0.1 ms a present at most: waited for strictly at each
+        // refresh instead, a present that took long missed its refresh and the queue filled (75 ms).
+        static const bool free_refresh = std::getenv("CTRN_REFRESH_FREE") != nullptr; // followed, the host's own refresh is placed already
+        // CTRN_PRESENT_PULL=1 (=0: not): followed too. On the AYN Thor (Mario Kart 7, 2 to 4 runs each) 45.6 to 52.6 ms
+        // from the buttons at 4000, 54 at 3000, 44 to 46 at 5000 with 6 % of the refreshes missed once, 45.6 to 51
+        // without: a whole refresh more or less from one run to the next either way.
+#if defined(__ANDROID__)
+        // Android takes a picture for the next refresh until about 0.4 ms before the Choreographer's next time, which
+        // wanders against the display's real refreshes from one run to the next (3.6 ms seen): followed by default on
+        // Android, 5.5 ms after it. On the Thor (Mario Kart 7, 3 runs each): 45.4 to 45.6 ms from the buttons, every
+        // refresh filled; 50 to 54 at 6.5 ms (too near Android's limit), 47 to 54 not followed
+        static const bool pulled = free_refresh || !std::getenv("CTRN_PRESENT_PULL") || std::atoi(std::getenv("CTRN_PRESENT_PULL")) != 0;
+        static const int64_t offset_default = 5500;
+#else
+        static const bool pulled = free_refresh || (std::getenv("CTRN_PRESENT_PULL") && std::atoi(std::getenv("CTRN_PRESENT_PULL")) != 0);
+        static const int64_t offset_default = 3000;
+#endif
+        if (engine_interp.exact() && pulled) {
+          static const int64_t offset = (std::getenv("CTRN_PRESENT_OFFSET_US") ? std::atoll(std::getenv("CTRN_PRESENT_OFFSET_US")) : offset_default) * 1000;
+          int64_t at = 0, lasts = 0;
+          if (pn_display_refresh(&at, &lasts)) {
+            const int64_t due = std::chrono::duration_cast<std::chrono::nanoseconds>(next_at.time_since_epoch()).count();
+            int64_t off = (due - (at + offset)) % lasts; // how far past the place, of a refresh
+            if (off < 0) off += lasts;
+            if (off > lasts / 2) off -= lasts; // or how far before it
+            next_at -= std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::nanoseconds(std::clamp<int64_t>(off, -100000, 100000)));
+          }
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (next_at < now - step * 4) next_at = now;
+        if (next_at > now) std::this_thread::sleep_until(next_at);
       }
     });
   };
-  kernel.set_virtual_time(fixed_step);
+  const auto stop_presenter = [&] {
+    stop_engine_pacer();
+    if (presenter.joinable()) {
+      presenter_stop.store(true, std::memory_order_relaxed);
+      presenter.join();
+    }
+    presenter_stop.store(false, std::memory_order_relaxed);
+  };
+  const auto start_presenter = [&] {
+    if (presenter.joinable() || !window || fixed_step) return;
+    const double init_hz = active_present_hz.load(std::memory_order_relaxed);
+    if (init_hz <= 0.0) return;
+    presenter_stop.store(false, std::memory_order_relaxed);
+    // On PC/Windows, default to non-blocking Mailbox (PN_VSYNC=0) since the presenter thread already paces at
+    // display Hz; blocking FIFO holds engine->mutex in GetCurrentTexture() and starves the game thread.
+    // Set PN_VSYNC=1 to force FIFO VSync.
+#if defined(__ANDROID__)
+    const int use_vsync = (std::getenv("PN_VSYNC") && std::atoi(std::getenv("PN_VSYNC")) == 0) ? 0 : 1;
+#else
+    const int use_vsync = (std::getenv("PN_VSYNC") && std::atoi(std::getenv("PN_VSYNC")) == 1) ? 1 : 0;
+#endif
+    pn_window_set_vsync(window, use_vsync);
+    presenter = std::thread([&] {
+      const DeadlineTimer timer;
+      double hz = active_present_hz.load(std::memory_order_relaxed);
+      if (hz <= 0.0) hz = 60.0;
+      auto step = std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(1.0 / (hz * 1.002)));
+      std::printf("[host] presenting %.1f times a second (universal GPU interpolation)\n", hz);
+      std::fflush(stdout);
+      for (auto at = std::chrono::steady_clock::now(); !presenter_stop.load(std::memory_order_relaxed); at += step) {
+        const double wanted = active_present_hz.load(std::memory_order_relaxed);
+        if (wanted <= 0.0) break;
+        if (std::fabs(wanted - hz) > 0.5) {
+          hz = wanted;
+          step = std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(1.0 / (hz * 1.002)));
+          std::printf("[host] presenting %.1f times a second now\n", hz);
+          std::fflush(stdout);
+        }
+        timer.wait_until(at);
+        if (presenter_stop.load(std::memory_order_relaxed)) break;
+        if (const auto now = std::chrono::steady_clock::now(); now - at >= step) at = now;
+        std::array<pn_screen, 2> screens;
+        double picture_at;
+        {
+          std::lock_guard lock(shown_mutex);
+          screens = shown_now;
+          picture_at = shown_at;
+        }
+        // The renderer can wait on the GPU. Publishing a newer picture only needs the snapshot lock.
+        pn_window_picture_time(window, picture_at);
+        pn_window_present_time(window, std::chrono::duration<double>(at.time_since_epoch()).count());
+        pn_window_present(window, screens.data());
+        // A late render drops expired presentation slots instead of replaying them in a burst.
+        if (const auto now = std::chrono::steady_clock::now(); now - at >= step) at = now;
+      }
+    });
+  };
+  bool synced_engine_override = false;
+  const bool expect_engine_override = std::getenv("CTRN_ENGINE_TICK_HZ") != nullptr;
+  const auto sync_fps_mode = [&](int fps, bool allow_gpu_fallback) {
+    engine_interp.set_target_hz(static_cast<double>(fps));
+#if !defined(__ANDROID__)
+    // the display's own rate as the system gives it (143.98 for one called 144); Android's is measured as it runs
+    if (window && !fixed_step) engine_interp.set_display_hz(pn_window_display_hz(window));
+#endif
+    if (engine_interp.used_by_game() || (expect_engine_override && !allow_gpu_fallback)) {
+      active_present_hz.store(0.0, std::memory_order_relaxed);
+      stop_presenter();
+      if (window) pn_window_set_interp_fps(window, 0);
+      if (!engine_interp.enabled()) engine_presented.store(false, std::memory_order_relaxed);
+      return;
+    }
+    if (window) pn_window_set_interp_fps(window, fps);
+    const double hz = (window && !fixed_step && fps > 0) ? pn_window_present_hz(window) : 0.0;
+    active_present_hz.store(hz, std::memory_order_relaxed);
+    if (hz <= 0.0) stop_presenter();
+    else if (allow_gpu_fallback && !presenter.joinable()) start_presenter();
+  };
+  on_fps_change = [&](int fps) { sync_fps_mode(fps, true); };
+  sync_fps_mode(settings_look.target_fps, false);
+  kernel.set_virtual_time(guest_deadlines);
   kernel.start();
 
   // the DSP's clock: a frame of 160 samples at 32728 Hz, every 4.889 ms of real
@@ -589,7 +918,7 @@ int main(int argc, char** argv) {
   host::profiler::start(module);
   std::thread audio([&] {
     host::profiler::enroll("audio");
-    if (fixed_step) return; // the main loop runs the blocks at their virtual times
+    if (guest_deadlines) return; // the main loop runs the blocks at their guest deadlines
     const auto audio_period = std::chrono::nanoseconds(audio_ns);
     auto due = std::chrono::steady_clock::now() + audio_period;
     while (!kernel.stopped()) {
@@ -604,8 +933,14 @@ int main(int argc, char** argv) {
   });
   uint64_t audio_at = 0; // fixed step: the virtual time of the last audio block
 
-  // the console's refresh, 59.83 Hz: the screens' vertical blanks, and what the window shows
-  const auto period = std::chrono::nanoseconds(16713668);
+  // the console's refresh, 59.83 Hz by default; CTRN_VBLANK_HZ=n overrides it (for 60/120+ FPS patched/delta-time games)
+  // while the DSP audio clock (32728 Hz) and system clock stay at real time
+  const double vblank_hz = std::getenv("CTRN_VBLANK_HZ") ? std::clamp(std::atof(std::getenv("CTRN_VBLANK_HZ")), 30.0, 360.0) : 0.0;
+  const auto period = vblank_hz > 0.0
+                          ? std::chrono::nanoseconds(static_cast<int64_t>(1e9 / vblank_hz + 0.5))
+                          : std::chrono::nanoseconds(16713668);
+  if (vblank_hz > 0.0) std::printf("[host] custom VBlank rate: %.1f Hz (audio & system clock stay 1x)\n", vblank_hz);
+  const DeadlineTimer vblank_timer;
   auto next = std::chrono::steady_clock::now();
   uint64_t frames = 0;
   const char* frames_env = std::getenv("CTRN_FRAMES");
@@ -618,7 +953,117 @@ int main(int argc, char** argv) {
   // CTRN_SHOT_EVERY=n: the top screen every n frames into CTRN_SHOT_DIR (default .), f<frame>.ppm
   const char* shot_env = std::getenv("CTRN_SHOT_EVERY");
   const uint64_t shot_every = shot_env ? std::strtoull(shot_env, nullptr, 10) : 0;
+  const uint64_t shot_start = std::getenv("CTRN_SHOT_START") ? std::strtoull(std::getenv("CTRN_SHOT_START"), nullptr, 10) : 0;
   const std::string shot_dir = std::getenv("CTRN_SHOT_DIR") ? std::getenv("CTRN_SHOT_DIR") : ".";
+  const bool engine_shots = std::getenv("CTRN_ENGINE_SHOTS") != nullptr;
+  const auto gsp_show_pictures = [&] {
+    if (gsp.show_pictures.exchange(true)) return;
+    gsp.on_picture = [&](const std::array<pn_screen, 2>& made) {
+      if (!window || fixed_step) return;
+      pn_window_present(window, made.data());
+      // CTRN_PRESENT_NS_LOG=1: when the game read the buttons for this image and when it was handed over (steady clock,
+      // ns: the clock of Android's own display times, to pair with them)
+      static const bool ns_log = std::getenv("CTRN_PRESENT_NS_LOG") != nullptr;
+      if (ns_log)
+        std::fprintf(stderr, "[present-ns] %lld %lld%c",
+                     static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(engine_interp.image_tick().time_since_epoch()).count()),
+                     static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()), 10);
+      static const bool log = std::getenv("CTRN_ENGINE_PRESENT_LOG") != nullptr;
+      if (!log) return;
+      static double sum = 0, worst = 0;
+      static int count = 0;
+      static auto since = std::chrono::steady_clock::now();
+      const auto at = std::chrono::steady_clock::now();
+      const double age = std::chrono::duration<double, std::milli>(at - engine_interp.image_tick()).count();
+      if (age < 1000) sum += age, worst = std::max(worst, age), ++count;
+      if (at - since >= std::chrono::seconds(1)) {
+        std::fprintf(stderr, "[engine-age] %d images, age mean %.1f ms, max %.1f ms%c", count, count ? sum / count : 0.0, worst, 10);
+        sum = worst = 0, count = 0, since = at;
+      }
+    };
+  };
+  engine_interp.set_present_callback([&](float alpha, bool is_last, int mode) {
+    std::array<pn_screen, 2> screens{};
+    {
+      auto lock = kernel.lock();
+      gsp.apply_framebuffer_updates();
+      screens = gsp.screens();
+      if (engine_interp.bottom_kept()) gsp.last_bottom(screens);
+    }
+    engine_presented.store(true, std::memory_order_relaxed);
+    // CTRN_ENGINE_PRESENT_LOG=1: when each image of the engine mode is shown (ms since the one before) and its place
+    static const bool present_log = std::getenv("CTRN_ENGINE_PRESENT_LOG") != nullptr;
+    if (present_log) {
+      static auto last = std::chrono::steady_clock::now();
+      const auto now = std::chrono::steady_clock::now();
+      if (mode >= 2) std::fprintf(stderr, "[engine-present] %.2f ms a %.3f%c", std::chrono::duration<double, std::milli>(now - last).count(), alpha, 10);
+      last = now;
+      if (mode >= 2) {
+        std::lock_guard<std::mutex> lk(age_mu);
+        if (age_ticks.size() == 8) age_ticks.pop_front(); // the queue drops its oldest image at 8 too
+        age_ticks.push_back(engine_interp.shown_tick());
+      }
+    }
+    if (mode == 4) gsp_show_pictures(); // Gsp shows them, each at the end of its transfers
+    int64_t display_at = 0, display_lasts = 0;
+    // CTRN_PRESENT_PACED=1, an experiment kept off: a game showing each image itself (mode 1) has it shown by the
+    // queue's thread at one place in the display's refresh instead. Measured on the AYN Thor: no sooner on the
+    // display (37 ms from the buttons either way) and pictures lost when two fell in one refresh.
+    static const bool pacing = std::getenv("CTRN_PRESENT_PACED") != nullptr;
+    const bool paced = mode == 1 && pacing && pn_display_refresh(&display_at, &display_lasts);
+    if (paced || mode >= 2) { // CTRN_PRESENT_NS_LOG: when the buttons were read for each image the queue is to show
+      static const bool ns_log = std::getenv("CTRN_PRESENT_NS_LOG") != nullptr;
+      if (ns_log) {
+        std::lock_guard<std::mutex> lk(age_mu);
+        if (queued_ticks.size() == 8) queued_ticks.pop_front();
+        queued_ticks.push_back(std::chrono::duration_cast<std::chrono::nanoseconds>(engine_interp.shown_tick().time_since_epoch()).count());
+      }
+    }
+    if (window && !fixed_step && mode != 4) {
+      if (mode >= 2 || paced) {
+        {
+          std::lock_guard<std::mutex> lk(age_mu);
+          if (made_at.size() == 8) made_at.pop_front(); // the queue drops its oldest image at 8 too
+          made_at.push_back(std::chrono::steady_clock::now());
+        }
+        pn_window_enqueue_frame(window, screens.data());
+        ensure_engine_pacer();
+        engine_pacer_cv.notify_one();
+      } else {
+        // CTRN_TEST_PRESENT_DELAY_US=n, a test: the hand-over n microseconds later (where in the display's refresh it falls)
+        static const int delay_us = std::getenv("CTRN_TEST_PRESENT_DELAY_US") ? std::atoi(std::getenv("CTRN_TEST_PRESENT_DELAY_US")) : 0;
+        if (delay_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(delay_us));
+        pn_window_present(window, screens.data());
+        static const bool ns_log = std::getenv("CTRN_PRESENT_NS_LOG") != nullptr;
+        if (ns_log)
+          std::fprintf(stderr, "[present-ns] %lld %lld%c",
+                       static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(engine_interp.shown_tick().time_since_epoch()).count()),
+                       static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()), 10);
+        if (present_log) { // shown from here, no queue: its age (since the game read the buttons for it) and each second's summary
+          static double sum = 0, worst = 0;
+          static int count = 0;
+          static auto since = std::chrono::steady_clock::now();
+          const auto at = std::chrono::steady_clock::now();
+          const double age = std::chrono::duration<double, std::milli>(at - engine_interp.shown_tick()).count();
+          if (age < 1000) sum += age, worst = std::max(worst, age), ++count;
+          if (at - since >= std::chrono::seconds(1)) {
+            std::fprintf(stderr, "[engine-age] %d images, age mean %.1f ms, max %.1f ms%c", count, count ? sum / count : 0.0, worst, 10);
+            sum = worst = 0, count = 0, since = at;
+          }
+        }
+      }
+    }
+    if (engine_shots && look && shot_every) {
+      const uint64_t cur_f = engine_frame_counter.load(std::memory_order_relaxed);
+      if (cur_f >= shot_start && cur_f > 0 && (cur_f % shot_every == 0 || (cur_f + 1) % shot_every == 0)) {
+        char name[64];
+        std::snprintf(name, sizeof name, "/e%06llu-a%03d.ppm", static_cast<unsigned long long>(cur_f),
+                      static_cast<int>(alpha * 100.0f + 0.5f));
+        pn_window_shot(look, screens.data(), (shot_dir + name).c_str());
+      }
+    }
+    (void)is_last;
+  });
   auto rate_since = std::chrono::steady_clock::now();
   double idle_at = 0, engine_at = 0;
   const host::TestInput test_input;
@@ -651,6 +1096,7 @@ int main(int argc, char** argv) {
     }
     // F1: the settings over the game, the game paused (its threads wait for the kernel's lock, the sound too)
     if (window && host::overlay_asked()) {
+      stop_presenter();
       bool open = true;
       {
         auto lock = kernel.lock();
@@ -659,6 +1105,7 @@ int main(int argc, char** argv) {
         // the right eye, or stops
         const auto apply_in_game = [&](const host::Look& l) {
           apply_look(l);
+          gsp.set_stereo(l.stereo != 0);
           const float slider = l.stereo ? 1.0f : 0.0f;
           memory.write_any(0x1FF81080, &slider, 4);
         };
@@ -670,6 +1117,7 @@ int main(int argc, char** argv) {
           return open;
         });
       }
+      if (active_present_hz.load(std::memory_order_relaxed) > 0.0 && !presenter.joinable()) start_presenter();
       next = std::chrono::steady_clock::now();
       if (!open) {
         kernel.stop("the window was closed");
@@ -680,6 +1128,11 @@ int main(int argc, char** argv) {
     if (!fixed_step) host::test_stall();
     host::Services::Input frame_input{input.buttons, input.circle_x, input.circle_y, input.touch_x, input.touch_y,
                                       input.touching != 0};
+    if (input.tilt_vertical) {
+      frame_input.accel[1] = 0.0f;
+      frame_input.accel[2] = -1.0f;
+    }
+    frame_input.gyro[input.tilt_vertical ? 2 : 1] = 90.0f * input.tilt_yaw;
     test_input.apply(frames, frame_input);
     // real time: the window presents after the kernel's lock is let go (the game's code runs meanwhile; the engine
     // has its own lock). Fixed step: under it, each picture what the game had made at that refresh exactly
@@ -713,9 +1166,8 @@ int main(int argc, char** argv) {
             std::fclose(f);
           }
       gsp.vblank();
+      engine_interp.note_refresh();
       services.vblank(kernel, frame_input);
-      // the earlier runs' pipelines, a few at each refresh while there are some (2 ms of it at most)
-      if (warming && !fixed_step) warming = pn_warm_some(engine, 2000) != 0;
       const auto screens = gsp.screens();
       shown_screens = screens;
       // CTRN_PRESENT_HZ=n (fixed step): the presents a display of that rate would get in real time, each told its
@@ -742,7 +1194,7 @@ int main(int argc, char** argv) {
         picture_at = at;
       }
       last_top = screens[0].address;
-      if (shot_every && frames % shot_every == 0) {
+      if (shot_every && frames >= shot_start && frames % shot_every == 0) {
         char name[32];
         std::snprintf(name, sizeof name, "/f%06llu.ppm", static_cast<unsigned long long>(frames));
         save_screen(engine, memory, screens[0], shot_dir + name, 400);
@@ -784,6 +1236,9 @@ int main(int argc, char** argv) {
       const double busy = 1.0 - (idle - idle_at) / seconds, gpu = (engine - engine_at) / seconds;
       std::printf("[host] %.1f images/s (top screen, last 10 s), busy %.0f %% (GPU %.0f %%, game code %.0f %%), frame %llu\n",
                   pictures / seconds, 100 * busy, 100 * gpu, 100 * (busy - gpu), static_cast<unsigned long long>(frames));
+      if (engine_interp.enabled()) // the rates an exact game's images are counted on
+        std::printf("[host] the display %.3f refreshes a second, the game %.3f steps a second%c", engine_interp.real_display_hz(),
+                    engine_interp.real_tick_hz(), 10);
       // CTRN_PEEK=address[,address...]: 16 bytes of the game's memory at each, for diagnosis
       for (const char* p = std::getenv("CTRN_PEEK"); p && *p;) {
         char* end;
@@ -802,7 +1257,14 @@ int main(int argc, char** argv) {
       std::fflush(stdout);
       pictures = 0, rate_since = now, idle_at = idle, engine_at = engine;
     }
-    if (present_hz > 0) {
+    // CTRN_TEST_FPS_AT=<frame>:<fps>: the settings' rate changed at that frame, as from the menu (a test's hook)
+    if (static const char* at = std::getenv("CTRN_TEST_FPS_AT"); at && frames == std::strtoull(at, nullptr, 10) && std::strchr(at, ':'))
+      settings_look.target_fps = std::atoi(std::strchr(at, ':') + 1), on_fps_change(settings_look.target_fps);
+    if (!synced_engine_override && engine_interp.used_by_game()) {
+      synced_engine_override = true;
+      sync_fps_mode(settings_look.target_fps, false);
+    }
+    if (active_present_hz.load(std::memory_order_relaxed) > 0.0) {
       {
         std::lock_guard lock(shown_mutex);
         if (shown_now[0].address != shown_screens[0].address || !shown_at)
@@ -810,12 +1272,16 @@ int main(int argc, char** argv) {
         shown_now = shown_screens;
       }
       if (!presenter.joinable()) start_presenter();
-    } else if (window && !fixed_step) {
+    // the engine mode off again (the settings' rate back to Original): this loop shows the pictures, whatever the
+    // flag says. The game ended the step it was in after the change and set the flag again: nothing was shown any more.
+    } else if (window && !fixed_step && (!engine_presented.load(std::memory_order_relaxed) || !engine_interp.enabled())) {
       pn_window_present(window, shown_screens.data());
     }
     gfx_natives.frame();
-    if (limit && ++frames >= limit) kernel.stop("frame limit reached");
-    if (fixed_step) { // the game runs up to its next frame, audio blocks on the way; no waiting for the host's clock
+    engine_frame_counter.store(frames + 1, std::memory_order_relaxed);
+    ++frames;
+    if (limit && frames >= limit) kernel.stop("frame limit reached");
+    if (guest_deadlines) { // Advance through each audio interrupt before the next refresh.
       const uint64_t frame_at = frames * static_cast<uint64_t>(period.count());
       while (!kernel.stopped() && audio_at + audio_ns <= frame_at) {
         {
@@ -827,18 +1293,96 @@ int main(int argc, char** argv) {
       }
       auto lock = kernel.lock();
       kernel.advance_to(frame_at, lock);
-      continue;
+      if (fixed_step) continue;
     }
     next += period;
+    next += std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::nanoseconds(refresh_shift_ns.exchange(0, std::memory_order_relaxed))); // (made_at)
     const auto now = std::chrono::steady_clock::now();
     if (next < now - period * 4) next = now; // far behind: no catching up in a burst
-    std::this_thread::sleep_until(next);
+    // The host's refresh on the display's own (Android, the engine mode on): each at the same place in one of the
+    // display's refreshes (CTRN_REFRESH_OFFSET_US after it, 6000 by default), so the game's images are handed over at
+    // the same place in each. Free of it, the game making exactly as many images as the display shows had Android
+    // keep one more waiting (26 ms from the hand-over to the display on the AYN Thor, 14 when the game made fewer).
+    // The game's 59.83 refreshes a second become the display's 60: 0.3 % faster.
+    int64_t refresh_period = std::chrono::duration_cast<std::chrono::nanoseconds>(period).count();
+    if (!fixed_step && engine_interp.enabled()) {
+      // 6 ms: of 0, 2, 4 and 6 tried on the Thor, the one with every picture a refresh apart (36.9 ms from the buttons)
+      static const int64_t offset = (std::getenv("CTRN_REFRESH_OFFSET_US") ? std::atoll(std::getenv("CTRN_REFRESH_OFFSET_US")) : 6000) * 1000;
+      // Followed, the AYN Thor's display (118.63 refreshes a second, called 120) makes the game 0.8 % slower than the
+      // console (59.33 steps a second for 59.83). CTRN_REFRESH_FREE=1: not followed, the console's own speed; an
+      // exact game then still has one image per refresh (counted on both real rates), measured on the Thor with
+      // Mario Kart 7: every refresh its picture in most runs, but 45 to 58 ms from the buttons to the display from
+      // one run to the next (44.6 followed) and the image cap met more often. Followed until that is as good.
+      static const bool freely = std::getenv("CTRN_REFRESH_FREE") != nullptr;
+      int64_t at = 0, lasts = 0;
+      const bool display_known = pn_display_refresh(&at, &lasts) != 0;
+      // the display's refreshes as measured (118.6 a second on the AYN Thor's, called 120): an exact game's images are
+      // counted on them
+      // one period for both counts (the display's refreshes and, when the host follows them, the game's steps): over
+      // several seconds once known. The step counted on the smoothed one and the display on the long one, a
+      // 60-step game was planned 2.007 images a step for a display showing 2: the queue filled (48 to 61 ms).
+      double display_period = static_cast<double>(lasts);
+      if (display_known) {
+        if (const double measured = pn_display_refresh_hz(); measured > 0.0) display_period = 1e9 / measured;
+        engine_interp.set_display_hz(1e9 / display_period);
+      }
+      if (!freely && display_known) {
+        // the host's refresh is then a whole number of the display's: the period the engine counts the game's steps on
+        refresh_period = static_cast<int64_t>(static_cast<double>(std::max<int64_t>(1, (period.count() + lasts / 2) / lasts)) * display_period + 0.5);
+        const int64_t due = std::chrono::duration_cast<std::chrono::nanoseconds>(next.time_since_epoch()).count();
+        const int64_t from = at + offset;
+        const int64_t whole = (due - from + (due >= from ? lasts / 2 : -lasts / 2)) / lasts; // the nearest of the display's
+        next = std::chrono::steady_clock::time_point(std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::nanoseconds(from + whole * lasts)));
+      }
+    }
+    // the pad read every 4 ms until the refresh, as the console's HID module does (CTRN_HID_60=1: at refreshes only)
+    engine_interp.note_refresh_due(std::chrono::duration_cast<std::chrono::nanoseconds>(next.time_since_epoch()).count(),
+                                   refresh_period);
+    static const bool hid_60 = std::getenv("CTRN_HID_60") != nullptr;
+    while (window && !fixed_step && !hid_60 && !kernel.stopped() &&
+           next - std::chrono::steady_clock::now() > std::chrono::milliseconds(5)) {
+      vblank_timer.wait_until(std::chrono::steady_clock::now() + std::chrono::milliseconds(4));
+      pn_input between{};
+      if (!pn_window_poll(window, &between)) {
+        kernel.stop("the window was closed");
+        break;
+      }
+      host::Services::Input pad{between.buttons, between.circle_x, between.circle_y, between.touch_x, between.touch_y,
+                                between.touching != 0};
+      if (between.tilt_vertical) pad.accel[1] = 0.0f, pad.accel[2] = -1.0f;
+      pad.gyro[between.tilt_vertical ? 2 : 1] = 90.0f * between.tilt_yaw;
+      test_input.apply(frames, pad);
+      auto lock = kernel.lock();
+      services.hid(kernel, pad);
+    }
+    vblank_timer.wait_until(next);
+    // the refresh waits up to 3 ms for a step that is just ending (engine_interp.step_busy); the next ones stay
+    // on their own times, so the game's rate does not change
+    const auto grace = [&] { // the game said it goes to wait under 0.4 ms ago: the time for it to be waiting (it says so right before)
+      const auto told = std::chrono::steady_clock::time_point(std::chrono::nanoseconds(engine_interp.told_ns()));
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= told && now < told + std::chrono::microseconds(400)) vblank_timer.wait_until(told + std::chrono::microseconds(400));
+    };
+    if (!engine_interp.step_busy()) grace();
+    if (engine_interp.step_busy()) {
+      // 8 ms at most (the PC at 144 ends its fifth image 7 to 7.5 ms past the refresh at every step; 3 were not enough for a game showing each image as soon as it is done: measured on the AYN
+      // Thor, the refresh fell 28 ms into a 33 ms step whose last image ended at 31 to 33)
+      while (engine_interp.step_busy() && std::chrono::steady_clock::now() < next + std::chrono::milliseconds(8))
+        vblank_timer.wait_until(std::chrono::steady_clock::now() + std::chrono::microseconds(200));
+      // the game said it goes to wait: the time for it to be waiting. Super Mario 3D Land's wait (0x001CEE50)
+      // first swaps the screens (a request to GSP, most of a millisecond), then waits for the refresh: one
+      // sent 0.1 ms after it said so was missed
+      grace();
+    }
   }
+  stop_engine_pacer();
   presenter_stop = true;
   if (presenter.joinable()) presenter.join();
   const std::string why = kernel.wait();
+  std::printf("[host] refresh interrupts not queued (the one before still waiting): %llu%c", static_cast<unsigned long long>(gsp.refreshes_not_queued), 10);
   if (host::trace::on()) host::trace::report();
   gfx_natives.report();
+  engine_interp.report();
   pn_print_register_stats(engine);
   audio.join();
   if (wav.is_open()) {
@@ -893,5 +1437,8 @@ int main(int argc, char** argv) {
   std::printf("[host] stopped after %llu frames: %s\n", static_cast<unsigned long long>(frames), why.c_str());
   std::fflush(stdout);
   module.finish();
+#if defined(__ANDROID__)
+  ctrn_android_game_over(); // android.cpp: the menu again when the game was chosen there
+#endif
   std::_Exit(0); // game threads may still be parked: no unwinding them
 }

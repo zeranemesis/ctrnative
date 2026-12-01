@@ -19,6 +19,67 @@
 #include <csignal>
 #include <cstdlib>
 #include <pthread.h>
+#include <sys/mman.h>
+#endif
+
+#if defined(__aarch64__) && !defined(_WIN32)
+// arm64 (Android): what Windows' fibers are there. ctrn_fiber_switch leaves the registers a call keeps (x19-x30,
+// d8-d15) and the floating-point control word on the stack it is called on, that stack's pointer in *from, and comes
+// back on the stack `to` as the call that left it there did. A new stack's first return is into ctrn_fiber_enter,
+// which calls x20(x19).
+#define CTRN_ARM64_FIBERS 1
+extern "C" void ctrn_fiber_switch(void** from, void* to);
+extern "C" void ctrn_fiber_enter();
+__asm__(R"(
+        .text
+        .p2align 2
+        .hidden ctrn_fiber_switch
+        .global ctrn_fiber_switch
+        .type ctrn_fiber_switch, %function
+ctrn_fiber_switch:
+        sub sp, sp, #176
+        stp x19, x20, [sp, #0]
+        stp x21, x22, [sp, #16]
+        stp x23, x24, [sp, #32]
+        stp x25, x26, [sp, #48]
+        stp x27, x28, [sp, #64]
+        stp x29, x30, [sp, #80]
+        stp d8, d9, [sp, #96]
+        stp d10, d11, [sp, #112]
+        stp d12, d13, [sp, #128]
+        stp d14, d15, [sp, #144]
+        mrs x9, fpcr
+        str x9, [sp, #160]
+        mov x9, sp
+        str x9, [x0]
+        mov sp, x1
+        ldp x19, x20, [sp, #0]
+        ldp x21, x22, [sp, #16]
+        ldp x23, x24, [sp, #32]
+        ldp x25, x26, [sp, #48]
+        ldp x27, x28, [sp, #64]
+        ldp x29, x30, [sp, #80]
+        ldp d8, d9, [sp, #96]
+        ldp d10, d11, [sp, #112]
+        ldp d12, d13, [sp, #128]
+        ldp d14, d15, [sp, #144]
+        ldr x9, [sp, #160]
+        msr fpcr, x9
+        add sp, sp, #176
+        ret
+        .size ctrn_fiber_switch, .-ctrn_fiber_switch
+
+        .p2align 2
+        .hidden ctrn_fiber_enter
+        .global ctrn_fiber_enter
+        .type ctrn_fiber_enter, %function
+ctrn_fiber_enter:
+        mov x0, x19
+        mov x29, #0
+        blr x20
+        brk #1
+        .size ctrn_fiber_enter, .-ctrn_fiber_enter
+)");
 #endif
 
 namespace host {
@@ -96,6 +157,49 @@ void start_host_thread(void (*body)(void*), void* argument) {
 #endif
 }
 
+#if defined(CTRN_ARM64_FIBERS)
+struct Fiber {
+  void* sp = nullptr;    // where ctrn_fiber_switch left its registers, while it does not run
+  void* stack = nullptr; // its own stack; none: the timekeeper thread's
+};
+constexpr size_t kFiberStack = 16u << 20; // as deep as a host thread's (start_host_thread); used pages only are real
+constexpr size_t kFiberFrame = 176;       // what ctrn_fiber_switch leaves on a stack
+Fiber* current_fiber = nullptr;           // the one running: every switch is the timekeeper thread's, with the lock
+
+Fiber* new_fiber(void (*body)(void*), void* argument) {
+  void* stack = mmap(nullptr, kFiberStack, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  if (stack == MAP_FAILED) {
+    std::fprintf(stderr, "[kernel] no memory for a game thread's stack\n");
+    std::abort();
+  }
+  mprotect(stack, 4096, PROT_NONE); // too deep faults, rather than writing over what is mapped below
+  auto* frame = reinterpret_cast<uint64_t*>(static_cast<uint8_t*>(stack) + kFiberStack - kFiberFrame);
+  std::memset(frame, 0, kFiberFrame);
+  frame[0] = reinterpret_cast<uint64_t>(argument);           // x19
+  frame[1] = reinterpret_cast<uint64_t>(body);               // x20
+  frame[11] = reinterpret_cast<uint64_t>(&ctrn_fiber_enter); // x30
+  uint64_t fpcr;
+  __asm__("mrs %0, fpcr" : "=r"(fpcr));
+  frame[20] = fpcr;
+  return new Fiber{frame, stack};
+}
+
+void delete_fiber(Fiber* fiber) {
+  if (fiber->stack) munmap(fiber->stack, kFiberStack);
+  delete fiber;
+}
+
+void switch_fiber(Fiber* to) {
+  Fiber* from = current_fiber;
+  if (to == from) return;
+  current_fiber = to;
+  ctrn_fiber_switch(&from->sp, to->sp);
+}
+
+// the frame a new stack starts with is the one ctrn_fiber_switch reads: x19 first, x30 twelfth, fpcr twenty-first
+static_assert(kFiberFrame == 22 * sizeof(uint64_t) && kFiberFrame % 16 == 0);
+#endif
+
 } // namespace
 
 // CTRN_TEST_STALL=period_ms,stall_ms[,from_s,until_s]: for tests of a starved host, each host thread that calls this
@@ -130,6 +234,21 @@ Clock::time_point after_ns(Clock::time_point now, uint64_t ns) {
 struct Callbacks {
   static Kernel& kernel(Context* ctx);
   static void interpret(Context* ctx, uint32_t address, uint32_t opcode) {
+    const uint32_t source = opcode & 0xFu;
+    if (!ctx->thumb && source != 15 && (opcode >> 28) != 0xFu && (opcode & 0x0FF0FFF0u) == 0x0120F000u) {
+      // ARM MSR CPSR, Rm in application code. The privileged control fields
+      // are ignored in User mode, including when a coroutine restores them.
+      const uint32_t value = ctx->r[source], fields = (opcode >> 16) & 0xFu;
+      if (fields & 8u) {
+        ctx->n = value >> 31;
+        ctx->z = (value >> 30) & 1u;
+        ctx->c = (value >> 29) & 1u;
+        ctx->v = (value >> 28) & 1u;
+        ctx->q = (value >> 27) & 1u;
+      }
+      if (fields & 4u) ctx->ge = (value >> 16) & 0xFu;
+      return;
+    }
     char why[96];
     std::snprintf(why, sizeof why, "instruction %08x at %08x is not recompiled (no interpreter)", opcode, address);
     kernel(ctx).stop(why);
@@ -146,7 +265,7 @@ Kernel& Callbacks::kernel(Context*) { return *the_kernel; }
 
 Kernel::Kernel(Memory& memory, const Module& module) : memory_(memory), module_(module) {
   the_kernel = this;
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(CTRN_ARM64_FIBERS)
   fibers_ = std::getenv("CTRN_NO_FIBERS") == nullptr;
 #endif
   host_ = Host{Callbacks::interpret, Callbacks::lookup, Callbacks::svc};
@@ -305,6 +424,14 @@ std::shared_ptr<Thread> Kernel::create_thread(uint32_t entry, uint32_t stack, ui
     }, thread.get());
     return thread;
   }
+#elif defined(CTRN_ARM64_FIBERS)
+  if (fibers_) {
+    thread->fiber = new_fiber([](void* p) {
+      the_kernel->thread_main(static_cast<Thread*>(p));
+      the_kernel->leave_fiber(*static_cast<Thread*>(p)); // a fiber's body never returns (nowhere to return to)
+    }, thread.get());
+    return thread;
+  }
 #endif
   start_host_thread([](void* p) { the_kernel->thread_main(static_cast<Thread*>(p)); }, thread.get());
   return thread;
@@ -455,8 +582,12 @@ void Kernel::acquire(Object& object, Thread& waiter) {
 }
 
 void Kernel::pass() {
+  if (on_pass) on_pass();
 #if defined(_WIN32)
   for (void* f : dead_fibers_) DeleteFiber(f); // left for good (leave_fiber): never the one running this
+  dead_fibers_.clear();
+#elif defined(CTRN_ARM64_FIBERS)
+  for (void* f : dead_fibers_) delete_fiber(static_cast<Fiber*>(f)); // as above
   dead_fibers_.clear();
 #endif
   const auto now = this->now();
@@ -570,6 +701,7 @@ void Kernel::hand_to(Thread* next) {
   if (next && idle_since_ != Clock::time_point{}) idle_ += Clock::now() - idle_since_, idle_since_ = {};
   if (next) {
     next->state = Thread::State::Running;
+    next->core_given.store(true, std::memory_order_release);
     next->baton.notify_one();
   } else {
     wake_timekeeper_.notify_one(); // nobody can run: time will wake someone
@@ -594,7 +726,17 @@ void Kernel::reschedule(Thread& self, std::unique_lock<std::mutex>& lock) {
 // the core handed to another (hand_to): back when it is this thread's again
 void Kernel::wait_for_core(Thread& self, std::unique_lock<std::mutex>& lock) {
   if (!fibers_) {
+    const auto from = Clock::now();
+    if (self.waits_short && !virtual_ && running_ != &self) {
+      self.core_given.store(false, std::memory_order_release);
+      lock.unlock();
+      for (const auto until = from + std::chrono::microseconds(250);
+           !self.core_given.load(std::memory_order_acquire) && !stopped_ && Clock::now() < until;)
+        std::this_thread::yield();
+      lock.lock();
+    }
     self.baton.wait(lock, [&] { return running_ == &self || stopped_; });
+    self.waits_short = Clock::now() - from < std::chrono::microseconds(1500);
     return;
   }
   run_fiber(stopped_ ? nullptr : running_);
@@ -605,6 +747,8 @@ void Kernel::wait_for_core(Thread& self, std::unique_lock<std::mutex>& lock) {
 void Kernel::run_fiber(Thread* next) {
 #if defined(_WIN32)
   SwitchToFiber(next ? next->fiber : keeper_fiber_);
+#elif defined(CTRN_ARM64_FIBERS)
+  switch_fiber(static_cast<Fiber*>(next ? next->fiber : keeper_fiber_));
 #else
   (void)next;
 #endif
@@ -691,6 +835,16 @@ void Kernel::virtual_keeper(std::unique_lock<std::mutex>& lock) {
 void Kernel::timekeeper() {
 #if defined(_WIN32)
   if (fibers_) keeper_fiber_ = ConvertThreadToFiberEx(nullptr, FIBER_FLAG_FLOAT_SWITCH), profiler::enroll("game");
+#elif defined(CTRN_ARM64_FIBERS)
+  if (fibers_) {
+    keeper_fiber_ = current_fiber = new Fiber{};
+    // the signal stack of the guard of pending drawings, as each game thread's own has (start_host_thread): the
+    // game's threads all run on this one
+    stack_t alternate{};
+    alternate.ss_size = 1u << 20;
+    alternate.ss_sp = std::malloc(alternate.ss_size);
+    if (alternate.ss_sp) sigaltstack(&alternate, nullptr);
+  }
 #endif
   auto lock = this->lock();
   if (virtual_) return virtual_keeper(lock);
@@ -964,6 +1118,13 @@ void Kernel::start() {
   auto lock = this->lock();
   pass();
   hand_to(pick());
+}
+
+void Kernel::nudge() {
+  if (fibers_ || virtual_) return wake(); // the timekeeper's thread runs the fibers; fixed step: its own order
+  pass();
+  if (!running_) hand_to(pick());
+  else if (pick() != running_) preempt_ = true;
 }
 
 void Kernel::wake() {
@@ -1398,6 +1559,10 @@ void Kernel::svc(Thread& self, uint32_t number) {
   case 0x28: { // GetSystemTick -> ticks
     const uint64_t t = ticks();
     r[0] = static_cast<uint32_t>(t), r[1] = static_cast<uint32_t>(t >> 32);
+    // a game waiting by reading the clock in a loop (Pokémon Super Mystery Dungeon: 17 ms a step) is where a more
+    // urgent thread takes the core on the console; with fibers nobody else looks while this one runs, and the loop
+    // did not reach a budget exit: the refresh was not counted during it, a step in three one refresh short
+    if (fibers_ && !virtual_ && (poked_ || Clock::now() >= check_at_)) give_way(self, lock);
     break;
   }
   case 0x2D: { // ConnectToPort(_, name) -> handle

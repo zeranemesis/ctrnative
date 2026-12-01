@@ -14,6 +14,8 @@ struct Look {
   int scale = 1;      // pn_set_resolution_scale, 1 to 8 (with ssaa: 8 at most in all)
   int upscale = 1;    // pn_set_texture_upscale: 1, 2 or 4
   int ssaa = 1;       // 1 or 2: drawn at scale * ssaa, shown at scale (each pixel the average of 2x2)
+  int target_fps = 0; // 0: Original (native 30/60 Hz), 60, 120, or 144 FPS
+  int interp_mode = 0; // pn_window_set_interp_mode: 0 smooth SLERP, 1 balanced, 2 low-latency
 };
 
 // true when F1 was just pressed over the game's window (Windows; false elsewhere)

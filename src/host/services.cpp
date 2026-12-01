@@ -12,6 +12,49 @@ namespace host {
 
 namespace {
 
+// A save formatted with its data kept twice (12 games of 13 tried) is, on the console, the last one the game
+// committed (ControlArchive): what it writes since is lost if the console stops. Here the game writes a copy of the
+// save (<save>.work) and a commit puts that copy in the save's place, whole: written straight into the save's files,
+// a game closed in the middle of a write left half a save.
+// A commit: the copy copied (<save>.new), the save moved away (<save>.old), the new one named as the save, the old
+// one removed. Stopped anywhere in that, save_recover finds the save whole: the last one, or the new one.
+void save_recover(const std::filesystem::path& root) {
+  std::error_code ignored;
+  const std::filesystem::path fresh = root.string() + ".new", old = root.string() + ".old";
+  if (!std::filesystem::exists(root, ignored) && std::filesystem::is_directory(old, ignored) && std::filesystem::is_directory(fresh, ignored))
+    std::filesystem::rename(fresh, root, ignored); // stopped between the two renames: the new one was whole
+  if (!std::filesystem::exists(root, ignored) && std::filesystem::is_directory(old, ignored)) std::filesystem::rename(old, root, ignored);
+  std::filesystem::remove_all(fresh, ignored);
+  std::filesystem::remove_all(old, ignored);
+}
+
+void save_commit(const std::filesystem::path& work) {
+  std::filesystem::path root = work;
+  root.replace_extension(); // <save>.work: the save
+  const std::filesystem::path fresh = root.string() + ".new", old = root.string() + ".old";
+  std::error_code error, ignored;
+  std::filesystem::remove_all(fresh, ignored);
+  std::filesystem::copy(work, fresh, std::filesystem::copy_options::recursive, error);
+  if (!error) std::filesystem::rename(root, old, error);
+  if (!error) {
+    std::filesystem::rename(fresh, root, error);
+    if (error) std::filesystem::rename(old, root, ignored); // the save back in its place
+  }
+  if (error) {
+    // not swapped (a folder held by another program): the copy's files over the save's, as before the copy was
+    std::printf("[host] fs: the save could not be swapped whole (%s): its files are copied over\n", error.message().c_str());
+    std::filesystem::copy(work, root, std::filesystem::copy_options::recursive | std::filesystem::copy_options::overwrite_existing, ignored);
+  }
+  std::filesystem::remove_all(fresh, ignored);
+  std::filesystem::remove_all(old, ignored);
+}
+
+} // namespace
+
+namespace {
+
+constexpr uint32_t kCameraFrameBytes = 640 * 480 * 2;
+
 uint32_t header(uint32_t command, uint32_t normal, uint32_t translate) {
   return command << 16 | (normal & 0x3F) << 6 | (translate & 0x3F);
 }
@@ -176,6 +219,7 @@ void ensure_mii_database(const std::filesystem::path& folder) {
 bool Services::handle(Kernel& kernel, Thread& thread, const std::string& service, uint32_t* c) {
   const uint32_t command = c[0] >> 16;
   if (service == "ldr:ro") return ldr_ro(kernel, c);
+  if (service == "cam:u") return camera(kernel, c);
   // the infrared port, for the Circle Pad Pro: a console with nothing plugged, which never connects
   if (service == "ir:USER") {
     switch (command) {
@@ -257,14 +301,26 @@ bool Services::handle(Kernel& kernel, Thread& thread, const std::string& service
   if (service == "hid:USER" || service == "hid:SPVR") return hid(kernel, c);
   if (service == "FSDir") {
     auto session = kernel.resolve(thread.ctx.r[0]);
-    return session && fs_directory(kernel, static_cast<Session&>(*session).sub, c);
+    if (!session) return false;
+    const uint32_t asked = c[1];
+    const bool done = fs_directory(kernel, static_cast<Session&>(*session).sub, c);
+    static const bool log = std::getenv("CTRN_FS_LOG") != nullptr;
+    if (log) std::printf("[fs] directory %u command %04x (%08x) -> %08x %08x%c", static_cast<Session&>(*session).sub, command, asked, c[1], c[2], 10);
+    return done;
   }
   if (service == "FSFile") {
     auto session = kernel.resolve(thread.ctx.r[0]);
-    return session && fs_file(kernel, static_cast<Session&>(*session).sub, c);
+    if (!session) return false;
+    const uint32_t asked[4] = {c[1], c[2], c[3], c[4]};
+    const bool done = fs_file(kernel, static_cast<Session&>(*session).sub, c);
+    static const bool log = std::getenv("CTRN_FS_LOG") != nullptr; // what the game did with each file, and the answer
+    if (log) std::printf("[fs] file %u command %04x (%08x %08x %08x %08x) -> %08x %08x%c", static_cast<Session&>(*session).sub, command, asked[0], asked[1], asked[2], asked[3], c[1], c[2], 10);
+    return done;
   }
   // fs: the game's RomFS and ExeFS (in the ROM), its save data and shared extra data (on the host)
   if (service == "fs:USER") {
+    static const bool log = std::getenv("CTRN_FS_LOG") != nullptr;
+    if (log) std::printf("[fs] command %04x (%08x %08x %08x %08x %08x %08x)%c", command, c[1], c[2], c[3], c[4], c[5], c[6], 10);
     switch (command) {
     case 0x0801: case 0x0861: case 0x0840: case 0x085A: case 0x085D: case 0x086E:
       reply(c, command);
@@ -304,12 +360,26 @@ bool Services::handle(Kernel& kernel, Thread& thread, const std::string& service
         }
         const std::filesystem::path root = save_root(id);
         std::error_code ignored;
+        save_recover(root);
         if (!std::filesystem::is_directory(root, ignored)) {
           c[0] = header(command, 1, 0), c[1] = 0xC8A04554; // not formatted: the game formats it
           return true;
         }
+        // its data kept twice (the format's last byte): the game is given a copy, the save's own at a commit
+        // (save_commit); a copy another archive has open already is that one
+        std::filesystem::path opened = root;
+        uint32_t format_info[4] = {};
+        std::ifstream format(root.string() + ".format", std::ios::binary);
+        if (format.read(reinterpret_cast<char*>(format_info), sizeof format_info) && (format_info[3] & 0xFF)) {
+          opened = root.string() + ".work";
+          if (std::none_of(archives_.begin(), archives_.end(), [&](const auto& a) { return a.second == opened; })) {
+            std::filesystem::remove_all(opened, ignored);
+            std::filesystem::copy(root, opened, std::filesystem::copy_options::recursive, ignored);
+          }
+          if (!std::filesystem::is_directory(opened, ignored)) opened = root; // no copy could be made: the save itself
+        }
         const uint64_t handle = next_archive_++;
-        archives_[handle] = root;
+        archives_[handle] = opened;
         c[0] = header(command, 3, 0), c[1] = kOk, c[2] = uint32_t(handle), c[3] = uint32_t(handle >> 32);
         return true;
       }
@@ -509,7 +579,10 @@ bool Services::handle(Kernel& kernel, Thread& thread, const std::string& service
       reply(c, command);
       return true;
     }
-    case 0x080D: { // ControlArchive: commits, which host files need not
+    case 0x080D: { // ControlArchive(archive, action, sizes, <buffers>): action 0 commits the save
+      if (const auto found = archives_.find(c[1] | uint64_t{c[2]} << 32);
+          found != archives_.end() && c[3] == 0 && found->second.extension() == ".work")
+        save_commit(found->second);
       uint32_t descriptors[4];
       for (int i = 0; i < 4; ++i) descriptors[i] = c[6 + i];
       c[0] = header(command, 1, 4), c[1] = kOk;
@@ -557,6 +630,7 @@ bool Services::handle(Kernel& kernel, Thread& thread, const std::string& service
       const std::filesystem::path root = save_root();
       std::error_code ignored;
       std::filesystem::remove_all(root, ignored);
+      std::filesystem::remove_all(root.string() + ".work", ignored); // the game's copy of the save it had (save_commit)
       std::filesystem::create_directories(root, ignored);
       // as Zakuro keeps it: size in bytes, directories, files, duplicate
       const uint32_t info[4] = {a[0] * 512, a[1], a[2], a[5] & 0xFF};
@@ -682,6 +756,8 @@ std::string read_path(Kernel& kernel, uint32_t type, uint32_t size, uint32_t add
     name += static_cast<char>(ch);
   }
   while (!name.empty() && name.front() == '/') name.erase(name.begin());
+  static const bool log = std::getenv("CTRN_FS_LOG") != nullptr; // the files the game names, for diagnosis
+  if (log) std::printf("[fs] path %s%c", name.c_str(), 10);
   return name;
 }
 
@@ -1226,12 +1302,16 @@ bool Services::fs_directory(Kernel& kernel, uint32_t id, uint32_t* c) {
       for (size_t i = 0; i < name.size() && i < 0x105; ++i) std::memcpy(e + 2 * i, &name[i], 2);
       const std::string narrow = entry.path().stem().string(), extension = entry.path().extension().string();
       for (size_t i = 0; i < 8 && i < narrow.size(); ++i) e[0x20C + i] = static_cast<uint8_t>(std::toupper(narrow[i]));
-      for (size_t i = 1; i < 4 && i < extension.size(); ++i) e[0x215 + i - 1] = static_cast<uint8_t>(std::toupper(extension[i]));
-      e[0x219] = 1;
+      // the console's entry: the name (0x20C), the short name (9, at 0x20C) and a byte, the short extension (4, at
+      // 0x216), a 1 (0x21A) and a byte, then is a directory (0x21C), hidden, archive (0x21E), read-only, the size
+      // (0x220). Each of these was a byte early: Mario Kart 7, which looks whether its save's first entry (its
+      // "replay" folder) is a directory, took its save for a corrupted one at every start and reset it.
+      for (size_t i = 1; i < 4 && i < extension.size(); ++i) e[0x216 + i - 1] = static_cast<uint8_t>(std::toupper(extension[i]));
+      e[0x21A] = 1;
       std::error_code ignored;
       const bool folder = entry.is_directory(ignored);
-      e[0x21B] = folder;
-      e[0x21D] = !folder; // the archive attribute, as the console sets it on files
+      e[0x21C] = folder;
+      e[0x21E] = !folder; // the archive attribute, as the console sets it on files
       const uint64_t size = folder ? 0 : entry.file_size(ignored);
       std::memcpy(e + 0x220, &size, 8);
       kernel.memory().write(to + done * 0x228, e, sizeof e);
@@ -1388,10 +1468,85 @@ std::filesystem::path Services::extdata_root(bool shared, uint64_t id) const {
   return std::filesystem::path(user ? user : "user") / "extdata" / (shared ? "shared" : "game") / name;
 }
 
-// HID's shared memory, as the console's HID module fills it (3dbrew, "HID Shared Memory"):
-// the pad at 0x00 and the touch screen at 0xA8, each a ring of 8 entries the game reads
-// from the latest index; the tick at the head changes each time the index comes back to 0
+bool Services::camera(Kernel& kernel, uint32_t* c) {
+  const uint32_t command = c[0] >> 16;
+  const uint32_t ports = (command == 7 ? c[2] : c[1]) & 0xFFu;
+  auto reject = [&](uint32_t result) { reply(c, command); c[1] = result; return true; };
+  switch (command) {
+  case 1: case 2: case 9: case 11:
+    if (!ports || ports > 3) return reject(kInvalidEnum);
+    if (command == 9 && uint64_t{c[2] & 0xFFFFu} * (c[3] & 0xFFFFu) * 2 > kCameraFrameBytes)
+      return reject(kMisalignedSize);
+    for (unsigned i = 0; i < 2; ++i) {
+      if (!(ports & (1u << i))) continue;
+      auto& port = camera_ports_[i];
+      if (command == 1 || command == 2) {
+        port.active = command == 1;
+        if (!port.active) port.size = 0;
+      } else {
+        const uint32_t unit = c[2] & 0xFFFFu;
+        port.transfer_bytes = command == 9 ? unit * (c[3] & 0xFFFFu) * 2 : unit;
+      }
+    }
+    reply(c, command);
+    return true;
+  case 3: case 5: case 6: case 7: case 8: case 12: {
+    if (ports != 1 && ports != 2) return reject(kInvalidEnum);
+    auto& port = camera_ports_[ports - 1];
+    if (command == 3) { reply(c, command, {port.active}); return true; }
+    if (command == 8) { reply(c, command, {port.size == 0}); return true; }
+    if (command == 12) { reply(c, command, {port.transfer_bytes}); return true; }
+    auto& event = command == 5 ? port.vsync : command == 6 ? port.error : port.complete;
+    if (command == 7) {
+      const uint32_t address = c[1], size = c[3];
+      if (!size || size > kCameraFrameBytes || uint64_t{address} + size > (1ull << 32))
+        return reject(kInvalidAddress);
+      const auto pages = kernel.memory().write_pages();
+      const uint32_t last_page = static_cast<uint32_t>((uint64_t{address} + size - 1) >> 12);
+      for (uint32_t page = address >> 12; page <= last_page; ++page)
+        if (!pages[page]) return reject(kInvalidAddress);
+      port.address = address;
+      port.size = size;
+    }
+    if (!event) event = std::make_shared<Event>();
+    if (command == 7) event->signaled = false;
+    reply_handle(c, command, kernel.add_handle(event));
+    return true;
+  }
+  case 10: { // GetMaxLines: choose a whole number of aligned lines per transfer.
+    const uint32_t width = c[1] & 0xFFFFu, height = c[2] & 0xFFFFu;
+    uint32_t lines = width ? std::min(height, 2560u / width) : 0;
+    for (; lines && (height % lines || (lines * width * 2) % 256); --lines) {}
+    if (!lines) return reject(kMisalignedSize);
+    reply(c, command, {lines});
+    return true;
+  }
+  default: return false;
+  }
+}
+
 void Services::vblank(Kernel& kernel, const Input& input) {
+  // Without a camera source, supply a black YUV422 frame at the next refresh.
+  for (auto& port : camera_ports_) {
+    if (!port.active) continue;
+    if (port.vsync) kernel.signal(*port.vsync);
+    if (!port.size) continue;
+    static const auto black = [] {
+      std::vector<uint8_t> frame(kCameraFrameBytes);
+      for (size_t i = 0; i < frame.size(); i += 2) frame[i] = 16, frame[i + 1] = 128;
+      return frame;
+    }();
+    kernel.memory().write(port.address, black.data(), port.size);
+    port.size = 0;
+    kernel.signal(*port.complete);
+  }
+  hid(kernel, input);
+}
+
+void Services::hid(Kernel& kernel, const Input& input) {
+  // HID's shared memory (3dbrew, "HID Shared Memory"): the pad at 0x00 and the
+  // touch screen at 0xA8 each have a ring of 8 entries. The game reads from the
+  // latest index, and the tick at the head changes when the index returns to 0.
   if (!hid_events_[0]) return;
   bool accel = false, gyro = false; // new samples
   if (uint8_t* m = kernel.memory().physical(hid_physical_, 0x1000)) {

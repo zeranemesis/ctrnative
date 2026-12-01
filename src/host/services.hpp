@@ -32,6 +32,10 @@ public:
   };
   // the screens' vertical blank: the inputs into HID's shared memory, then its events
   void vblank(Kernel& kernel, const Input& input);
+  // the pad, the touch screen and the sensors into HID's shared memory (vblank's own, and between two refreshes:
+  // the console's HID module samples the pad every 4 ms, a host doing it at each refresh hands the game buttons up
+  // to 16.7 ms old)
+  void hid(Kernel& kernel, const Input& input);
   // a command of a peripheral service (network, friends, StreetPass, cameras...) not native yet: success and
   // zeros, as a console offline with nothing to report, said once in the log; false for the core services
   // (files, GPU, sound, applets, inputs), whose wrong answers would corrupt the game. CTRN_STRICT=1: never
@@ -53,6 +57,13 @@ private:
   std::map<uint32_t, CroCopy> cro_copies_;
   bool cfg(Kernel& kernel, uint32_t* command);
   bool cecd(Kernel& kernel, uint32_t* command);
+  bool camera(Kernel& kernel, uint32_t* command);
+  struct CameraPort {
+    uint32_t address = 0, size = 0, transfer_bytes = 256;
+    bool active = false;
+    std::shared_ptr<Event> vsync, error, complete;
+  };
+  CameraPort camera_ports_[2];
 
   // the console's settings (as the runtime had them for Zakuro)
   static constexpr uint8_t kRegionEurope = 2, kLanguage = 2; // French
