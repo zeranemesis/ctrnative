@@ -275,7 +275,20 @@ uint32_t EngineInterp::tick_start(bool cmdlist_mode) {
       const double refresh_s = period_ns > 0 ? static_cast<double>(period_ns) * 1e-9 : 1.0 / 59.834;
       const int q = static_cast<int>(dt / refresh_s + 0.5), now_q = static_cast<int>(60.0 / native_tick_hz_ + 0.5);
       const double last_ms = images_noted_ ? image_shown_[images_noted_ - 1] : 0.0;
-      const bool counts = q >= 1 && q <= 3 && (q <= now_q || last_ms < (dt - 0.9 * refresh_s) * 1000.0);
+      // The host's refreshes held on the display's (Android): a step that misses its refresh by a hair lasts one more,
+      // as on the console, and looks idle at its end. Taken for a slower game, the images were planned for the longer
+      // step and the game stayed there (Pokemon Alpha Sapphire on the AYN Thor: 20 steps a second for 30, the
+      // processor half idle). There, no slower than the rate the game was started with.
+#if defined(__ANDROID__)
+      static const int started_q = now_q;
+      // ... unless the step's last image was made two milliseconds and more before the refresh the game would have
+      // gone on at: it then waited for a later one by itself (Kirby Triple Deluxe's opening, 30 steps a second in a
+      // 60-step game: refused, its images filled 30 % of the refreshes)
+      const bool slower_allowed = q <= started_q || last_ms < (q - 1) * refresh_s * 1000.0 - 2.0;
+#else
+      const bool slower_allowed = true;
+#endif
+      const bool counts = q >= 1 && q <= 3 && (q <= now_q || (slower_allowed && last_ms < (dt - 0.9 * refresh_s) * 1000.0));
       same_q_ = counts && q == last_q_ ? same_q_ + 1 : 0;
       last_q_ = q;
       if (same_q_ >= 24 && q != now_q) {
@@ -691,7 +704,16 @@ uint64_t EngineInterp::subframe_pace(bool& skip_to_last) {
   static const bool no_projection = std::getenv("CTRN_TEST_NO_PROJECTION") != nullptr; // a test's switch
   (void)ends_s, (void)by_s, (void)no_projection; // kept for the log: giving images up on this estimate dropped ones that fitted
   const bool too_many = left >= 2 && elapsed_s + left * ema_sub_s_ > tick_period_s_ + 0.0025;
-  if (too_many || elapsed_s + reserve_s >= tick_period_s_) {
+  // CTRN_BUDGET_REFRESH_US=n: the images left given up when they would end later than n microseconds after the
+  // refresh that ends the step (negative: before it). For a game whose update comes before its images and whose
+  // images are long (each waits for the GPU): it starts counting late and the guard above lets them through. Set
+  // to -3000 for the four main Pokemon games on the AYN Thor, where the host's refreshes are held on the display's
+  // and a step that passes one lasts a whole refresh more (22 to 28 steps a second for 29.6; 28 to 29 with it).
+  // Not by default: the usual time of an image counts its wait for its place too, and Kirby Triple Deluxe, whose
+  // images fit, lost half of them (59 a second for 118.6).
+  static const char* by_refresh = std::getenv("CTRN_BUDGET_REFRESH_US");
+  const bool past_refresh = by_refresh && exact_ && left >= 1 && ends_s > by_s - 0.0075 + std::atof(by_refresh) * 1e-6;
+  if (past_refresh || too_many || elapsed_s + reserve_s >= tick_period_s_) {
     skip_to_last = true;
     ++subframes_skipped_;
     // CTRN_ENGINE_SKIP_LOG=1: each image given up, where in the step and why
