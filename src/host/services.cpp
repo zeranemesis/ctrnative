@@ -814,9 +814,16 @@ bool Services::apt(Kernel& kernel, Thread& thread, uint32_t* c) {
     if (destination >= 0x400 && destination < 0x500 && signal == 2) {
       uint32_t size = 0;
       if (c[4] >= 4) size = kernel.memory().read32(c[8]);
-      auto block = std::make_shared<SharedMemory>();
-      block->size = std::max<uint32_t>((size + 0xFFF) & ~0xFFFu, 0x1000);
-      block->physical = kernel.allocate(Kernel::kBase, block->size, false);
+      // one block kept from an applet to the next: a new one each time was never given back, and the title's memory
+      // ran out after a dozen (A Link Between Worlds, the keyboard opened again and again from « Renommer »: no
+      // block, its screen captured to address 0 and a crash)
+      const uint32_t wanted = std::max<uint32_t>((size + 0xFFF) & ~0xFFFu, 0x1000);
+      if (!capture_block_ || capture_block_->size < wanted) {
+        capture_block_ = std::make_shared<SharedMemory>();
+        capture_block_->size = wanted;
+        capture_block_->physical = kernel.allocate(Kernel::kBase, wanted, false);
+      }
+      const auto& block = capture_block_;
       if (block->physical) std::memset(kernel.memory().physical(block->physical, block->size), 0, block->size);
       // the Response's buffer is the memory's size: the title maps that much (none: a mapping of 0 bytes fails and
       // Majora's Mask then captured its screen to address 0)

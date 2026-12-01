@@ -135,6 +135,7 @@ private:
   bool has_parameter_ = false;
   Parameter parameter_;
   std::vector<uint8_t> capture_info_;
+  std::shared_ptr<struct SharedMemory> capture_block_; // what a library applet would draw into
   uint32_t library_applet_ = 0;
 };
 
