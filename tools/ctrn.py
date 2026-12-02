@@ -944,6 +944,7 @@ ENGINE_PROFILES = {
     0x00040000000A5F00: ("pmss_144hz.c",      30),  # Paper Mario: Sticker Star (EUR)
     0x0004000000132800: ("mlpj_144hz.c",      30),  # Mario & Luigi: Paper Jam Bros. (EUR)
     0x00040000001B9000: ("mlss_144hz.c",      60),  # Mario & Luigi: Superstar Saga + Bowser's Minions (EUR)
+    0x00040000001A0500: ("smm_144hz.c",       60),  # Super Mario Maker for Nintendo 3DS (EUR)
 }
 
 
