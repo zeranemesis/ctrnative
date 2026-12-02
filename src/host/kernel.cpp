@@ -1112,7 +1112,7 @@ void Kernel::sample_waits(double period) {
 
 void Kernel::start() {
   if (const char* e = std::getenv("CTRN_WAIT_STATS"))
-    std::thread([this, period = std::max(1.0, std::atof(e))] { sample_waits(period); }).detach();
+    std::thread([this, period = std::max(0.05, std::atof(e))] { sample_waits(period); }).detach();
   keeper_ = std::thread([this] { timekeeper(); });
   if (fibers_) return; // the timekeeper's first look hands the core over
   auto lock = this->lock();
@@ -1298,6 +1298,9 @@ void Kernel::svc(Thread& self, uint32_t number) {
       self.wake_at = now() + kYield;
     } else {
       self.wake_at = after_ns(now(), static_cast<uint64_t>(ns));
+      static const bool long_sleeps = std::getenv("CTRN_LOG_SLEEPS") != nullptr; // a game's own pauses of 20 ms or more
+      if (long_sleeps && ns >= 20000000)
+        std::fprintf(stderr, "[sleep] thread %u %.1f ms from %08x%c", self.id, ns / 1e6, self.ctx.r[14], 10);
     }
     self.state = Thread::State::Sleeping;
     block(self, lock);

@@ -18,6 +18,8 @@ void enroll(const char* role);
 void start(const Module& module);
 // the report (stdout, and the CSV if one was asked); the samples go on
 void report();
+// a slow moment just ended: where the threads were over its last `seconds`, on stderr ([profile-spike] lines)
+void spike(double seconds);
 
 } // namespace profiler
 } // namespace host

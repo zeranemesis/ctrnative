@@ -517,7 +517,11 @@ bool Gsp::handle(Thread& thread, uint32_t* c) {
       jobs_wake_.notify_one();
     } else {
       Timed t{kind_seconds[1]};
+      const auto at = std::chrono::steady_clock::now();
       pn_cpu_flushed(engine_, physical(c[1]), c[2]);
+      static const bool log = std::getenv("PN_LOG_SLOW") != nullptr;
+      const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - at).count();
+      if (log && ms > 8) std::fprintf(stderr, "[host] slow flush %08x +%x: %.0f ms%c", c[1], c[2], ms, 10);
     }
     reply();
     return true;
