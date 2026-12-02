@@ -606,10 +606,12 @@ int main(int argc, char** argv) {
   const bool fixed_step = std::getenv("CTRN_FIXED_STEP") != nullptr;
   // the PC's camera as the console's once a game captures, in real time with a window; a test's picture
   // (CTRN_CAMERA_TEST_PPM) everywhere. CTRN_NO_CAMERA=1: black pictures, as without one
+  // a run its inputs come from (a test, a measure: no one at the PC) gets none of them: answered at once, black, silence
+  const bool scripted = std::getenv("CTRN_INPUT_SCRIPT") != nullptr || std::getenv("CTRN_PRESS_A") != nullptr;
   services.camera_on = std::getenv("CTRN_NO_CAMERA") == nullptr &&
-                       ((window && !fixed_step) || std::getenv("CTRN_CAMERA_TEST_PPM") != nullptr);
+                       ((window && !fixed_step && !scripted) || std::getenv("CTRN_CAMERA_TEST_PPM") != nullptr);
   // the PC's microphone as the console's while a game samples, in real time with a window. CTRN_NO_MIC=1: silence
-  services.mic_on = window && !fixed_step && std::getenv("CTRN_NO_MIC") == nullptr;
+  services.mic_on = window && !fixed_step && !scripted && std::getenv("CTRN_NO_MIC") == nullptr;
   // Mario Tennis Open (EUR) underruns its streaming voices when audio and guest scheduling run independently.
   // Advance through each DSP deadline in guest time while pacing the window by the host clock.
   const bool guest_deadlines = fixed_step || mario_tennis;
@@ -1141,7 +1143,9 @@ int main(int argc, char** argv) {
     // player confirms. CTRN_KEYBOARD_AUTO=1: answered at once as without a window (a name typed and confirmed)
     if (window && !fixed_step) {
       static const bool keyboard = [&] {
-        const bool on = std::getenv("CTRN_KEYBOARD_AUTO") == nullptr && host::keyboard_available();
+        // CTRN_KEYBOARD_SHOW=1: shown in a scripted run too (a test of the keyboard itself)
+        const bool on = std::getenv("CTRN_KEYBOARD_AUTO") == nullptr &&
+                        (!scripted || std::getenv("CTRN_KEYBOARD_SHOW") != nullptr) && host::keyboard_available();
         auto lock = kernel.lock();
         services.keyboard_on = on;
         return on;
