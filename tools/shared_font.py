@@ -151,9 +151,10 @@ def build():
             for x in range(CELL_W):
                 a = alpha[y * CELL_W + x]
                 if a:
-                    # a sheet's rows of cells go up from its last lines (Mario Party: Island Tour drew the players'
-                    # names with the characters of the mirror row, cut: rows laid from the first line down)
-                    texel = morton(cx + x, SHEET_H - CELL_H - cy + y, SHEET_W)
+                    # rows of cells from the sheet's first line down, as the console's fonts (NSMB2's MessageFont14
+                    # fills its last sheet from there) and as Super Mario Maker reads it. Mario Party: Island Tour
+                    # alone draws the players' names from the mirror row with this: a fault of its path, still open.
+                    texel = morton(cx + x, cy + y, SHEET_W)
                     out[sheet_at + sheet * sheet_size + texel // 2] |= a << (4 * (texel & 1))  # low nibble first
     out[cwdh:cwdh + 4] = b"CWDH"
     p32(cwdh + 4, cwdh_size), p16(cwdh + 8, 0), p16(cwdh + 10, max(0, count - 1)), p32(cwdh + 12, 0)
