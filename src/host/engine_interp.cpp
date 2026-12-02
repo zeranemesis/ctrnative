@@ -310,7 +310,7 @@ uint32_t EngineInterp::tick_start(bool cmdlist_mode) {
       for (uint32_t k = 0; k < images_noted_; ++k) std::fprintf(stderr, " %.1f-%.1f", image_from_[k], image_shown_[k]);
       std::fprintf(stderr, "%c", 10);
     }
-    if (dt > 0.1 && dt < 2) profiler::spike(dt); // CTRN_PROFILE: where a long step went
+    if (dt > 0.05 && dt < 2) profiler::spike(dt); // CTRN_PROFILE: where a long step went
     // over three steps long: a loading, not a step with too many images. Nor is one whose images were all shown within
     // the step's own time: the game itself took long then (a short loading, a scene set up), and fewer images after it
     // only left gaps (a 30-step game showed 100 images a second for 4 s after each such step)

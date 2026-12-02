@@ -1296,11 +1296,29 @@ void Kernel::svc(Thread& self, uint32_t number) {
       // for them (OoT3D's 0x31ba84) would spin forever, so it waits its yield as when others are ready
       if (!others && !virtual_) break;
       self.wake_at = now() + kYield;
+      static const bool yields = std::getenv("CTRN_LOG_SLEEPS") != nullptr; // a yield that lasted over 1 ms
+      if (yields) {
+        const auto asked = std::chrono::steady_clock::now();
+        self.state = Thread::State::Sleeping;
+        block(self, lock);
+        const double lasted = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - asked).count();
+        if (lasted > 1) std::fprintf(stderr, "[yield] thread %u from %08x, lasted %.3f ms%c", self.id, self.ctx.r[14], lasted, 10);
+        break;
+      }
     } else {
       self.wake_at = after_ns(now(), static_cast<uint64_t>(ns));
-      static const bool long_sleeps = std::getenv("CTRN_LOG_SLEEPS") != nullptr; // a game's own pauses of 20 ms or more
-      if (long_sleeps && ns >= 20000000)
-        std::fprintf(stderr, "[sleep] thread %u %.1f ms from %08x%c", self.id, ns / 1e6, self.ctx.r[14], 10);
+      // CTRN_LOG_SLEEPS: a game's own pauses of 20 ms or more; =<microseconds>: those of that length or more, and
+      // how long each really lasted (the host's timer against the console's)
+      static const char* sleeps = std::getenv("CTRN_LOG_SLEEPS");
+      static const int64_t from_ns = sleeps ? (std::atoll(sleeps) > 1 ? std::atoll(sleeps) * 1000 : 20000000) : -1;
+      if (from_ns >= 0 && ns >= from_ns) {
+        const auto asked = std::chrono::steady_clock::now();
+        self.state = Thread::State::Sleeping;
+        block(self, lock);
+        const double lasted = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - asked).count();
+        std::fprintf(stderr, "[sleep] thread %u %.3f ms from %08x, lasted %.3f ms%c", self.id, ns / 1e6, self.ctx.r[14], lasted, 10);
+        break;
+      }
     }
     self.state = Thread::State::Sleeping;
     block(self, lock);
