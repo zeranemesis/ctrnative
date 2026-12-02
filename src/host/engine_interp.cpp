@@ -1558,6 +1558,17 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
   uint32_t cur_size = size;
   uint32_t jumps = 0;
 
+  // The 3x4 matrices that moved since the previous tick, kept until the list is read: which earlier matrix is the
+  // same object's is decided with the whole group (the objects of one texture) known.
+  struct MovedM34 {
+    uint64_t base, key;
+    uint32_t ord, phys_w0, phys_rest;
+    bool is_f24;
+    float cur[3][4];
+  };
+  static thread_local std::vector<MovedM34> moved_m34;
+  moved_m34.clear();
+
   auto is_affine_row3 = [](const float r[4]) {
     return std::fabs(r[0]) < 1e-4f && std::fabs(r[1]) < 1e-4f && std::fabs(r[2]) < 1e-4f &&
            std::fabs(r[3] - 1.0f) < 1e-4f;
@@ -1660,34 +1671,18 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
             float cur[3][4];
             decode_rows(&cur[0][0]);
             const Mtx34* prev = !is_last_ ? prev_cl_mtx34_.find(key) : nullptr;
-            if (prev) {
+            if (prev && std::memcmp(prev->m, cur, sizeof cur) == 0) {
+              // Static matrix: copy already-decomposed Mtx34 directly into curr_cl_mtx34_ (0 decompose!)
               ++cmdlist_hits_;
               ++hits_in_pass;
-              if (std::memcmp(prev->m, cur, sizeof cur) == 0) {
-                // Static matrix: copy already-decomposed Mtx34 directly into curr_cl_mtx34_ (0 decompose!)
-                if (record_curr) curr_cl_mtx34_.emplace_or_assign(key, *prev);
-              } else {
-                const Mtx34 cur_m = make_mtx34(cur);
-                if (record_curr) curr_cl_mtx34_.emplace_or_assign(key, cur_m);
-                float out[3][4];
-                interp_mtx34(*prev, cur_m, alpha_, out);
-                if (std::memcmp(out, cur, sizeof cur) != 0) {
-                  patch_rows_at(phys_w0, phys_rest, 3u, &out[0][0], is_f24);
-                  if (build_cache) {
-                    CmdPatch cp{};
-                    cp.phys_w0 = phys_w0;
-                    cp.phys_rest = phys_rest;
-                    cp.nvec4 = 3u;
-                    cp.flags = is_f24 ? 2u : 0u;
-                    cp.prev34 = *prev;
-                    cp.curr34 = cur_m;
-                    active_cmd_patches_.push_back(cp);
-                  }
-                }
-              }
-            } else {
-              if (!is_last_) ++cmdlist_misses_;
+              if (record_curr) curr_cl_mtx34_.emplace_or_assign(key, *prev);
+            } else if (is_last_) {
               if (record_curr) curr_cl_mtx34_.emplace_or_assign(key, make_mtx34(cur));
+            } else {
+              // one that moved: matched to its earlier self once the whole list is read (match_moved below)
+              MovedM34 moved{base_key, key, ord, phys_w0, phys_rest, is_f24, {}};
+              std::memcpy(moved.cur, cur, sizeof cur);
+              moved_m34.push_back(moved);
             }
           } else if (is_m44) {
             float cur[4][4];
@@ -1813,6 +1808,105 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
     if (!jumped || ++jumps > 4096u) break;
     cur_phys = next_phys;
     cur_size = next_size;
+  }
+
+  // Objects sharing a texture (particles, clouds, a map's level spots) are told apart by their order alone. One
+  // appearing or leaving shifted the others' order, and one going round (a cloud from an edge to the other) kept
+  // its own: each was drawn halfway to another's place for one picture (dust and spots flickering where they are
+  // not). So, per group:
+  //  - as many as at the previous tick: each with the one of its order, unless it moved unlike the group (its
+  //    move, less the group's median one, over half the way to the nearest other of the group): drawn where it is;
+  //  - a different number: each with the nearest earlier one within 8 places, if no other that moved is nearer to
+  //    that one and it is within half the way to that one's nearest other; otherwise drawn where it is.
+  if (!moved_m34.empty()) {
+    constexpr uint64_t kOrd = 0x9E3779B97F4A7C15ull;
+    static thread_local std::vector<uint32_t> order;
+    static thread_local std::vector<float> axis;
+    order.resize(moved_m34.size());
+    for (uint32_t n = 0; n < order.size(); ++n) order[n] = n;
+    std::stable_sort(order.begin(), order.end(), [&](uint32_t x, uint32_t y) { return moved_m34[x].base < moved_m34[y].base; });
+    auto earlier = [&](uint64_t base, int ord) -> const Mtx34* {
+      return ord < 0 ? nullptr : prev_cl_mtx34_.find(base ^ (uint64_t(static_cast<uint32_t>(ord)) * kOrd));
+    };
+    auto apart = [](const float a[3][4], const float b[3][4], const float* less = nullptr) {
+      const float dx = a[0][3] - b[0][3] - (less ? less[0] : 0.0f), dy = a[1][3] - b[1][3] - (less ? less[1] : 0.0f),
+                  dz = a[2][3] - b[2][3] - (less ? less[2] : 0.0f);
+      return dx * dx + dy * dy + dz * dz;
+    };
+    // the square of the way from an earlier one to the nearest other of its group, those at its very place (the
+    // parts of one model) left out
+    auto room = [&](uint64_t base, int ord, const Mtx34& of) {
+      float least = INFINITY;
+      for (int k = -8; k <= 8; ++k)
+        if (const Mtx34* other = k ? earlier(base, ord + k) : nullptr)
+          if (const float d = apart(other->m, of.m); d > 1e-6f) least = std::min(least, d);
+      return least;
+    };
+    for (size_t from = 0; from < order.size();) {
+      size_t to = from;
+      const uint64_t base = moved_m34[order[from]].base;
+      while (to < order.size() && moved_m34[order[to]].base == base) ++to;
+      const uint32_t* counted = cl_seq_.find(base);
+      const int count = counted ? static_cast<int>(*counted) : 0;
+      const bool same_count = count > 0 && earlier(base, count - 1) && !earlier(base, count);
+      float group_move[3] = {0, 0, 0};
+      if (same_count && 2 * (to - from) > static_cast<size_t>(count)) // most of the group moved: its median move
+        for (int c = 0; c < 3; ++c) {
+          axis.clear();
+          for (size_t n = from; n < to; ++n)
+            if (const Mtx34* p = earlier(base, static_cast<int>(moved_m34[order[n]].ord)))
+              axis.push_back(moved_m34[order[n]].cur[c][3] - p->m[c][3]);
+          if (axis.empty()) continue;
+          std::nth_element(axis.begin(), axis.begin() + axis.size() / 2, axis.end());
+          group_move[c] = axis[axis.size() / 2];
+        }
+      for (size_t n = from; n < to; ++n) {
+        const MovedM34& m = moved_m34[order[n]];
+        const Mtx34* prev = nullptr;
+        static const bool by_order = std::getenv("CTRN_INTERP_BY_ORDER") != nullptr; // as before, to compare
+        if (by_order) {
+          prev = earlier(base, static_cast<int>(m.ord));
+        } else if (same_count) {
+          prev = earlier(base, static_cast<int>(m.ord));
+          if (prev && apart(m.cur, prev->m, group_move) > 0.25f * room(base, static_cast<int>(m.ord), *prev)) prev = nullptr;
+        } else {
+          float best = INFINITY;
+          int best_ord = 0;
+          for (int k = -8; k <= 8; ++k)
+            if (const Mtx34* other = earlier(base, static_cast<int>(m.ord) + k))
+              if (const float d = apart(m.cur, other->m); d < best) prev = other, best = d, best_ord = static_cast<int>(m.ord) + k;
+          if (prev && best > 0.25f * room(base, best_ord, *prev)) prev = nullptr;
+          for (size_t o = n > from + 16 ? n - 16 : from; prev && o < to && o <= n + 16; ++o) // another that moved (of the places around) is nearer to it: theirs
+            if (o != n && apart(moved_m34[order[o]].cur, prev->m) < best) prev = nullptr;
+        }
+        if (!prev) {
+          ++cmdlist_misses_;
+          if (record_curr) curr_cl_mtx34_.emplace_or_assign(m.key, make_mtx34(m.cur));
+          continue;
+        }
+        ++cmdlist_hits_;
+        ++hits_in_pass;
+        const Mtx34 cur_m = make_mtx34(m.cur);
+        const Mtx34 prev_m = *prev; // (the map may move its entries when the current one is added)
+        if (record_curr) curr_cl_mtx34_.emplace_or_assign(m.key, cur_m);
+        float out[3][4];
+        interp_mtx34(prev_m, cur_m, alpha_, out);
+        if (std::memcmp(out, m.cur, sizeof m.cur) != 0) {
+          patch_rows_at(m.phys_w0, m.phys_rest, 3u, &out[0][0], m.is_f24);
+          if (build_cache) {
+            CmdPatch cp{};
+            cp.phys_w0 = m.phys_w0;
+            cp.phys_rest = m.phys_rest;
+            cp.nvec4 = 3u;
+            cp.flags = m.is_f24 ? 2u : 0u;
+            cp.prev34 = prev_m;
+            cp.curr34 = cur_m;
+            active_cmd_patches_.push_back(cp);
+          }
+        }
+      }
+      from = to;
+    }
   }
 
   if (build_cache) {
