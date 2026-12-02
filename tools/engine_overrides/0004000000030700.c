@@ -137,12 +137,21 @@ RECOMP_OVERRIDE(0x0044EC40) {
         ctx->r[12] = 53u;
         SVC(0x0044EC40u, 0xF0u);
 
-        if (!mk7_virtual(ctx, fw, 0x70u)) return; /* waitDrawDone_(): the image before is finished and swapped in */
+        /* This image is sent to the GPU now, then waited for and swapped in, and shown: on the console the game sends
+         * it after the vertical blank and shows it one frame later (waitDrawDone_ at the next frame); done so here,
+         * each image was shown one image late, and a step's last one after the next step's update and draw (the
+         * player's buttons 7 ms and more older on the display than they need be). */
+        if (!mk7_call_arm(ctx, 0x00429090u)) return; /* nngxFlush3DCommand */
+        if (!mk7_call_arm(ctx, 0x0057D09Cu)) return; /* nngxStartCmdlist: this image is drawn */
+        mem_write32_in(FASTMEM(ctx), fw2k + 0x78u, 1u - mem_read32_in(FASTMEM(ctx), fw2k + 0x78u));
+        if (!mk7_bind_cur(ctx, fw2k)) return;
+        mem_write32_in(FASTMEM(ctx), fw2k + 0x54u, (mem_read32_in(FASTMEM(ctx), fw2k + 0x54u) + 1u) % 3u);
 
+        if (!mk7_virtual(ctx, fw, 0x70u)) return; /* waitDrawDone_(): this image is finished and swapped in */
 
         if (!mk7_lock(ctx, fw, MK7_UNLOCK_GFX)) return;
 
-        ctx->r[0] = 3u; /* 3: into the host's queue, shown from there at the display's own even pace */
+        ctx->r[0] = 5u; /* 5: into the host's queue, shown from there at the display's own even pace */
         ctx->r[12] = 54u; /* show the image just swapped in */
         SVC(0x0044EC40u, 0xF0u);
 
@@ -189,12 +198,6 @@ RECOMP_OVERRIDE(0x0044EC40) {
             mem_write8_in(FASTMEM(ctx), fw2k + 0x88u, 1u);
         }
         if (!mk7_bind_cur(ctx, fw2k)) return;
-        if (!mk7_call_arm(ctx, 0x00429090u)) return; /* nngxFlush3DCommand */
-        if (!mk7_call_arm(ctx, 0x0057D09Cu)) return; /* nngxStartCmdlist: this image is drawn */
-
-        mem_write32_in(FASTMEM(ctx), fw2k + 0x78u, 1u - mem_read32_in(FASTMEM(ctx), fw2k + 0x78u));
-        if (!mk7_bind_cur(ctx, fw2k)) return;
-        mem_write32_in(FASTMEM(ctx), fw2k + 0x54u, (mem_read32_in(FASTMEM(ctx), fw2k + 0x54u) + 1u) % 3u);
 
         if (!mk7_lock(ctx, fw, MK7_UNLOCK_GFX)) return;
     }

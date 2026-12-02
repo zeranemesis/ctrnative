@@ -840,7 +840,8 @@ bool GfxNatives::call(Thread& thread, uint32_t which) {
     if (engine_interp_) {
       // Only explicit r0 == 1 (immediate) or r0 == 2 (paced GPU ring); legacy overrides leave r0 untouched -> 0 (double-buffered).
       // 4: the host shows each picture at the end of its transfers (Gsp::on_picture); the call only labels the image
-      const int mode = (r[0] >= 1u && r[0] <= 4u) ? static_cast<int>(r[0]) : 0;
+      // 5: as 3 (the host's queue), the image shown being the one just drawn, not the one before it
+      const int mode = (r[0] >= 1u && r[0] <= 5u) ? static_cast<int>(r[0]) : 0;
       engine_interp_->subframe_present(mode);
       done = true;
     }
