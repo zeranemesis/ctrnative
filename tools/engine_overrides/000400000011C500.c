@@ -1,30 +1,11 @@
 #include "overrides.h"
 
 /*
- * Pokemon Omega Ruby & Pokemon Alpha Sapphire (EUR Rev 2) — Native Engine-Level 144 Hz Decoupled Rendering
- * (Omega Ruby 000400000011C400 and Alpha Sapphire 000400000011C500 share 100% byte-identical nngx/GSP hooks!)
- *
- * Game Freak Gen 6 Command-List Replay Architecture:
- *   - Game logic, AI, physics, audio, and 3D scene/command-list construction run UNMODIFIED at exact native 30 Hz.
- *   - Once per 30 Hz tick, f_0011D63C binds the completed nn::gx::CommandList (containing ALL Top + Bottom 3D draws,
- *     bone palettes, shadows, UI, and DisplayTransfers for the entire frame) and calls f_00131084 (nngxRunCmdlist).
- *   - We hook 0x00131084 (nngxRunCmdlist):
- *       * Save the nn::gx::CommandList cursor/request counters (+0x20..+0x34) and nngx dispatch flag (+0x18).
- *       * Locate GSP shared memory via f_00164F64's client pointer (*(*(*(0x00164F70) + 0x1C) + 0x58) & ~0xFFF).
- *       * Inspect cur_cmdlist's 0x1C-byte request array for DisplayTransfer (id == 3) destination addresses
- *         (Top 400x240: out_dims == 0x019000F0, Bottom 320x240: out_dims == 0x014000F0) and publish them directly
- *         into the active GSP kFramebufferInfo slot WITHOUT toggling head index (100% phase-exact on every tick!).
- *       * Replay the complete GPU command list K times (sub = 0 .. K-1; alpha = 0.2, 0.4, 0.6, 0.8, 1.0):
- *           - On intermediate sub-frames (0 .. K-2), EngineInterp::cmdlist_begin() SLERP-interpolates every PICA200
- *             float32 0x2C1 matrix (3x4, 4x4, bone palettes) including 0x238..0x23D jumped sub-lists in physical RAM,
- *             executes full 3D + DisplayTransfer on the host GPU, and restores original bytes in cmdlist_end().
- *           - Wait synchronously for GPU completion via 0x00142624 (nngxWaitCmdlistDone — no VSync wait!), publish the
- *             exact DisplayTransfer destination address, present immediately (Mailbox), and pace evenly while leaving
- *             headroom for the next tick's 30 Hz CPU logic + command-list build before WaitVSync.
- *           - On the final sub-frame (K-1, alpha = 1.0), record curr_vsh_* for the next tick and leave nngx state
- *             100% consistent for the game's normal WaitVSync / next-frame flow.
- *   - Works across ALL game modes (Title, Intro, Overworld, Battles, Soaring, Cutscenes, Menus) with zero
- *     CPU draw-queue re-traversal and zero VBlank slowdown!
+ * Pokémon Omega Ruby (000400000011C400), and Alpha Sapphire (000400000011C500), the same code: every image drawn
+ * by the game (Super Mario 3D Land's method), as in Pokémon X (0004000000055D00), each address found in this
+ * code by the same instructions. The game runs its own steps at 30 a second, unchanged; before each step's image
+ * the images between the last step and this one are drawn by the game's own drawing sequence, each matrix placed
+ * by the host at the image's time (0x001117A4 below). Nothing is replayed.
  */
 
 static uint32_t g_oras_reenter = 0u;
@@ -68,7 +49,7 @@ static inline uint32_t oras_gsp_shared_base(Context *ctx) {
 
 /* Scan cur_cl's 0x1C-byte request array for Top (400x240) and Bottom (320x240) DisplayTransfer (id == 3) dst VAs */
 static inline void oras_find_transfer_dsts(Context *ctx, uint32_t cur_cl, uint32_t req_count,
-                                           uint32_t *out_top_dst, uint32_t *out_bot_dst) {
+                                          uint32_t *out_top_dst, uint32_t *out_bot_dst) {
     *out_top_dst = 0u;
     *out_bot_dst = 0u;
     const uint32_t reqs = mem_read32(ctx, cur_cl + 0x18u);
@@ -81,6 +62,7 @@ static inline void oras_find_transfer_dsts(Context *ctx, uint32_t cur_cl, uint32
         const uint32_t dst = mem_read32(ctx, e + 8u);
         const uint32_t out_dims = mem_read32(ctx, e + 16u);
         if (!dst) continue;
+        /* Top screen is 240x400 (0x019000F0 or 0x032000F0 in 2x AA), Bottom screen is 240x320 (0x014000F0) */
         if (out_dims == 0x019000F0u || out_dims == 0x032000F0u || dst >= 0x1F200000u) {
             *out_top_dst = dst;
         } else if (out_dims == 0x014000F0u || (dst >= 0x1F000000u && dst < 0x1F100000u)) {
@@ -114,124 +96,197 @@ static inline void oras_publish_dst(Context *ctx, uint32_t gsp_base, uint32_t to
     }
 }
 
-/* nngxRunCmdlist() at 0x00131084 */
+/* Every image drawn by the game (Super Mario 3D Land's method). The game manager's frame f_0010E354 (this in r4),
+ * at 30 a second, calculates one refresh and draws the next (0x0010E564): 0x001117A4(g, 7) begins the image
+ * (g = [0x00631070]); the procedure manager p = [this+0x14] draws its scene (0x0011ECE4(p), when p+0xA); the other
+ * systems draw (0x0011CB60(), 0x0012286C(0x00122BE0()), 0x00122810(0x00122BE0())); 0x0011CE44(g, s0 = [this+0x10],
+ * 0 with the 3D off, 0x00142350) and 0x0011153C(g) end it; the main loop then runs the list (0x0010A850(g, 0) ->
+ * 0x0011D63C -> 0x00131084). Before the image begins, the images between the last step and this one are made by
+ * that same sequence, each matrix the game sends (0x0019B6E8, 0x0019B6B0, 0x0019B76C) placed by the host where it
+ * is at the image's time; the game's own image is the step's last. */
+enum { ORAS_SENTINEL = 0x00131088u, ORAS_GFX = 0x00631070u };
+static uint32_t g_oras_draw;    /* an image of the step is being drawn: the matrices sent are the host's to place */
+static uint32_t g_oras_between; /* that image is one between two steps (made here, not the game's own) */
+static uint32_t g_oras_last;    /* the game's own image of the step is being drawn: its list's run ends it */
+static uint32_t g_oras_inside;  /* the override's own call of 0x001117A4 */
+
+static inline int oras_call(Context *ctx, uint32_t entry, uint32_t a0, uint32_t a1) {
+    ctx->r[0] = a0, ctx->r[1] = a1;
+    return oras_call_arm(ctx, entry, ORAS_SENTINEL);
+}
+
+static inline int oras_native(Context *ctx, uint32_t number) {
+    ctx->r[12] = number;
+    ctx->r[15] = 0x001117A4u;
+    ctx->host->svc(ctx, 0xF0u);
+    return !ctx->exit;
+}
+
+/* the list just run, waited for and its pictures shown (r0 5: into the host's queue, at the display's own pace) */
+static int oras_show(Context *ctx, uint32_t top, uint32_t bot) {
+    if (!oras_native(ctx, 53u)) return 0;
+    oras_publish_dst(ctx, oras_gsp_shared_base(ctx), top, bot);
+    ctx->r[0] = 5u;
+    return oras_native(ctx, 54u);
+}
+
+static uint32_t g_oras_top, g_oras_bot; /* the pictures the last list run sends to the screens */
+
+/* The fades' colour over the screens: 0x001678FC(r0, screen, &colour, r3) draws it, called by the faders only (from
+ * 0x0011CB60, not run for an image between steps: below). Each call of the game's last image is kept here and made
+ * again in the images between it and the next step's: the fade as at the last step, as the console shows it (without
+ * it those images had no fade at all, the screen going light and dark at each step of a fade). */
+enum { ORAS_FADES = 8 };
+static struct { uint32_t r0, screen, r3, colour[4]; } g_oras_fade[ORAS_FADES];
+static uint32_t g_oras_fades;
+
+RECOMP_OVERRIDE(0x001678FC) {
+    if (!g_oras_between && g_oras_fades < ORAS_FADES) {
+        g_oras_fade[g_oras_fades].r0 = ctx->r[0], g_oras_fade[g_oras_fades].screen = ctx->r[1];
+        g_oras_fade[g_oras_fades].r3 = ctx->r[3];
+        for (uint32_t i = 0; i < 4u; ++i) g_oras_fade[g_oras_fades].colour[i] = mem_read32(ctx, ctx->r[2] + 4u * i);
+        ++g_oras_fades;
+    }
+    CALL(RECOMP_ORIGINAL(0x001678FC));
+}
+
+static int oras_fades_again(Context *ctx) {
+    int ok = 1;
+    for (uint32_t f = 0; ok && f < g_oras_fades; ++f) {
+        const uint32_t sp = ctx->r[13], colour = sp - 0x10u;
+        for (uint32_t i = 0; i < 4u; ++i) mem_write32(ctx, colour + 4u * i, g_oras_fade[f].colour[i]);
+        ctx->r[13] = colour, ctx->r[2] = colour, ctx->r[3] = g_oras_fade[f].r3;
+        ok = oras_call(ctx, 0x001678FCu, g_oras_fade[f].r0, g_oras_fade[f].screen);
+        ctx->r[13] = sp;
+    }
+    return ok;
+}
+
+/* one image between two steps, by the game's own sequence; 0 if the game stopped */
+static int oras_image_between(Context *ctx, uint32_t self, uint32_t sub, uint32_t count) {
+    ctx->r[0] = sub, ctx->r[1] = count;
+    if (!oras_native(ctx, 52u)) return 0;
+    const uint32_t g = mem_read32(ctx, ORAS_GFX), procs = mem_read32(ctx, self + 0x14u);
+    g_oras_draw = 1u, g_oras_between = 1u, g_oras_inside = 1u;
+    int ok = oras_call(ctx, 0x001117A4u, g, 7u);
+    g_oras_inside = 0u;
+    if (ok && mem_read8(ctx, procs + 0xAu)) ok = oras_call(ctx, 0x0011ECE4u, procs, 0u);
+    /* not 0x0011CB60: the screen faders (in Pokémon X [0x005E9EFC], 0x0012A460) move on one stage per image drawn and call back
+       when done; run between the steps, the fades went 4 times as fast, the field's opening scene went another way
+       (its music not started again) and the sound thread's stream ended up adding a buffer still queued (a list closed
+       on itself, Pokémon X's 0x0018F634: a frozen game); only their colour drawn again, as the last step drew it */
+    if (ok) ok = oras_fades_again(ctx);
+    if (ok) ok = oras_call(ctx, 0x00122BE0u, 0u, 0u);
+    if (ok) ok = oras_call(ctx, 0x0012286Cu, ctx->r[0], 0u);
+    if (ok) ok = oras_call(ctx, 0x00122BE0u, 0u, 0u);
+    if (ok) ok = oras_call(ctx, 0x00122810u, ctx->r[0], 0u);
+    if (ok) ok = oras_call(ctx, 0x00142350u, 0u, 0u);
+    if (ok) {
+        ctx->vfp[0] = ctx->r[0] ? mem_read32(ctx, self + 0x10u) : 0u; /* s16 (1 or 0) * [this+0x10] */
+        ok = oras_call(ctx, 0x0011CE44u, g, 0u);
+    }
+    if (ok) ok = oras_call(ctx, 0x0011153Cu, g, 0u);
+    if (ok) ok = oras_call(ctx, 0x0010A850u, g, 0u); /* the list run and waited for (0x00131084 below) */
+    g_oras_draw = 0u, g_oras_between = 0u;
+    return ok && oras_show(ctx, g_oras_top, g_oras_bot);
+}
+
+/* the image's beginning in the main loop: first the images between the last step and this one */
+RECOMP_OVERRIDE(0x001117A4) {
+    if (g_oras_inside || ctx->r[14] != 0x0010E594u) {
+        CALL(RECOMP_ORIGINAL(0x001117A4));
+        return;
+    }
+    const uint32_t a0 = ctx->r[0], a1 = ctx->r[1], lr = ctx->r[14], sp = ctx->r[13], self = ctx->r[4];
+    ctx->r[12] = 50u; /* the engine on? */
+    SVC(0x001117A4u, 0xF0u);
+    const uint32_t enabled = ctx->r[12] ? ctx->r[0] : 0u;
+    if (enabled) {
+        ctx->r[0] = 2u; /* 2: one image per refresh of the display, each drawn by the game */
+        ctx->r[12] = 51u;
+        SVC(0x001117A4u, 0xF0u);
+        const uint32_t count = ctx->r[0] ? ctx->r[0] : 1u;
+        for (uint32_t sub = 0; sub + 1u < count; ++sub) {
+            if (!oras_image_between(ctx, self, sub, count)) return;
+            ctx->r[12] = 63u; /* the pace: when late, straight to the last */
+            SVC(0x001117A4u, 0xF0u);
+            if (ctx->r[2]) break;
+        }
+        ctx->r[0] = count - 1u, ctx->r[1] = count;
+        ctx->r[12] = 52u;
+        SVC(0x001117A4u, 0xF0u);
+        g_oras_draw = 1u, g_oras_last = 1u;
+    }
+    g_oras_fades = 0u; /* the fades this image draws, kept for the next step's images between */
+    ctx->r[0] = a0, ctx->r[1] = a1, ctx->r[14] = lr, ctx->r[13] = sp;
+    CALL(RECOMP_ORIGINAL(0x001117A4));
+}
+
+/* nngxRunCmdlist(): while the override draws, the list run and waited for here; the game's own image of the step
+ * then shown */
 RECOMP_OVERRIDE(0x00131084) {
-    const uint32_t caller_lr = ctx->r[14];
-    if (g_oras_reenter) {
+    if (g_oras_reenter || !(g_oras_between || g_oras_last)) {
         CALL(RECOMP_ORIGINAL(0x00131084));
         return;
     }
-
+    const uint32_t lr = ctx->r[14];
     const uint32_t g_nngx = mem_read32(ctx, 0x001310E0u);
     const uint32_t cur_cl = g_nngx ? mem_read32(ctx, g_nngx + 0x9Cu) : 0u;
-    const uint8_t is_running = g_nngx ? mem_read8(ctx, g_nngx + 0x11u) : 1u;
-    if (!cur_cl || is_running) {
-        CALL(RECOMP_ORIGINAL(0x00131084));
-        return;
-    }
-
-    const uint32_t saved_20 = mem_read32(ctx, cur_cl + 0x20u);
-    const uint32_t saved_24 = mem_read32(ctx, cur_cl + 0x24u);
-    const uint32_t saved_28 = mem_read32(ctx, cur_cl + 0x28u);
-    const uint32_t saved_30 = mem_read32(ctx, cur_cl + 0x30u);
-    const uint32_t saved_34 = mem_read32(ctx, cur_cl + 0x34u);
-    const uint8_t  saved_18 = mem_read8(ctx, g_nngx + 0x18u);
-
-    /* If no pending requests in command list, run original untouched */
-    if ((int32_t)saved_28 <= (int32_t)saved_20 && (int32_t)saved_20 <= (int32_t)saved_24) {
-        CALL(RECOMP_ORIGINAL(0x00131084));
-        return;
-    }
-
-    /* Query host: is high-FPS engine interpolation enabled? (also marks used_by_game!) */
-    ctx->r[12] = 50u;
-    SVC(0x00131084u, 0xF0u);
-    const uint32_t enabled = ctx->r[12] ? ctx->r[0] : 0u;
-
-    if (!enabled) {
-        ctx->r[14] = caller_lr;
-        CALL(RECOMP_ORIGINAL(0x00131084));
-        return;
-    }
-
-    /* Notify host that a 30 Hz game tick finished -> enable cmdlist_mode (r0=1) and get sub-frame count K */
-    ctx->r[0] = 3u; /* a replayed list, one image per refresh of the display: 4 or 5 a step at 144, not 5 always (150 a second made for 144 shown held the game 4 % slow and left gaps) */
-    ctx->r[12] = 51u;
-    SVC(0x00131084u, 0xF0u);
-    const uint32_t sub_count = ctx->r[0] ? ctx->r[0] : 1u;
-
-    /* Find exact Top/Bottom DisplayTransfer destination VAs in this command list */
-    const uint32_t gsp_base = oras_gsp_shared_base(ctx);
-    uint32_t top_dst = 0u, bot_dst = 0u;
-    oras_find_transfer_dsts(ctx, cur_cl, saved_20, &top_dst, &bot_dst);
-
-    /* Render intermediate sub-frames (0 .. K-2) by replaying the completed PICA200 command list */
-    for (uint32_t sub = 0; sub + 1u < sub_count; ++sub) {
-        ctx->r[0] = sub;
-        ctx->r[1] = sub_count;
-        ctx->r[12] = 52u;
-        SVC(0x00131084u, 0xF0u);
-
-        /* Reset nn::gx::CommandList cursors so nngxRunCmdlist replays the full frame */
-        mem_write32(ctx, cur_cl + 0x20u, saved_20);
-        mem_write32(ctx, cur_cl + 0x24u, saved_24);
-        mem_write32(ctx, cur_cl + 0x28u, saved_28);
-        mem_write32(ctx, cur_cl + 0x30u, saved_30);
-        mem_write32(ctx, cur_cl + 0x34u, saved_34);
-        mem_write8(ctx, g_nngx + 0x18u, saved_18);
-        mem_write8(ctx, g_nngx + 0x11u, 0u);
-        mem_write8(ctx, g_nngx + 0x12u, 0u);
-
-        g_oras_reenter = 1u;
-        int ok = oras_call_arm(ctx, 0x00131084u, 0x00131088u); /* nngxRunCmdlist() */
-        if (ok) ok = oras_call_arm(ctx, 0x00142624u, 0x00142628u); /* nngxWaitCmdlistDone() */
-        if (ok) ok = oras_call_arm(ctx, 0x00142538u, 0x0014253Cu); /* nngxStopCmdlist() */
-        g_oras_reenter = 0u;
-
-        /* End sub-frame & publish freshly rendered framebuffer immediately (Mailbox) */
-        ctx->r[12] = 53u;
-        SVC(0x00131084u, 0xF0u);
-        if (!ok) return;
-
-        oras_publish_dst(ctx, gsp_base, top_dst, bot_dst);
-        ctx->r[0] = 2u;
-        ctx->r[12] = 54u;
-        SVC(0x00131084u, 0xF0u);
-
-        /* Check time-budget guard without mid-tick sleep (nngxRunCmdlist runs post-VSync; sleeping crosses VBlank) */
-        ctx->r[12] = 63u;
-        SVC(0x00131084u, 0xF0u);
-        if (ctx->r[2]) break;
-    }
-
-    /* Final sub-frame (alpha = 1.0, is_last = 1): replay once more to capture curr_vsh_* and leave exact game state */
-    ctx->r[0] = sub_count - 1u;
-    ctx->r[1] = sub_count;
-    ctx->r[12] = 52u;
-    SVC(0x00131084u, 0xF0u);
-
-    mem_write32(ctx, cur_cl + 0x20u, saved_20);
-    mem_write32(ctx, cur_cl + 0x24u, saved_24);
-    mem_write32(ctx, cur_cl + 0x28u, saved_28);
-    mem_write32(ctx, cur_cl + 0x30u, saved_30);
-    mem_write32(ctx, cur_cl + 0x34u, saved_34);
-    mem_write8(ctx, g_nngx + 0x18u, saved_18);
-    mem_write8(ctx, g_nngx + 0x11u, 0u);
-    mem_write8(ctx, g_nngx + 0x12u, 0u);
-
+    g_oras_top = g_oras_bot = 0u;
+    if (cur_cl) oras_find_transfer_dsts(ctx, cur_cl, mem_read32(ctx, cur_cl + 0x20u), &g_oras_top, &g_oras_bot);
+    const uint32_t last = g_oras_last;
     g_oras_reenter = 1u;
     int ok = oras_call_arm(ctx, 0x00131084u, 0x00131088u); /* nngxRunCmdlist() */
+    const uint32_t result = ctx->r[0];
     if (ok) ok = oras_call_arm(ctx, 0x00142624u, 0x00142628u); /* nngxWaitCmdlistDone() */
     g_oras_reenter = 0u;
-
-    ctx->r[12] = 53u;
-    SVC(0x00131084u, 0xF0u);
     if (!ok) return;
+    if (last) {
+        g_oras_draw = 0u, g_oras_last = 0u;
+        if (!oras_show(ctx, g_oras_top, g_oras_bot)) return;
+    }
+    ctx->r[0] = result;
+    RETURN_TO(lr);
+}
 
-    oras_publish_dst(ctx, gsp_base, top_dst, bot_dst);
-    ctx->r[0] = 2u;
-    ctx->r[12] = 54u;
-    SVC(0x00131084u, 0xF0u);
+/* the matrices the game writes into its list (r0 the place, r1 the matrix, r2 the header): while an image of the
+ * step is drawn, the host writes each where the matrix read from that address is at the image's time */
+/* A name for a matrix the game computes on its stack just before sending it (where it lies there tells nothing): what
+   it is made from. Above the guest's addresses, so never one a matrix is sent from. */
+static uint32_t oras_stack_key(uint32_t a, uint32_t b) { return 0x80000000u | ((a ^ b * 0x9E3779B1u) & 0x7FFFFFFFu); }
 
-    RETURN_TO(caller_lr);
+RECOMP_OVERRIDE(0x0019B6E8) { /* 3x4, with its header */
+    if (g_oras_draw) {
+        uint32_t key = 0u;
+        if (ctx->r[14] == 0x0031A2ACu) /* f_00319CF0: a texture coordinate's matrix, its entry r6+0x16C+r5*0x58 */
+            key = oras_stack_key(ctx->r[6] + 0x16Cu + ctx->r[5] * 0x58u, 0u);
+        else if (ctx->r[14] == 0x002EC790u) /* f_002EC5EC: the model's matrix [r7+0x148] by the view at r8+0x8C */
+            key = oras_stack_key(ctx->r[7] + 0x148u, ctx->r[8]);
+        ctx->r[3] = key;
+        ctx->r[12] = key ? 77u : 71u;
+        SVC(0x0019B6E8u, 0xF0u);
+        if (ctx->r[12]) { RETURN_TO(ctx->r[14]); return; }
+    }
+    CALL(RECOMP_ORIGINAL(0x0019B6E8));
+}
+
+RECOMP_OVERRIDE(0x0019B6B0) { /* 3x4, no header (a bone's matrix) */
+    if (g_oras_draw) {
+        /* f_002EC5EC: the matrix at r7+0x178 by what 0x4B3F68 gives for r8 */
+        const uint32_t key = ctx->r[14] == 0x002EC7B8u ? oras_stack_key(ctx->r[7] + 0x178u, ctx->r[8]) : 0u;
+        ctx->r[3] = key;
+        ctx->r[12] = key ? 78u : 27u;
+        SVC(0x0019B6B0u, 0xF0u);
+        if (ctx->r[12]) { RETURN_TO(ctx->r[14]); return; }
+    }
+    CALL(RECOMP_ORIGINAL(0x0019B6B0));
+}
+
+RECOMP_OVERRIDE(0x0019B76C) { /* 4x4, with its header (a projection) */
+    if (g_oras_draw) {
+        ctx->r[12] = 22u;
+        SVC(0x0019B76Cu, 0xF0u);
+        if (ctx->r[12]) { RETURN_TO(ctx->r[14]); return; }
+    }
+    CALL(RECOMP_ORIGINAL(0x0019B76C));
 }
