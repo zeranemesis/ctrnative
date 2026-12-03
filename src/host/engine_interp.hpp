@@ -60,6 +60,9 @@ public:
   // the camera on every image but the step's last). Every matrix it sends is then placed by its own address.
   void set_camera_at_send(bool on) { camera_at_send_ = on; }
   void set_exact(bool on) { exact_ = on; }
+  // a step whose images the game draws itself: the lists are not paired by rank any more (left on by a replayed step
+  // before it, the pairing placed the matrices of the images drawn a second time, one step late)
+  void drawn_by_game() { cmdlist_mode_ = false; }
   bool exact() const { return exact_; }
   // How often the queued images are to be shown: the display's rate when they are one per refresh (exact),
   // else the count of images per step times the game's rate.

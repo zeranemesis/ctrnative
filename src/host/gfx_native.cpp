@@ -811,7 +811,7 @@ bool GfxNatives::call(Thread& thread, uint32_t which) {
   case kEngineTickStart:
     if (engine_interp_) {
       // Only explicit r0 == 1 enables cmdlist_mode; legacy overrides (SM3DL/MK7/NSMB2) leave r0 untouched.
-      if (r[0] == 2u) engine_interp_->set_camera_at_send(true), engine_interp_->set_exact(true);
+      if (r[0] == 2u) engine_interp_->set_camera_at_send(true), engine_interp_->set_exact(true), engine_interp_->drawn_by_game();
       // 3: a replayed command list (as 1) with one image per refresh of the display (New Super Mario Bros. 2
       // showed 180 images a second on a 144 Hz display)
       if (r[0] == 3u) engine_interp_->set_exact(true);

@@ -198,6 +198,7 @@ struct Guard {
   host::Memory* memory = nullptr;
   pn_engine* engine = nullptr;
   std::vector<uint16_t> count = std::vector<uint16_t>(kPages); // pending ranges over each linear page
+  std::vector<std::pair<uint32_t, uint32_t>> ranges;              // the pending ranges themselves (physical, size)
   uint64_t faults = 0;
 } g_guard;
 
@@ -225,7 +226,16 @@ bool guard_hit(uintptr_t at) {
   } engine_lock;
   if (!g_guard.count[page]) return false; // released meanwhile (the caller checks), or never guarded
   ++g_guard.faults;
-  pn_cpu_wrote(g_guard.engine, host::Memory::kFcram + (page << 12), 0x1000);
+  // a write past the end of every picture pending in the page, each begun in an earlier page, needs none of them
+  // (Dream Team's top screen ends at 0x144D1D90, its command lists start at 0x144D1D98, rewritten at each image:
+  // the whole picture was fetched from the GPU at each image). Any other write has the page's pictures written first
+  // (Mario Kart 7 reuses a picture's memory: narrowed to the bytes written, its heap was wiped again on 3 courses)
+  const uint32_t at_phys = host::Memory::kFcram + static_cast<uint32_t>(at - linear);
+  const uint32_t page_phys = host::Memory::kFcram + (page << 12);
+  bool past = true;
+  for (const auto& [a, n] : g_guard.ranges)
+    if (a < page_phys + 0x1000 && page_phys < a + n) past = past && a < page_phys && a + n <= at_phys;
+  if (!past) pn_cpu_wrote(g_guard.engine, page_phys, 0x1000);
   if (g_guard.count[page]) g_guard.count[page] = 0, guard_protect(page, false); // whatever is left: the game's now
   return true;
 }
@@ -233,6 +243,9 @@ bool guard_hit(uintptr_t at) {
 // picanative's pending ranges (physical), under the kernel's lock
 void guard_pending(void*, uint32_t address, uint32_t size, int pending) {
   if (address < host::Memory::kFcram || address >= host::Memory::kFcram + host::Memory::kFcramSize || !size) return;
+  if (pending) g_guard.ranges.emplace_back(address, size);
+  else if (const auto it = std::find(g_guard.ranges.begin(), g_guard.ranges.end(), std::make_pair(address, size)); it != g_guard.ranges.end())
+    g_guard.ranges.erase(it);
   const uint32_t first = (address - host::Memory::kFcram) >> 12;
   const uint32_t last = std::min((address - host::Memory::kFcram + size - 1) >> 12, g_guard.kPages - 1);
   uint32_t run = 0, run_pages = 0; // consecutive pages to change, in one call (a 384 KiB picture: 96 pages)
