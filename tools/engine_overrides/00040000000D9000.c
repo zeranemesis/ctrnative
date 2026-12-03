@@ -3,7 +3,9 @@
 
 /*
  * Mario & Luigi: Dream Team Bros. (EUR, 00040000000D9000) - the field draws every image itself (Super Mario 3D
- * Land's way); battles and the field's passages still replay the step's command list
+ * Land's way); the field's fade-out (0x001EEC64) too; the scenes' first steps (loading, 1 to 3 steps) still replay the
+ * step's command list; the battle steps of the game's other course ([this+0x25000]+0x63, never met in the intro) keep
+ * the game's own run
  *
  * AlphaDream's loop, 30 steps a second (the game waits for two refreshes a step). Title, intro and the field: the
  * step's list run (nngxRunCmdlist 0x0010C868 called at 0x001F2048 by f_001F2010(fw), not waited for; fw+0x34/+0x38 the
@@ -646,3 +648,138 @@ RECOMP_OVERRIDE(0x002E843C) {
     ctx->r[13] = sp;
     RETURN_TO(MLDT_BATTLE_DRAWN); /* the step goes on after the scene's writing */
 }
+
+/* The field's fade-out state function f_001EEC64(fw) (what runs at the end of a scene, before the next one loads): fw+0x154 counts
+ * the fade, then the two worlds (fw+0xBC, fw+0xC0) are written, each by its vt+0x38 if its vt+0x3C says so, into the list
+ * f_001F2010 bound and emptied (the writers 0x005AC3BC, 0x005AA760; no camera, no fw+0xC4 part as the steady step has).
+ * Then, if the fade is over (fw+0x154 < 0 and fw+0x14C == 0), the scene is changed. Here the function runs as the game
+ * has it, and at the first writer call of a step that is not the last one the images of the step are drawn there instead
+ * (each: the list emptied, both worlds written again, run, waited for and shown as the steady step's), the writers called
+ * after that doing nothing. The last step of the fade (the scene change follows) keeps the game's own writing and run. */
+enum { MLDT_FADE = 0x001EEC64u, MLDT_WRITE_A = 0x005AC3BCu, MLDT_WRITE_B = 0x005AA760u };
+static uint32_t g_mldt_fade = 0u;      /* fw of the fade step under way, 0 none */
+static uint32_t g_mldt_fade_done = 0u; /* the images of this step are drawn: the writers do nothing */
+static uint32_t g_mldt_fade_open = 0u; /* the host's calc bracket is open (the update part) */
+static uint32_t g_mldt_multi = 0u;     /* the images are being drawn: the writers are the game's */
+
+static void mldt_fade_images(Context *ctx, uint32_t fw, int *res) {
+    *res = 0;
+    const uint32_t cur = mem_read8(ctx, fw + 0x3Cu);
+    const uint32_t list = mem_read32(ctx, fw + 0x34u + ((cur ^ 1u) << 2));
+    ctx->r[0] = 0u, ctx->r[1] = 0u, ctx->r[2] = 0u;
+    ctx->r[12] = 72u; /* the update is done (nothing of it in a list) */
+    SVC(0x001EEC64u, 0xF0u);
+    g_mldt_fade_open = 0u;
+    /* the list the game ran at the step's start (a step that was not this override's): waited for */
+    if (!mldt_call(ctx, MLDT_BIND, mem_read32(ctx, fw + 0x34u + (cur << 2)))) return;
+    if (!mldt_call_arm(ctx, MLDT_WAIT)) return;
+    if (!mldt_call(ctx, MLDT_BIND, list)) return;
+    const uint8_t byte_18 = mem_read8(ctx, MLDT_G_NNGX + 0x18u);
+    ctx->r[0] = 2u;
+    ctx->r[12] = 51u;
+    SVC(0x001EEC64u, 0xF0u);
+    const uint32_t sub_count = ctx->r[0] ? ctx->r[0] : 1u;
+    ctx->r[12] = 75u;
+    SVC(0x001EEC64u, 0xF0u);
+    g_mldt_multi = 1u;
+    for (uint32_t sub = 0; sub < sub_count; ++sub) {
+        ctx->r[0] = sub;
+        ctx->r[1] = sub_count;
+        ctx->r[12] = 52u;
+        SVC(0x001EEC64u, 0xF0u);
+        const uint32_t is_last = ctx->r[1];
+        int ok = 1;
+        if (sub) ok = mldt_call(ctx, MLDT_BIND, list) && mldt_call_arm(ctx, MLDT_CLEAR);
+        g_mldt_draw = 1u;
+        for (uint32_t k = 0; ok && k < 2u; ++k) {
+            const uint32_t w = mem_read32(ctx, fw + 0xBCu + 4u * k), vt = mem_read32(ctx, w);
+            if (!mldt_call(ctx, mem_read32(ctx, vt + 0x3Cu), w)) ok = 0;
+            else if (ctx->r[0]) ok = mldt_call(ctx, mem_read32(ctx, vt + 0x38u), w);
+        }
+        g_mldt_draw = 0u;
+        if (ok) ok = mldt_call(ctx, MLDT_BIND, list) && mldt_call_arm(ctx, MLDT_FLUSH) && mldt_image_shown(ctx, 0x01u, is_last, byte_18);
+        ctx->r[12] = 53u;
+        SVC(0x001EEC64u, 0xF0u);
+        if (!ok) {
+            g_mldt_multi = 0u;
+            return;
+        }
+        ctx->r[0] = 5u;
+        ctx->r[12] = 54u;
+        SVC(0x001EEC64u, 0xF0u);
+        if (!is_last) {
+            ctx->r[12] = 63u;
+            SVC(0x001EEC64u, 0xF0u);
+            if (ctx->r[2] && sub + 1u < sub_count - 1u) sub = sub_count - 2u;
+        }
+    }
+    g_mldt_multi = 0u;
+    g_mldt_ran = mem_read32(ctx, MLDT_G_NNGX + 0x9Cu);
+    *res = 1;
+}
+
+RECOMP_OVERRIDE(0x001EEC64) {
+    const uint32_t fw = ctx->r[0];
+    const uint32_t a0 = ctx->r[0], a1 = ctx->r[1], a2 = ctx->r[2], a3 = ctx->r[3], a12 = ctx->r[12];
+    if (g_mldt_fade) {
+        CALL(RECOMP_ORIGINAL(0x001EEC64));
+        return;
+    }
+    ctx->r[12] = 50u;
+    SVC(0x001EEC64u, 0xF0u);
+    const uint32_t enabled = ctx->r[12] ? ctx->r[0] : 0u;
+    ctx->r[0] = a0, ctx->r[1] = a1, ctx->r[2] = a2, ctx->r[3] = a3, ctx->r[12] = a12; /* the natives return in r0-r3 */
+    if (enabled && mem_read8(ctx, fw + 0x3Eu) && !mem_read8(ctx, fw + 0x3Du) && mem_read8(ctx, fw + 0x3Cu) <= 1u) {
+        g_mldt_fade = fw, g_mldt_fade_done = 0u;
+        ctx->r[0] = 1u;
+        ctx->r[12] = 72u;
+        SVC(0x001EEC64u, 0xF0u);
+        g_mldt_fade_open = 1u;
+        ctx->r[0] = fw, ctx->r[1] = a1, ctx->r[2] = a2, ctx->r[3] = a3, ctx->r[12] = a12;
+    }
+    CALL(RECOMP_ORIGINAL(0x001EEC64));
+    if (g_mldt_fade) {
+        if (g_mldt_fade_open) { /* no writer ran: the bracket closed all the same */
+            ctx->r[0] = 0u, ctx->r[1] = 0u, ctx->r[2] = 0u;
+            ctx->r[12] = 72u;
+            SVC(0x001EEC64u, 0xF0u);
+            g_mldt_fade_open = 0u;
+        }
+        g_mldt_fade = 0u, g_mldt_fade_done = 0u;
+    }
+}
+
+static void mldt_fade_write(Context *ctx, uint32_t original) {
+    const uint32_t fw = g_mldt_fade, world = ctx->r[0];
+    if (!fw || g_mldt_multi || g_mldt_draw || (world != mem_read32(ctx, fw + 0xBCu) && world != mem_read32(ctx, fw + 0xC0u))) {
+        if (original == MLDT_WRITE_A) CALL(RECOMP_ORIGINAL(0x005AC3BC));
+        else CALL(RECOMP_ORIGINAL(0x005AA760));
+        return;
+    }
+    const uint32_t a1 = ctx->r[1], a2 = ctx->r[2], a3 = ctx->r[3], saved_lr = ctx->r[14], saved_sp = ctx->r[13];
+    uint32_t keep[8];
+    for (uint32_t w = 0; w < 8u; ++w) keep[w] = ctx->r[4 + w];
+    const int last = (int32_t)mem_read32(ctx, fw + 0x154u) < 0 && !mem_read8(ctx, fw + 0x14Cu);
+    if (g_mldt_fade_done) RETURN_TO(saved_lr);
+    if (!last) {
+        int ok = 0;
+        mldt_fade_images(ctx, fw, &ok);
+        for (uint32_t w = 0; w < 8u; ++w) ctx->r[4 + w] = keep[w];
+        ctx->r[13] = saved_sp;
+        if (!ok) return;
+        g_mldt_fade_done = 1u;
+        RETURN_TO(saved_lr);
+    }
+    if (g_mldt_fade_open) { /* the scene change follows: the game's own writing and run */
+        ctx->r[0] = 0u, ctx->r[1] = 0u, ctx->r[2] = 0u;
+        ctx->r[12] = 72u;
+        SVC(0x001EEC64u, 0xF0u);
+        g_mldt_fade_open = 0u;
+    }
+    ctx->r[0] = world, ctx->r[1] = a1, ctx->r[2] = a2, ctx->r[3] = a3, ctx->r[14] = saved_lr;
+    if (original == MLDT_WRITE_A) CALL(RECOMP_ORIGINAL(0x005AC3BC));
+    else CALL(RECOMP_ORIGINAL(0x005AA760));
+}
+
+RECOMP_OVERRIDE(0x005AC3BC) { mldt_fade_write(ctx, MLDT_WRITE_A); }
+RECOMP_OVERRIDE(0x005AA760) { mldt_fade_write(ctx, MLDT_WRITE_B); }
