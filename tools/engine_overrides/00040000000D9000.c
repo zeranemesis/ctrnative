@@ -1,7 +1,9 @@
 #include "overrides.h"
+#include <string.h>
 
 /*
- * Mario & Luigi: Dream Team Bros. (EUR, 00040000000D9000) - engine mode: the step's command list replayed
+ * Mario & Luigi: Dream Team Bros. (EUR, 00040000000D9000) - the field draws every image itself (Super Mario 3D
+ * Land's way); battles and the field's passages still replay the step's command list
  *
  * AlphaDream's loop, 30 steps a second (the game waits for two refreshes a step). Title, intro and the field: the
  * step's list run (nngxRunCmdlist 0x0010C868 called at 0x001F2048 by f_001F2010(fw), not waited for; fw+0x34/+0x38 the
@@ -18,15 +20,34 @@
  * handed to the host's queue. The step's last image is the game's own list. In battle the show's flags are those the
  * last battle step used (noted at 0x0052970C; none yet: the game's own run) and the screens shown those the step before
  * changed too (manager +0x197): the step's own are only known once its next list is made. nngx: its state 0x00701750.
+ *
+ * The field's steady step (the frame function f_001F1440's state function 0x001F3718, which calls fw's vt+0xD4,
+ * f_001F31EC, or 0x001F31E8 that falls into it) is one function: the step's update and the scene made ready (camera,
+ * what is seen, its order) up to the return of f_002D4468 at 0x001F35C4, nothing of which goes into a list, then the
+ * scene written (both worlds' vt+0x38, fw+0xBC and fw+0xC0, and fw+0xC4's vt+0x1C, into the list f_001F2010 bound and
+ * emptied, fw+0x34[cur ^ 1], a world's commands in a third list called from it), run by the game one step later.
+ * Here the first part runs once (the game's own function, made to return after f_002D4468 through the next
+ * function's pop {r4-r8, pc} at 0x001F3770), then for each image shown the game's own writing (the function entered
+ * at 0x001F35C4) into the emptied list, which is run, waited for and shown as the replay does, the host placing each
+ * matrix the game sends (by the address the game reads it from, the four writers below) where it is at the image's
+ * time: the step's picture is shown in the step itself, one step sooner than the game's own course does. The next
+ * step's f_001F2010 finds the list already run. Before (bench-ref/00040000000D9000.c.avant-redessin):
+ * the field's finished list replayed too, its matrices paired by rank.
  */
 
 enum {
     MLDT_G_NNGX = 0x00701750u, MLDT_RUN = 0x0010C868u, MLDT_SENTINEL = 0x0010C86Cu, MLDT_WAIT = 0x0010C984u,
-    MLDT_SHOW = 0x00485C98u, MLDT_MGR = 0x006EA820u
+    MLDT_SHOW = 0x00485C98u, MLDT_MGR = 0x006EA820u, MLDT_BIND = 0x0010AEA0u, MLDT_FLUSH = 0x006128DCu,
+    MLDT_CLEAR = 0x00612720u, MLDT_STEADY = 0x001F3718u, MLDT_STEP = 0x001F31ECu, MLDT_DRAW = 0x001F35C4u,
+    MLDT_POP = 0x001F3770u, MLDT_REQS = 64, MLDT_REQ_WORDS = 7
 };
 
 static uint32_t g_mldt_reenter = 0u;
 static uint32_t g_mldt_battle_flags = 0u; /* the last battle show's flags | 0x100, 0 none seen */
+static uint32_t g_mldt_part = 0u; /* the field's step function is to return before it writes the scene */
+static uint32_t g_mldt_draw = 0u; /* the override's own draw is under way: the matrices sent are the host's to place */
+static uint32_t g_mldt_world = 0u; /* where the world matrix last set was read from, 0 when from the stack */
+static uint32_t g_mldt_ran = 0u;  /* the list the field's last step ran itself (nngx's object), 0 none */
 
 static inline int mldt_call_arm(Context *ctx, uint32_t entry) {
     ctx->r[14] = MLDT_SENTINEL;
@@ -52,6 +73,44 @@ static inline int mldt_call_arm(Context *ctx, uint32_t entry) {
     }
 }
 
+/* The list's requests (28 bytes each: kind, then for a transfer, kind 3, source, destination, sizes in and out):
+ * the top screen's first transfer, the right eye's (its second, to another picture), the bottom screen's (320 wide
+ * out). Left out as in Mario Tennis Open: the bottom screen's after the top screen's last transfer at every image
+ * but the step's last (60 pictures a second at most there, the host shows the last bottom picture made), the
+ * right eye's at every image while the 3D slider is at 0. Nothing is left out when the list is not laid out so. */
+typedef struct { uint32_t bot_from, bot_to, right_from, right_to; } MldtCut;
+
+static MldtCut mldt_cut(Context *ctx, const uint32_t *reqs, uint32_t count) {
+    MldtCut cut = {0u, 0u, 0u, 0u};
+    int32_t top[2] = {-1, -1};
+    uint32_t tops = 0u;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t *r = reqs + i * MLDT_REQ_WORDS;
+        if ((r[0] & 0xFFu) != 3u) continue;
+        if ((r[4] >> 16) == 0x0140u) { /* the bottom screen's */
+            if (tops) cut.bot_from = (uint32_t)top[tops > 1u] + 1u, cut.bot_to = i + 1u;
+            if (tops == 2u && !mem_read32(ctx, 0x1FF81080u) && reqs[top[0] * MLDT_REQ_WORDS + 2] != reqs[top[1] * MLDT_REQ_WORDS + 2] &&
+                reqs[top[0] * MLDT_REQ_WORDS + 4] == reqs[top[1] * MLDT_REQ_WORDS + 4])
+                cut.right_from = (uint32_t)top[0] + 1u, cut.right_to = (uint32_t)top[1] + 1u;
+            break;
+        }
+        if (tops == 2u) break; /* not the layout known */
+        top[tops++] = (int32_t)i;
+    }
+    return cut;
+}
+
+static inline int mldt_call(Context *ctx, uint32_t entry, uint32_t a0) {
+    ctx->r[0] = a0;
+    return mldt_call_arm(ctx, entry);
+}
+
+/* the field's steady step is the frame's state function */
+static inline int mldt_steady(Context *ctx, uint32_t fw) {
+    const uint32_t step = mem_read32(ctx, mem_read32(ctx, fw) + 0xD4u);
+    return mem_read32(ctx, fw + 0x44u) == MLDT_STEADY && (step == MLDT_STEP || step == MLDT_STEP - 4u);
+}
+
 /* nngxRunCmdlist() */
 RECOMP_OVERRIDE(0x0010C868) {
     const uint32_t saved_lr = ctx->r[14];
@@ -71,10 +130,19 @@ RECOMP_OVERRIDE(0x0010C868) {
     const uint32_t enabled = ctx->r[12] ? ctx->r[0] : 0u;
 
     const uint32_t cur_cl = mem_read32(ctx, MLDT_G_NNGX + 0x9Cu);
+    const uint32_t ran = g_mldt_ran;
+    g_mldt_ran = 0u;
+    if (field && enabled) {
+        if (ran && ran == cur_cl) RETURN_TO(saved_lr); /* the step before ran and showed it, image by image */
+        if (mldt_steady(ctx, ctx->r[4])) { /* this step draws its own images: the game's plain run */
+            ctx->r[14] = saved_lr;
+            CALL(RECOMP_ORIGINAL(0x0010C868));
+            return;
+        }
+    }
     const uint32_t saved_20 = cur_cl ? mem_read32(ctx, cur_cl + 0x20u) : 0u;
     const uint32_t saved_24 = cur_cl ? mem_read32(ctx, cur_cl + 0x24u) : 0u;
     const uint32_t saved_28 = cur_cl ? mem_read32(ctx, cur_cl + 0x28u) : 0u;
-    enum { MLDT_REQS = 64, MLDT_REQ_WORDS = 7 };
     const uint32_t req_arr = cur_cl ? mem_read32(ctx, cur_cl + 0x18u) : 0u;
     if (!enabled || !cur_cl || !req_arr || mem_read8(ctx, MLDT_G_NNGX + 0x11u) || saved_20 > MLDT_REQS ||
         saved_24 || saved_28 || !saved_20) {
@@ -83,28 +151,10 @@ RECOMP_OVERRIDE(0x0010C868) {
         return;
     }
 
-    /* The list's requests (28 bytes each: kind, then for a transfer, kind 3, source, destination, sizes in and out):
-     * the top screen's first transfer, the right eye's (its second, to another picture), the bottom screen's (320 wide
-     * out). Left out as in Mario Tennis Open: the bottom screen's after the top screen's last transfer at every image
-     * but the step's last (60 pictures a second at most there, the host shows the last bottom picture made), the
-     * right eye's at every image while the 3D slider is at 0. Nothing is left out when the list is not laid out so. */
     uint32_t reqs[MLDT_REQS * MLDT_REQ_WORDS];
     for (uint32_t i = 0; i < saved_20 * MLDT_REQ_WORDS; ++i) reqs[i] = mem_read32(ctx, req_arr + i * 4u);
-    int32_t top[2] = {-1, -1};
-    uint32_t tops = 0u, bot_from = 0u, bot_to = 0u, right_from = 0u, right_to = 0u;
-    for (uint32_t i = 0; i < saved_20; ++i) {
-        const uint32_t *r = reqs + i * MLDT_REQ_WORDS;
-        if ((r[0] & 0xFFu) != 3u) continue;
-        if ((r[4] >> 16) == 0x0140u) { /* the bottom screen's */
-            if (tops) bot_from = (uint32_t)top[tops > 1u] + 1u, bot_to = i + 1u;
-            if (tops == 2u && !mem_read32(ctx, 0x1FF81080u) && reqs[top[0] * MLDT_REQ_WORDS + 2] != reqs[top[1] * MLDT_REQ_WORDS + 2] &&
-                reqs[top[0] * MLDT_REQ_WORDS + 4] == reqs[top[1] * MLDT_REQ_WORDS + 4])
-                right_from = (uint32_t)top[0] + 1u, right_to = (uint32_t)top[1] + 1u;
-            break;
-        }
-        if (tops == 2u) break; /* not the layout known */
-        top[tops++] = (int32_t)i;
-    }
+    const MldtCut cut = mldt_cut(ctx, reqs, saved_20);
+    const uint32_t bot_from = cut.bot_from, bot_to = cut.bot_to, right_from = cut.right_from, right_to = cut.right_to;
 
     const uint32_t saved_30 = mem_read32(ctx, cur_cl + 0x30u);
     const uint32_t saved_34 = mem_read32(ctx, cur_cl + 0x34u);
@@ -188,4 +238,235 @@ RECOMP_OVERRIDE(0x0010C868) {
 RECOMP_OVERRIDE(0x00485C98) {
     if (ctx->r[14] == 0x00529710u) g_mldt_battle_flags = (ctx->r[1] & 0xFFu) | 0x100u;
     CALL(RECOMP_ORIGINAL(0x00485C98));
+}
+
+/* One image of the field: the list bound (just drawn and closed) run without the requests an image between two steps
+ * has no use for, waited for and its pictures shown by f_00485C98, the manager's indexes and nngx's bindings put back
+ * (the game's own f_00485F8C after the step shows the same buffers), as the replay above does. */
+static int mldt_image_shown(Context *ctx, uint32_t flags, uint32_t is_last, uint8_t byte_18) {
+    const uint32_t cl = mem_read32(ctx, MLDT_G_NNGX + 0x9Cu);
+    const uint32_t count = cl ? mem_read32(ctx, cl + 0x20u) : 0u, req_arr = cl ? mem_read32(ctx, cl + 0x18u) : 0u;
+    if (count && count <= MLDT_REQS && req_arr) {
+        uint32_t reqs[MLDT_REQS * MLDT_REQ_WORDS], n = 0u;
+        for (uint32_t i = 0; i < count * MLDT_REQ_WORDS; ++i) reqs[i] = mem_read32(ctx, req_arr + i * 4u);
+        const MldtCut cut = mldt_cut(ctx, reqs, count);
+        for (uint32_t i = 0; i < count; ++i) {
+            /* memory fills (kind 2) kept: a buffer cleared there for the next picture */
+            if (!is_last && i >= cut.bot_from && i < cut.bot_to && (reqs[i * MLDT_REQ_WORDS] & 0xFFu) != 2u) continue;
+            if (i >= cut.right_from && i < cut.right_to) continue;
+            for (uint32_t w = 0; w < MLDT_REQ_WORDS; ++w)
+                mem_write32(ctx, req_arr + (n * MLDT_REQ_WORDS + w) * 4u, reqs[i * MLDT_REQ_WORDS + w]);
+            ++n;
+        }
+        mem_write32(ctx, cl + 0x20u, n);
+    }
+    uint32_t mgr[0x58u / 4u], bound[4];
+    for (uint32_t w = 0; w < 0x58u / 4u; ++w) mgr[w] = mem_read32(ctx, MLDT_MGR + 0x14Cu + w * 4u);
+    for (uint32_t w = 0; w < 4u; ++w) bound[w] = mem_read32(ctx, MLDT_G_NNGX + 0x124u + w * 4u);
+    mem_write8(ctx, MLDT_G_NNGX + 0x18u, byte_18);
+    mem_write8(ctx, MLDT_G_NNGX + 0x11u, 0u);
+    mem_write8(ctx, MLDT_G_NNGX + 0x12u, 0u);
+    g_mldt_reenter = 1u;
+    int ok = mldt_call_arm(ctx, MLDT_RUN);
+    if (ok) ok = mldt_call_arm(ctx, MLDT_WAIT);
+    g_mldt_reenter = 0u;
+    if (!ok) return 0;
+    ctx->r[1] = flags;
+    if (!mldt_call(ctx, MLDT_SHOW, MLDT_MGR)) return 0;
+    for (uint32_t w = 0; w < 0x58u / 4u; ++w) mem_write32(ctx, MLDT_MGR + 0x14Cu + w * 4u, mgr[w]);
+    for (uint32_t w = 0; w < 4u; ++w) mem_write32(ctx, MLDT_G_NNGX + 0x124u + w * 4u, bound[w]);
+    return 1;
+}
+
+/* The field's steady step, f_001F31EC(fw): see the top of the file. */
+static void mldt_step(Context *ctx) {
+    const uint32_t fw = ctx->r[0], saved_lr = ctx->r[14], saved_sp = ctx->r[13];
+    if (g_mldt_part) { /* the update asked for below */
+        CALL(RECOMP_ORIGINAL(0x001F31EC));
+        return;
+    }
+    ctx->r[12] = 50u; /* engine mode on? (marks it used by the game) */
+    SVC(0x001F31ECu, 0xF0u);
+    const uint32_t enabled = ctx->r[12] ? ctx->r[0] : 0u;
+    const uint32_t cur = mem_read8(ctx, fw + 0x3Cu);
+    /* the mode off, or the frame not on its two lists (fw+0x3E), or its first one (fw+0x3D): the game's own step */
+    if (!enabled || !mem_read8(ctx, fw + 0x3Eu) || mem_read8(ctx, fw + 0x3Du) || cur > 1u) {
+        ctx->r[0] = fw;
+        ctx->r[14] = saved_lr;
+        CALL(RECOMP_ORIGINAL(0x001F31EC));
+        return;
+    }
+    uint32_t keep[8]; /* r4-r11 of the caller, as they came */
+    for (uint32_t w = 0; w < 8u; ++w) keep[w] = ctx->r[4 + w];
+    const uint32_t list = mem_read32(ctx, fw + 0x34u + ((cur ^ 1u) << 2)); /* the one drawn into */
+    /* f_00485C98's flags: the frame's own are 0x11, whose 0x10 shows the picture of the list drawn one step before
+     * (each screen's other buffer); without it, the buffers the list just run drew into */
+    const uint32_t flags = 0x01u;
+
+    ctx->r[0] = 1u;
+    ctx->r[12] = 72u; /* the game's step, from here */
+    SVC(0x001F31ECu, 0xF0u);
+    g_mldt_part = 1u;
+    int ok = mldt_call(ctx, MLDT_STEP, fw); /* comes back through this override, then returns from 0x001F35C4 */
+    g_mldt_part = 0u;
+    if (!ok) return;
+    ctx->r[0] = 0u, ctx->r[1] = 0u, ctx->r[2] = 0u;
+    ctx->r[12] = 72u; /* to here (nothing of it goes into a list) */
+    SVC(0x001F31ECu, 0xF0u);
+
+    /* the list the game ran at the step's start (a step that was not this override's): waited for, as the frame does
+     * later (f_0010C8E0) */
+    if (!mldt_call(ctx, MLDT_BIND, mem_read32(ctx, fw + 0x34u + (cur << 2)))) return;
+    if (!mldt_call_arm(ctx, MLDT_WAIT)) return;
+    if (!mldt_call(ctx, MLDT_BIND, list)) return;
+    const uint8_t byte_18 = mem_read8(ctx, MLDT_G_NNGX + 0x18u);
+
+    ctx->r[0] = 2u; /* 2: one image per refresh of the display, each matrix placed as it is sent */
+    ctx->r[12] = 51u; /* the step is done: how many images for it */
+    SVC(0x001F31ECu, 0xF0u);
+    const uint32_t sub_count = ctx->r[0] ? ctx->r[0] : 1u;
+    ctx->r[12] = 75u; /* the bottom screen shown is the last one made */
+    SVC(0x001F31ECu, 0xF0u);
+
+    for (uint32_t sub = 0; sub < sub_count; ++sub) {
+        ctx->r[0] = sub;
+        ctx->r[1] = sub_count;
+        ctx->r[12] = 52u;
+        SVC(0x001F31ECu, 0xF0u);
+        const uint32_t is_last = ctx->r[1];
+
+        ok = 1;
+        if (sub) ok = mldt_call(ctx, MLDT_BIND, list) && mldt_call_arm(ctx, MLDT_CLEAR); /* f_001F2010 emptied the first */
+        if (ok) { /* the scene written: the function's frame as its push {r4-r8, lr} leaves it, r4 = fw */
+            ctx->r[13] = saved_sp - 24u;
+            for (uint32_t w = 0; w < 5u; ++w) mem_write32(ctx, ctx->r[13] + w * 4u, keep[w]);
+            mem_write32(ctx, ctx->r[13] + 20u, MLDT_SENTINEL);
+            ctx->r[4] = fw;
+            g_mldt_draw = 1u;
+            ok = mldt_call_arm(ctx, MLDT_DRAW);
+            g_mldt_draw = 0u;
+        }
+        if (ok) ok = mldt_call(ctx, MLDT_BIND, list) && mldt_call_arm(ctx, MLDT_FLUSH) && mldt_image_shown(ctx, flags, is_last, byte_18);
+        ctx->r[12] = 53u; /* subframe_end */
+        SVC(0x001F31ECu, 0xF0u);
+        if (!ok) return;
+
+        ctx->r[0] = 5u; /* 5: the image just shown, into the host's queue, shown from there at the display's own pace */
+        ctx->r[12] = 54u;
+        SVC(0x001F31ECu, 0xF0u);
+
+        if (!is_last) { /* straight to the last image when late */
+            ctx->r[12] = 63u;
+            SVC(0x001F31ECu, 0xF0u);
+            if (ctx->r[2] && sub + 1u < sub_count - 1u) sub = sub_count - 2u;
+        }
+    }
+    g_mldt_ran = mem_read32(ctx, MLDT_G_NNGX + 0x9Cu); /* the next step's f_001F2010 is not to run it again */
+    for (uint32_t w = 0; w < 8u; ++w) ctx->r[4 + w] = keep[w];
+    ctx->r[13] = saved_sp;
+    RETURN_TO(saved_lr);
+}
+
+RECOMP_OVERRIDE(0x001F31EC) { mldt_step(ctx); }
+RECOMP_OVERRIDE(0x001F31E8) { mldt_step(ctx); }
+
+/* the last call of f_001F31EC before it writes the scene: for the override's own run, it returns to a
+ * pop {r4-r8, pc} (f_001F31EC's frame is those six words), so the function ends there */
+RECOMP_OVERRIDE(0x002D4468) {
+    if (g_mldt_part && ctx->r[14] == MLDT_DRAW) ctx->r[14] = MLDT_POP;
+    CALL(RECOMP_ORIGINAL(0x002D4468));
+}
+
+/* A 3x4 matrix written into a list after its index (r0 = the place, r1 = the matrix, r2 = the header word; the game
+ * has the function twice): while the override draws, the host writes it where the matrix read from that address is
+ * at the image's time. (Sent from a copy on the stack, and so left as they are: the textures' at 0x004CA0B8.) */
+RECOMP_OVERRIDE(0x0014285C) {
+    if (g_mldt_draw) {
+        ctx->r[12] = 71u;
+        SVC(0x0014285Cu, 0xF0u);
+        if (ctx->r[12]) RETURN_TO(ctx->r[14]);
+    }
+    CALL(RECOMP_ORIGINAL(0x0014285C));
+}
+
+/* The same without a header: the bones of a skinned model after its first (0x004A91F4), each read from the model's
+ * own array (native 27, which moves r1 past the matrix as the function does) */
+RECOMP_OVERRIDE(0x00142824) {
+    if (g_mldt_draw) {
+        ctx->r[12] = 27u;
+        SVC(0x00142824u, 0xF0u);
+        if (ctx->r[12]) RETURN_TO(ctx->r[14]);
+    }
+    CALL(RECOMP_ORIGINAL(0x00142824));
+}
+
+/* The graphics state's world matrix (state+0x13748) is sent from that one place for every object (at 0x00111748,
+ * when it changed): it is followed by the name of where f_004A230C below read it from (native 77). Those places are
+ * the entries of a draw list (0x8C bytes each, set at 0x0032F4C8), and the game gives an entry another object's path
+ * now and then (the castle's confetti: every 7 steps each entry takes over another's place and keeps its own
+ * colour): a place more than 32 units from the entry's last one is a jump, not a move, and the entry's name changes
+ * with it (its low bit), so nothing is drawn between the two places. */
+static uint32_t mldt_world_name(Context *ctx, uint32_t src) {
+    enum { NAMES = 512 };
+    static struct { uint32_t from; float at[3]; } seen[NAMES];
+    const uint32_t from = g_mldt_world & ~1u;
+    if (!from) return 0u;
+    float at[3];
+    for (uint32_t i = 0; i < 3u; ++i) {
+        const uint32_t bits = mem_read32(ctx, src + 12u + 16u * i);
+        memcpy(&at[i], &bits, 4);
+    }
+    uint32_t i = (from >> 2) % NAMES, tries = 0u;
+    while (seen[i].from && (seen[i].from & ~1u) != from && ++tries < 16u) i = (i + 1u) % NAMES;
+    if ((seen[i].from & ~1u) != from) seen[i].from = from; /* a new one (or the 16 places after its own all taken) */
+    else
+        for (uint32_t k = 0; k < 3u; ++k) {
+            const float d = at[k] - seen[i].at[k];
+            if (!(d < 32.f && d > -32.f)) {
+                seen[i].from ^= 1u;
+                break;
+            }
+        }
+    memcpy(seen[i].at, at, sizeof at);
+    return seen[i].from | 2u; /* never 0 */
+}
+
+RECOMP_OVERRIDE(0x001273B4) {
+    if (g_mldt_draw) {
+        const uint32_t world = ctx->r[14] == 0x0011174Cu;
+        const uint32_t name = world ? mldt_world_name(ctx, ctx->r[1]) : 0u;
+        if (!world || name) { /* a world matrix set from the stack goes as it is */
+            ctx->r[3] = name;
+            ctx->r[12] = world ? 77u : 71u;
+            SVC(0x001273B4u, 0xF0u);
+            if (ctx->r[12]) RETURN_TO(ctx->r[14]);
+        }
+    }
+    CALL(RECOMP_ORIGINAL(0x001273B4));
+}
+
+/* f_004A230C(state, matrix): the world matrix set */
+RECOMP_OVERRIDE(0x004A230C) {
+    const uint32_t src = ctx->r[1], sp = ctx->r[13];
+    g_mldt_world = src >= sp && src - sp < 0x20000u ? 0u : src;
+    CALL(RECOMP_ORIGINAL(0x004A230C));
+}
+
+/* the same for a 4x4 matrix (the projections) */
+RECOMP_OVERRIDE(0x001428E0) {
+    if (g_mldt_draw) {
+        ctx->r[12] = 22u;
+        SVC(0x001428E0u, 0xF0u);
+        if (ctx->r[12]) RETURN_TO(ctx->r[14]);
+    }
+    CALL(RECOMP_ORIGINAL(0x001428E0));
+}
+
+RECOMP_OVERRIDE(0x001273F0) {
+    if (g_mldt_draw) {
+        ctx->r[12] = 22u;
+        SVC(0x001273F0u, 0xF0u);
+        if (ctx->r[12]) RETURN_TO(ctx->r[14]);
+    }
+    CALL(RECOMP_ORIGINAL(0x001273F0));
 }
