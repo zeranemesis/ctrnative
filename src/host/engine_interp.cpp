@@ -275,7 +275,11 @@ uint32_t EngineInterp::tick_start(bool cmdlist_mode) {
       const int64_t period_ns = refresh_period_ns_.load(std::memory_order_relaxed);
       const double refresh_s = period_ns > 0 ? static_cast<double>(period_ns) * 1e-9 : 1.0 / 59.834;
       const int q = static_cast<int>(dt / refresh_s + 0.5), now_q = static_cast<int>(60.0 / native_tick_hz_ + 0.5);
-      const double last_ms = images_noted_ ? image_shown_[images_noted_ - 1] : 0.0;
+      // the step's work over: its last image shown, or sooner the game's word that it waits for the refresh (native 74:
+      // the four main Pokemon games run their own image's list only after that refresh, shown 26 ms into a 33 ms step,
+      // and stayed counted at 60 steps a second after their title, one image a step)
+      const double last_ms = std::min(images_noted_ ? double(image_shown_[images_noted_ - 1]) : 0.0,
+                                      told_ms_ >= 0.0f ? double(told_ms_) : 1e9);
       // The host's refreshes held on the display's (Android): a step that misses its refresh by a hair lasts one more,
       // as on the console, and looks idle at its end. Taken for a slower game, the images were planned for the longer
       // step and the game stayed there (Pokemon Alpha Sapphire on the AYN Thor: 20 steps a second for 30, the
@@ -338,6 +342,7 @@ uint32_t EngineInterp::tick_start(bool cmdlist_mode) {
     }
   }
   tick_time_ = now;
+  told_ms_ = -1.0f; // a new step: not said waiting yet
   next_present_ = now;
   // The images' places in the step are counted from the refresh the step began at, not from here (the game's update
   // has run since: 3 to 4 ms). Counted from here, the last image began 25 ms after the update's end and ended past

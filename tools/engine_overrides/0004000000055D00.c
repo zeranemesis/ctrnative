@@ -109,6 +109,7 @@ static uint32_t g_pkx_draw;    /* an image of the step is being drawn: the matri
 static uint32_t g_pkx_between; /* that image is one between two steps (made here, not the game's own) */
 static uint32_t g_pkx_last;    /* the game's own image of the step is being drawn: its list's run ends it */
 static uint32_t g_pkx_inside;  /* the override's own call of 0x001116B0 */
+static uint32_t g_pkx_on;      /* the host draws the images between steps (native 50) */
 
 static inline int pkx_call(Context *ctx, uint32_t entry, uint32_t a0, uint32_t a1) {
     ctx->r[0] = a0, ctx->r[1] = a1;
@@ -191,6 +192,25 @@ static int pkx_image_between(Context *ctx, uint32_t self, uint32_t sub, uint32_t
     return ok && pkx_show(ctx, g_pkx_top, g_pkx_bot);
 }
 
+/* The application's step f_00108A88 (from the main loop, back at 0x00106830): its update and its image made, the
+ * game waits for the display's refresh before its list runs. Told to the host (native 74) as it returns: untold, the
+ * host held that refresh back for the step's end (8 ms: in real time the image came 26 ms into a 33 ms step), and the
+ * game, never idle before a step's end to the host, stayed counted at 60 steps a second after the title (one image a
+ * step, 30 a second). */
+RECOMP_OVERRIDE(0x00108A88) {
+    if (!g_pkx_on || ctx->r[14] != 0x00106830u) {
+        CALL(RECOMP_ORIGINAL(0x00108A88));
+        return;
+    }
+    CALL(RECOMP_ORIGINAL(0x00108A88));
+    const uint32_t back = ctx->r[15] | (ctx->thumb ? 1u : 0u), result = ctx->r[0];
+    ctx->r[0] = 0u, ctx->r[1] = 0u;
+    ctx->r[12] = 74u;
+    SVC(0x00108A88u, 0xF0u);
+    ctx->r[0] = result;
+    RETURN_TO(back);
+}
+
 /* the image's beginning in the main loop: first the images between the last step and this one */
 RECOMP_OVERRIDE(0x001116B0) {
     if (g_pkx_inside || ctx->r[14] != 0x0010E598u) {
@@ -201,6 +221,7 @@ RECOMP_OVERRIDE(0x001116B0) {
     ctx->r[12] = 50u; /* the engine on? */
     SVC(0x001116B0u, 0xF0u);
     const uint32_t enabled = ctx->r[12] ? ctx->r[0] : 0u;
+    g_pkx_on = enabled;
     if (enabled) {
         ctx->r[0] = 2u; /* 2: one image per refresh of the display, each drawn by the game */
         ctx->r[12] = 51u;
