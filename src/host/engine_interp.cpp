@@ -1093,11 +1093,12 @@ static void write_pica_mtx44_cmd(Memory& m, uint32_t dst, uint32_t header, const
   m.write(dst, w, sizeof w);
 }
 
-bool EngineInterp::write_mtx34_cmd(uint32_t dst, uint32_t src, uint32_t header, uint32_t sp, uint32_t lr) {
+bool EngineInterp::write_mtx34_cmd(uint32_t dst, uint32_t src, uint32_t header, uint32_t sp, uint32_t lr, uint32_t key) {
   if (!active()) return false;
   float cur[3][4];
   memory_.read(src, cur, sizeof cur);
-  const bool heap = is_heap_addr(src, sp);
+  const bool heap = key || is_heap_addr(src, sp);
+  if (key) src = key; // followed by the name given, not by where its copy lies
   if (heap && noted()) curr_mtx34_[src] = make_mtx34(cur);
   if (!placed()) {
     write_pica_mtx34_cmd(memory_, dst, header, cur);
@@ -1128,11 +1129,12 @@ bool EngineInterp::write_mtx34_cmd(uint32_t dst, uint32_t src, uint32_t header, 
   return true;
 }
 
-bool EngineInterp::write_mtx34_data(uint32_t dst, uint32_t src, uint32_t sp, uint32_t lr) {
+bool EngineInterp::write_mtx34_data(uint32_t dst, uint32_t src, uint32_t sp, uint32_t lr, uint32_t key) {
   if (!active()) return false;
   float cur[3][4];
   memory_.read(src, cur, sizeof cur);
-  const bool heap = is_heap_addr(src, sp);
+  const bool heap = key || is_heap_addr(src, sp);
+  if (key) src = key; // as in write_mtx34_cmd
   if (heap && noted()) curr_mtx34_[src] = make_mtx34(cur);
   if (!placed()) {
     write_pica_mtx34_data(memory_, dst, cur);

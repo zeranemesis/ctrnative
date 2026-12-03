@@ -184,6 +184,13 @@ public:
   uint32_t linear_base() const { return linear_base_; } // where FCRAM's start appears in the linear mapping
   // the guest code the running thread last entered, for diagnostics (read without the lock)
   uint32_t running_pc() const { return running_ ? running_->last_pc : 0; }
+  // fixed step: an image the host's engine adds between two steps is being drawn by that thread (natives 52 to 54):
+  // the PC's work, not the console's (which shows no such image), so what it does costs the game's time nothing, nor
+  // what the more urgent threads do meanwhile (the GPU's interrupts it brings, handled at once; the sound thread they
+  // held up a whole audio frame lost a buffer's end, Pokémon X's stream then added a buffer still queued: a frozen
+  // game). Less urgent threads still move time on (one polling memory waits for it)
+  void set_time_still(const Thread* drawing) { time_still_ = drawing; }
+  bool still_for(const Thread& t) const { return time_still_ && t.priority <= time_still_->priority; }
   // the percentage of the system core the application's threads may have (APT SetAppCpuTimeLimit), with the lock
   uint32_t core1_limit = 0;
 
@@ -208,6 +215,7 @@ private:
   void after_request(Thread& self, std::unique_lock<std::mutex>& lock);
   uint64_t reply_delay_ns_ = 0;
   void spend_slice(Thread& self, std::unique_lock<std::mutex>& lock);
+  void fit_slice(Thread& self);
   bool signaled(const Object& object, const Thread& waiter) const;
   void acquire(Object& object, Thread& waiter);
   void timekeeper();
@@ -261,6 +269,7 @@ private:
   uint64_t vt_ns_ = 0, target_ns_ = 0;
   static constexpr uint64_t kSvcNanoseconds = 1000;
   bool holding_ = false; // fixed step: the running thread spent its slice up to the host's target and waits for it
+  const Thread* time_still_ = nullptr; // set_time_still
   std::condition_variable reached_;
   Clock::time_point idle_since_{};
   Clock::time_point keeper_until_ = Clock::time_point::max(); // when the real-time timekeeper wakes by itself

@@ -827,6 +827,7 @@ bool GfxNatives::call(Thread& thread, uint32_t which) {
       std::memcpy(&abits, &a, 4);
       thread.ctx.r[0] = abits;
       thread.ctx.r[1] = engine_interp_->is_last() ? 1u : 0u;
+      kernel_.set_time_still(engine_interp_->is_last() ? nullptr : &thread); // an image added between two steps: until its present (54)
       done = true;
     }
     break;
@@ -843,6 +844,7 @@ bool GfxNatives::call(Thread& thread, uint32_t which) {
       // 5: as 3 (the host's queue), the image shown being the one just drawn, not the one before it
       const int mode = (r[0] >= 1u && r[0] <= 5u) ? static_cast<int>(r[0]) : 0;
       engine_interp_->subframe_present(mode);
+      kernel_.set_time_still(nullptr);
       done = true;
     }
     break;
@@ -898,6 +900,18 @@ bool GfxNatives::call(Thread& thread, uint32_t which) {
   case kEngineRows3:
     if (engine_interp_ && engine_interp_->active()) {
       done = engine_interp_->write_mtx34_cmd(r[0], r[1], r[2], r[13], r[14]);
+      if (done) thread.ctx.r[1] += 48;
+    }
+    break;
+  case kEngineRows3Keyed:
+    if (engine_interp_ && engine_interp_->active()) {
+      done = engine_interp_->write_mtx34_cmd(r[0], r[1], r[2], r[13], r[14], r[3]);
+      if (done) thread.ctx.r[1] += 48;
+    }
+    break;
+  case kEngineRows3DataKeyed:
+    if (engine_interp_ && engine_interp_->active()) {
+      done = engine_interp_->write_mtx34_data(r[0], r[1], r[13], r[14], r[3]);
       if (done) thread.ctx.r[1] += 48;
     }
     break;

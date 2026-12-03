@@ -186,8 +186,9 @@ public:
   void cpu_ptcl_end(uint32_t cmd_end);
 
   // Intercept nw::gfx / sead::Ptcl / nw::lyt matrix command writers directly by exact guest RAM source pointer.
-  bool write_mtx34_cmd(uint32_t dst, uint32_t src, uint32_t header, uint32_t sp, uint32_t lr = 0);
-  bool write_mtx34_data(uint32_t dst, uint32_t src, uint32_t sp, uint32_t lr = 0);
+  // key: the name the game's override gives a matrix sent from a copy on the stack (its address there tells nothing)
+  bool write_mtx34_cmd(uint32_t dst, uint32_t src, uint32_t header, uint32_t sp, uint32_t lr = 0, uint32_t key = 0);
+  bool write_mtx34_data(uint32_t dst, uint32_t src, uint32_t sp, uint32_t lr = 0, uint32_t key = 0);
   bool write_mtx44_cmd(uint32_t dst, uint32_t src, uint32_t header, uint32_t sp);
 
   void report() const;

@@ -484,6 +484,7 @@ void Kernel::print_threads() {
       if (o->kind == Object::Kind::Session || o->kind == Object::Kind::Port) std::printf(":%s", static_cast<const Session&>(*o).name.c_str());
       if (o->kind == Object::Kind::Event) std::printf("(%s)", static_cast<const Event&>(*o).signaled ? "set" : "unset");
       if (o->kind == Object::Kind::Mutex) std::printf("(owner %u)", static_cast<const Mutex&>(*o).owner ? static_cast<const Mutex&>(*o).owner->id : 0);
+      if (o->kind == Object::Kind::Arbiter) std::printf("(%08x)", t->arbiter_address);
     }
     std::printf("\n");
   }
@@ -508,6 +509,10 @@ void Kernel::native_call(Thread& self, const std::function<void()>& work) {
 // one, as Zakuro, a request lets the others run a little while
 void Kernel::after_request(Thread& self, std::unique_lock<std::mutex>& lock) {
   const uint64_t delay = std::exchange(reply_delay_ns_, 0);
+  // an image added between two steps (set_time_still): the console made no such request; slept out, the keeper moved
+  // the game's time on (Pokémon Y's GSP thread, its lock held, slept 39 µs a request: up to 1.5 ms an image, the
+  // camera's moves then went their own way)
+  if (still_for(self)) return;
   if (!delay && std::none_of(threads_.begin(), threads_.end(),
                              [&](auto& t) { return t.get() != &self && t->state == Thread::State::Ready; }))
     return;
@@ -775,7 +780,17 @@ void Kernel::block(Thread& self, std::unique_lock<std::mutex>& lock) {
   // a new deadline: the real-time timekeeper told only if it would wake later; the fixed step's looks at deadlines
   // only once no thread can run, which hand_to tells it (a futex wake and a thread switch saved at each wait)
   if (!virtual_ && self.wake_at < keeper_until_) wake_timekeeper_.notify_one();
+  if (!virtual_) return reschedule(self, lock);
+  // fixed step: the slice's instructions run so far are charged now, and the thread back with the core starts a slice
+  // fitted to where time is then. Left as it was, the slice begun long before ran out later and was charged whole, up
+  // to 3.9 ms past the host's next audio block: two DSP frames went by without the sound thread, Pokémon Y's stream
+  // lost a buffer's end and added that buffer again while still queued (a list closed on itself, 0x0018F634)
+  const int32_t left = std::clamp<int32_t>(self.ctx.budget, 0, self.grant);
+  if (!still_for(self)) vt_ns_ += cycles_ns(self.grant - left);
   reschedule(self, lock);
+  if (self.state == Thread::State::Dead) return;
+  fit_slice(self);
+  self.ctx.budget = self.grant;
 }
 
 void Kernel::advance_to(uint64_t ns, std::unique_lock<std::mutex>& lock) {
@@ -996,7 +1011,7 @@ void Kernel::give_way(Thread& self, std::unique_lock<std::mutex>& lock) {
 // and waits while the host takes its turn, as an interrupt would; then a higher priority that woke takes the core.
 // Every decision falls on a count of instructions: the same run, the same game. Lower priorities still never run
 void Kernel::spend_slice(Thread& self, std::unique_lock<std::mutex>& lock) {
-  vt_ns_ += cycles_ns(self.grant);
+  if (!still_for(self)) vt_ns_ += cycles_ns(self.grant);
   while (vt_ns_ >= target_ns_ && !stopped_) {
     holding_ = true;
     reached_.notify_all();
@@ -1004,9 +1019,14 @@ void Kernel::spend_slice(Thread& self, std::unique_lock<std::mutex>& lock) {
   }
   holding_ = false;
   reschedule(self, lock);
-  // its next slice ends no later than the console would have interrupted it: when the host takes its turn (the
-  // refresh, an audio block) or a thread of higher priority wakes by its deadline. Whole slices held them up to
-  // 3.9 ms late each time: Mario Tennis Open's prio-63 delay loop (0x10713C) let it draw 12 pictures in 60 frames
+  fit_slice(self);
+}
+
+// fixed step, with the core: the thread's next slice ends no later than the console would have interrupted it: when
+// the host takes its turn (the refresh, an audio block) or a thread of higher priority wakes by its deadline. Whole
+// slices held them up to 3.9 ms late each time: Mario Tennis Open's prio-63 delay loop (0x10713C) let it draw 12
+// pictures in 60 frames
+void Kernel::fit_slice(Thread& self) {
   uint64_t until = target_ns_;
   for (auto& t : threads_)
     if (t->priority < self.priority && t->wake_at != Clock::time_point::max() &&
@@ -1178,7 +1198,7 @@ void Kernel::svc(Thread& self, uint32_t number) {
   static const bool stats = std::getenv("CTRN_SVC_STATS") != nullptr;
   if (stats) ++svc_sites_[{number, r[14]}];
   // the game's time moves on as it works; the host's natives (0xF0) cost it nothing: with or without them, the same run
-  if (virtual_ && number != 0xF0) vt_ns_ += kSvcNanoseconds;
+  if (virtual_ && number != 0xF0 && !still_for(self)) vt_ns_ += kSvcNanoseconds;
   auto signed64 = [](uint32_t low, uint32_t high) { return static_cast<int64_t>(uint64_t{high} << 32 | low); };
   // a state change: whoever should run now runs (only higher priority preempts)
   auto yield = [&] { reschedule(self, lock); };
@@ -1284,6 +1304,10 @@ void Kernel::svc(Thread& self, uint32_t number) {
   case 0x0A: { // SleepThread(ns as s64): none or less than none, a yield (a deadline the game computed, passed)
     const int64_t ns = signed64(r[0], r[1]);
     r[0] = kOk;
+    // an image added between two steps (set_time_still): the console never slept it. Pokémon Y's title (DllTitle
+    // 0x6B6680) sleeps 0.5 ms each image drawn for its loading thread: time and that thread's work moved on. Only the
+    // drawing thread: a more urgent one sleeping out its period (the sound thread) would go round again at once
+    if (time_still_ == &self) break;
     if (ns <= 0) {
       // real time: a yield is where a thread woken meanwhile (its deadline passed, the host signaled) takes the core,
       // as on the console. Without this look, a thread yielding in a loop with nobody else ready (Paper Mario: Sticker
