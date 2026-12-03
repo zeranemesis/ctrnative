@@ -47,13 +47,18 @@ static uint32_t g_mldt_battle_flags = 0u; /* the last battle show's flags | 0x10
 static uint32_t g_mldt_part = 0u; /* the field's step function is to return before it writes the scene */
 static uint32_t g_mldt_draw = 0u; /* the override's own draw is under way: the matrices sent are the host's to place */
 static uint32_t g_mldt_world = 0u; /* where the world matrix last set was read from, 0 when from the stack */
-static uint32_t g_mldt_ran = 0u;  /* the list the field's last step ran itself (nngx's object), 0 none */
+static uint32_t g_mldt_ran = 0u;  /* the list the last step ran itself (nngx's object), 0 none */
+static uint32_t g_mldt_stop = 0u; /* mldt_call_arm also stops when the code reaches it (0: only at the sentinel) */
 
 static inline int mldt_call_arm(Context *ctx, uint32_t entry) {
     ctx->r[14] = MLDT_SENTINEL;
     ctx->thumb = entry & 1u;
     ctx->r[15] = entry & (ctx->thumb ? ~1u : ~3u);
     for (;;) {
+        if (g_mldt_stop && ctx->r[15] == g_mldt_stop && !ctx->thumb) {
+            ctx->exit = 0;
+            return 1;
+        }
         ctx->exit = 0;
         ctx->budget = 65536;
         recomp_call(ctx);
@@ -132,8 +137,8 @@ RECOMP_OVERRIDE(0x0010C868) {
     const uint32_t cur_cl = mem_read32(ctx, MLDT_G_NNGX + 0x9Cu);
     const uint32_t ran = g_mldt_ran;
     g_mldt_ran = 0u;
+    if (enabled && ran && ran == cur_cl) RETURN_TO(saved_lr); /* the step before ran and showed it, image by image */
     if (field && enabled) {
-        if (ran && ran == cur_cl) RETURN_TO(saved_lr); /* the step before ran and showed it, image by image */
         if (mldt_steady(ctx, ctx->r[4])) { /* this step draws its own images: the game's plain run */
             ctx->r[14] = saved_lr;
             CALL(RECOMP_ORIGINAL(0x0010C868));
@@ -406,6 +411,47 @@ RECOMP_OVERRIDE(0x00142824) {
  * now and then (the castle's confetti: every 7 steps each entry takes over another's place and keeps its own
  * colour): a place more than 32 units from the entry's last one is a jump, not a move, and the entry's name changes
  * with it (its low bit), so nothing is drawn between the two places. */
+/* In battle the draw list's entries change objects from one step to the next (most of them, every other step or
+ * so): there each world matrix takes the name of the step before's nearest one (32 units at most), its own entry's
+ * first, each name once a step, else a new name. */
+static uint32_t g_mldt_battle; /* the battle course is drawing */
+enum { MLDT_BW = 128 };
+static struct { uint32_t from, name; float at[3]; } g_mldt_bw[2][MLDT_BW];
+static uint32_t g_mldt_bw_n[2], g_mldt_bw_cur, g_mldt_bw_next;
+
+static void mldt_battle_names_step(void) {
+    g_mldt_bw_cur ^= 1u;
+    g_mldt_bw_n[g_mldt_bw_cur] = 0u;
+}
+
+static uint32_t mldt_battle_name(uint32_t from, const float at[3]) {
+    const uint32_t c = g_mldt_bw_cur, p = c ^ 1u;
+    for (uint32_t i = 0; i < g_mldt_bw_n[c]; ++i) /* sent again at another image of the step */
+        if (g_mldt_bw[c][i].from == from && !memcmp(g_mldt_bw[c][i].at, at, sizeof(float) * 3u)) return g_mldt_bw[c][i].name;
+    uint32_t best = 0u;
+    float best_d = 32.f;
+    for (uint32_t i = 0; i < g_mldt_bw_n[p]; ++i) {
+        float d = 0.f;
+        for (uint32_t k = 0; k < 3u; ++k) {
+            const float e = at[k] - g_mldt_bw[p][i].at[k];
+            d = e > d ? e : -e > d ? -e : d;
+        }
+        if (!(d < 32.f)) continue;
+        uint32_t taken = 0u;
+        for (uint32_t j = 0; j < g_mldt_bw_n[c] && !taken; ++j) taken = g_mldt_bw[c][j].name == g_mldt_bw[p][i].name;
+        if (taken) continue;
+        if (g_mldt_bw[p][i].from == from) { best = g_mldt_bw[p][i].name; break; }
+        if (d < best_d) best_d = d, best = g_mldt_bw[p][i].name;
+    }
+    if (!best) best = 0xF0000003u + 4u * (g_mldt_bw_next++ & 0x3FFFFFFu);
+    if (g_mldt_bw_n[c] < MLDT_BW) { /* shortcut: 128 objects a step at most, then the rest are not followed */
+        uint32_t n = g_mldt_bw_n[c]++;
+        g_mldt_bw[c][n].from = from, g_mldt_bw[c][n].name = best;
+        memcpy(g_mldt_bw[c][n].at, at, sizeof(float) * 3u);
+    }
+    return best;
+}
+
 static uint32_t mldt_world_name(Context *ctx, uint32_t src) {
     enum { NAMES = 512 };
     static struct { uint32_t from; float at[3]; } seen[NAMES];
@@ -416,6 +462,7 @@ static uint32_t mldt_world_name(Context *ctx, uint32_t src) {
         const uint32_t bits = mem_read32(ctx, src + 12u + 16u * i);
         memcpy(&at[i], &bits, 4);
     }
+    if (g_mldt_battle) return mldt_battle_name(from, at);
     uint32_t i = (from >> 2) % NAMES, tries = 0u;
     while (seen[i].from && (seen[i].from & ~1u) != from && ++tries < 16u) i = (i + 1u) % NAMES;
     if ((seen[i].from & ~1u) != from) seen[i].from = from; /* a new one (or the 16 places after its own all taken) */
@@ -431,13 +478,30 @@ static uint32_t mldt_world_name(Context *ctx, uint32_t src) {
     return seen[i].from | 2u; /* never 0 */
 }
 
+/* In battle the shadows (and the menu's icons) are sent one after the other from one object's matrix (f_00136978's
+ * this+0x20, set at 0x0014AB30 for each): each is named by that place and its rank among the sends from there in the
+ * image, the same at every image since the scene is written again whole. */
+enum { MLDT_STATE_SENT = 0x00136AD0u };
+static struct { uint32_t src, n; } g_mldt_rank[16];
+static uint32_t g_mldt_ranks = 0u;
+static uint32_t mldt_rank_name(uint32_t src) {
+    uint32_t i = 0;
+    while (i < g_mldt_ranks && g_mldt_rank[i].src != src) ++i;
+    if (i == g_mldt_ranks) {
+        if (i == 16u) return 0u; /* shortcut: 16 places a scene at most, then sent as it is; more if a battle shows more */
+        g_mldt_rank[i].src = src, g_mldt_rank[i].n = 0u, ++g_mldt_ranks;
+    }
+    return (src ^ (++g_mldt_rank[i].n << 24)) | 1u;
+}
+
 RECOMP_OVERRIDE(0x001273B4) {
     if (g_mldt_draw) {
         const uint32_t world = ctx->r[14] == 0x0011174Cu;
-        const uint32_t name = world ? mldt_world_name(ctx, ctx->r[1]) : 0u;
+        const uint32_t ranked = g_mldt_battle && ctx->r[14] == MLDT_STATE_SENT;
+        const uint32_t name = world ? mldt_world_name(ctx, ctx->r[1]) : ranked ? mldt_rank_name(ctx->r[1]) : 0u;
         if (!world || name) { /* a world matrix set from the stack goes as it is */
             ctx->r[3] = name;
-            ctx->r[12] = world ? 77u : 71u;
+            ctx->r[12] = name ? 77u : 71u;
             SVC(0x001273B4u, 0xF0u);
             if (ctx->r[12]) RETURN_TO(ctx->r[14]);
         }
@@ -469,4 +533,116 @@ RECOMP_OVERRIDE(0x001273F0) {
         if (ctx->r[12]) RETURN_TO(ctx->r[14]);
     }
     CALL(RECOMP_ORIGINAL(0x001273F0));
+}
+
+/* Battles. The battle step f_0052D750(this): the list made at the step before run at its start (0x0052D868), the
+ * list this+0x25164[this+0x25161] bound and emptied and the third list's struct this+0x2516C + 0x8C * that index begun
+ * (f_002A875C), then the step's update, nothing of which goes into a list, up to the call of f_002E843C at 0x0052EC7C;
+ * from 0x0052EC80 the scene written (f_0052F250, f_0052F7D0, f_0052EFC8 between two markers each, f_00221CE0), then
+ * from 0x0052ED10 the list run at the start waited for, a second list run empty, and the show handed to the display
+ * thread (f_0053024C, the show itself at 0x0052970C with the flags (x ? 1 : 0) | 0x10: the picture of the step before).
+ * Here, once the update is done (f_002E843C called from 0x0052EC7C), each image of the step writes the scene (the
+ * function entered at 0x0052EC80, the frame and registers as they are there, made to stop when f_00221CE0 returns to
+ * 0x0052ED10), runs, waits for and shows it as on the field; the step goes on at 0x0052ED10 and the next step's run
+ * finds its list already run. The step whose this+0x25000's +0x63 (its other course, at 0x0052D840) is set, and those
+ * before the display thread's first show (no flags known), stay the game's own. */
+enum { MLDT_BATTLE_DRAW = 0x0052EC80u, MLDT_BATTLE_DRAWN = 0x0052ED10u, MLDT_BATTLE_BEGIN3 = 0x002A875Cu };
+ /* a battle image is being written: f_00221CE0's return ends it */
+
+RECOMP_OVERRIDE(0x0052D750) {
+    const uint32_t r0 = ctx->r[0], r1 = ctx->r[1], r2 = ctx->r[2], r3 = ctx->r[3], r12 = ctx->r[12];
+    ctx->r[12] = 50u; /* engine mode on? */
+    SVC(0x0052D750u, 0xF0u);
+    if (ctx->r[12] && ctx->r[0] && g_mldt_battle_flags) {
+        ctx->r[0] = 1u;
+        ctx->r[12] = 72u; /* the step's update, from here */
+        SVC(0x0052D750u, 0xF0u);
+    }
+    ctx->r[0] = r0, ctx->r[1] = r1, ctx->r[2] = r2, ctx->r[3] = r3, ctx->r[12] = r12; /* the natives return in r0-r3 */
+    CALL(RECOMP_ORIGINAL(0x0052D750));
+}
+
+RECOMP_OVERRIDE(0x00221CE0) {
+    if (g_mldt_battle && ctx->r[14] == MLDT_BATTLE_DRAWN) {
+        CALL(RECOMP_ORIGINAL(0x00221CE0));
+        ctx->exit = EXIT_UNWIND; /* back to mldt_call_arm, which stops there */
+        ctx->r[15] = MLDT_BATTLE_DRAWN;
+        return;
+    }
+    CALL(RECOMP_ORIGINAL(0x00221CE0));
+}
+
+RECOMP_OVERRIDE(0x002E843C) {
+    const uint32_t saved_lr = ctx->r[14];
+    if (saved_lr != MLDT_BATTLE_DRAW || g_mldt_battle || !g_mldt_battle_flags) {
+        CALL(RECOMP_ORIGINAL(0x002E843C));
+        return;
+    }
+    const uint32_t a0 = ctx->r[0], a1 = ctx->r[1], a2 = ctx->r[2], a3 = ctx->r[3], a12 = ctx->r[12];
+    ctx->r[12] = 50u;
+    SVC(0x002E843Cu, 0xF0u);
+    const uint32_t enabled = ctx->r[12] ? ctx->r[0] : 0u;
+    ctx->r[0] = a0, ctx->r[1] = a1, ctx->r[2] = a2, ctx->r[3] = a3, ctx->r[12] = a12; /* the natives return in r0-r3 */
+    const uint32_t self = ctx->r[6], sp = ctx->r[13];
+    if (!enabled || mem_read8(ctx, mem_read32(ctx, sp + 0x15Cu) + 0x63u)) {
+        CALL(RECOMP_ORIGINAL(0x002E843C));
+        return;
+    }
+    CALL(RECOMP_ORIGINAL(0x002E843C)); /* the last of the update */
+    uint32_t keep[9]; /* r4-r11 and sp at 0x0052EC80 */
+    for (uint32_t w = 0; w < 8u; ++w) keep[w] = ctx->r[4 + w];
+    keep[8] = sp;
+    const uint32_t idx = mem_read8(ctx, self + 0x25161u);
+    const uint32_t list = mem_read32(ctx, self + 0x25164u + idx * 4u), third = self + 0x2516Cu + idx * 0x8Cu;
+    const uint32_t flags = g_mldt_battle_flags & 0x0Fu; /* the buffers just drawn, not the step before's (0x10) */
+
+    ctx->r[0] = 0u, ctx->r[1] = 0u, ctx->r[2] = 0u;
+    ctx->r[12] = 72u; /* the update is done (nothing of it in a list) */
+    SVC(0x002E843Cu, 0xF0u);
+    if (!mldt_call_arm(ctx, MLDT_WAIT)) return; /* the list run at the step's start */
+    if (!mldt_call(ctx, MLDT_BIND, list)) return;
+    const uint8_t byte_18 = mem_read8(ctx, MLDT_G_NNGX + 0x18u);
+
+    ctx->r[0] = 2u; /* one image per refresh of the display, each matrix placed as it is sent */
+    ctx->r[12] = 51u;
+    SVC(0x002E843Cu, 0xF0u);
+    const uint32_t sub_count = ctx->r[0] ? ctx->r[0] : 1u;
+    ctx->r[12] = 75u; /* the bottom screen shown is the last one made */
+    SVC(0x002E843Cu, 0xF0u);
+
+    mldt_battle_names_step();
+    for (uint32_t sub = 0; sub < sub_count; ++sub) {
+        ctx->r[0] = sub;
+        ctx->r[1] = sub_count;
+        ctx->r[12] = 52u;
+        SVC(0x002E843Cu, 0xF0u);
+        const uint32_t is_last = ctx->r[1];
+
+        int ok = 1; /* the list and the third one emptied again, as at the step's start */
+        if (sub) ok = mldt_call(ctx, MLDT_BIND, list) && mldt_call_arm(ctx, MLDT_CLEAR) && mldt_call(ctx, MLDT_BATTLE_BEGIN3, third);
+        if (ok) {
+            for (uint32_t w = 0; w < 8u; ++w) ctx->r[4 + w] = keep[w];
+            ctx->r[13] = sp;
+            g_mldt_draw = 1u, g_mldt_battle = 1u, g_mldt_stop = MLDT_BATTLE_DRAWN, g_mldt_ranks = 0u;
+            ok = mldt_call_arm(ctx, MLDT_BATTLE_DRAW);
+            g_mldt_draw = 0u, g_mldt_battle = 0u, g_mldt_stop = 0u;
+        }
+        if (ok) ok = mldt_call(ctx, MLDT_BIND, list) && mldt_call_arm(ctx, MLDT_FLUSH) && mldt_image_shown(ctx, flags, is_last, byte_18);
+        ctx->r[12] = 53u;
+        SVC(0x002E843Cu, 0xF0u);
+        if (!ok) return;
+
+        ctx->r[0] = 5u; /* the image just shown, into the host's queue */
+        ctx->r[12] = 54u;
+        SVC(0x002E843Cu, 0xF0u);
+        if (!is_last) {
+            ctx->r[12] = 63u;
+            SVC(0x002E843Cu, 0xF0u);
+            if (ctx->r[2] && sub + 1u < sub_count - 1u) sub = sub_count - 2u;
+        }
+    }
+    g_mldt_ran = mem_read32(ctx, MLDT_G_NNGX + 0x9Cu);
+    for (uint32_t w = 0; w < 8u; ++w) ctx->r[4 + w] = keep[w];
+    ctx->r[13] = sp;
+    RETURN_TO(MLDT_BATTLE_DRAWN); /* the step goes on after the scene's writing */
 }
