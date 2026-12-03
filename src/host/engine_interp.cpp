@@ -404,6 +404,7 @@ uint32_t EngineInterp::tick_start(bool cmdlist_mode) {
   // Mario Kart 7's loading screen, a logo and a wheel turning, stayed at one image a step, 60 a second)
   if (!exact_ && prev_mtx34_.empty() && prev_cam_views_.empty() && prev_vsh_mtx34_.empty() && prev_vsh_mtx44_.empty() &&
       prev_vsh_pal_.empty() && prev_cl_mtx34_.empty() && prev_cl_mtx44_.empty() && prev_cl_pal_.empty() &&
+  mtx34_uses_.clear();
       active_baked_patches_.empty())
     return plan_tick(true);
   return plan_tick(false);
@@ -523,6 +524,7 @@ void EngineInterp::subframe_begin(uint32_t sub, uint32_t count) {
   if (on_subframe_mode_) on_subframe_mode_(pure_replay_ && sub > 0);
   saved_vsh_.clear();
   saved_ram_.clear();
+  mtx34_uses_.clear();
   saved_lyt_.clear();
   patched_mtx34_.clear();
   patched_mtx44_.clear();
@@ -1104,7 +1106,8 @@ bool EngineInterp::write_mtx34_cmd(uint32_t dst, uint32_t src, uint32_t header, 
   memory_.read(src, cur, sizeof cur);
   const bool heap = key || is_heap_addr(src, sp);
   if (key) src = key; // followed by the name given, not by where its copy lies
-  if (heap && noted()) curr_mtx34_[src] = make_mtx34(cur);
+  const uint64_t at = heap ? mtx34_key(src) : 0;
+  if (heap && noted()) curr_mtx34_[at] = make_mtx34(cur);
   if (!placed()) {
     write_pica_mtx34_cmd(memory_, dst, header, cur);
     return true;
@@ -1116,7 +1119,7 @@ bool EngineInterp::write_mtx34_cmd(uint32_t dst, uint32_t src, uint32_t header, 
   for (auto it2 = patched_mtx34_.begin(); !already_patched && it2 != patched_mtx34_.end(); ++it2)
     already_patched = std::memcmp(cur, it2->second.data(), 48) == 0;
   if (heap && !already_patched) {
-    if (const auto it = prev_mtx34_.find(src); it != prev_mtx34_.end()) {
+    if (const auto it = prev_mtx34_.find(at); it != prev_mtx34_.end()) {
       float out[3][4];
       interp_mtx34(it->second, make_mtx34(cur), alpha_, out);
       write_pica_mtx34_cmd(memory_, dst, header, out);
@@ -1140,7 +1143,8 @@ bool EngineInterp::write_mtx34_data(uint32_t dst, uint32_t src, uint32_t sp, uin
   memory_.read(src, cur, sizeof cur);
   const bool heap = key || is_heap_addr(src, sp);
   if (key) src = key; // as in write_mtx34_cmd
-  if (heap && noted()) curr_mtx34_[src] = make_mtx34(cur);
+  const uint64_t at = heap ? mtx34_key(src) : 0;
+  if (heap && noted()) curr_mtx34_[at] = make_mtx34(cur);
   if (!placed()) {
     write_pica_mtx34_data(memory_, dst, cur);
     return true;
@@ -1152,7 +1156,7 @@ bool EngineInterp::write_mtx34_data(uint32_t dst, uint32_t src, uint32_t sp, uin
   for (auto it2 = patched_mtx34_.begin(); !already_patched && it2 != patched_mtx34_.end(); ++it2)
     already_patched = std::memcmp(cur, it2->second.data(), 48) == 0;
   if (heap && !already_patched) {
-    if (const auto it = prev_mtx34_.find(src); it != prev_mtx34_.end()) {
+    if (const auto it = prev_mtx34_.find(at); it != prev_mtx34_.end()) {
       float out[3][4];
       interp_mtx34(it->second, make_mtx34(cur), alpha_, out);
       write_pica_mtx34_data(memory_, dst, out);

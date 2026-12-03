@@ -497,7 +497,12 @@ private:
   std::vector<BakedVshPatch> active_baked_patches_, building_baked_patches_;
 
   // Exact guest-pointer keyed state tables: previous tick vs current tick
-  std::unordered_map<uint32_t, Mtx34> prev_mtx34_, curr_mtx34_;
+  // keyed by the source's address and its use in the image (the n-th matrix sent from it): one address the game
+  // fills again for each of its passes (the starters' choice in Pokemon Omega Ruby) is each pass's own matrix, not
+  // the last pass's, met in the step before
+  std::unordered_map<uint64_t, Mtx34> prev_mtx34_, curr_mtx34_;
+  std::unordered_map<uint32_t, uint32_t> mtx34_uses_; // in the image being drawn
+  uint64_t mtx34_key(uint32_t src) { return uint64_t{mtx34_uses_[src]++} << 32 | src; }
   std::unordered_map<uint32_t, Mtx44> prev_mtx44_, curr_mtx44_;
   std::unordered_map<uint64_t, Vec4> prev_lights_, curr_lights_;
   struct CamSample {
