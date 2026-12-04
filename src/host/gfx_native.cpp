@@ -802,6 +802,14 @@ bool GfxNatives::call(Thread& thread, uint32_t which) {
       }
     }
     break;
+  case kEngineQuietJob:
+    if (engine_interp_ && engine_interp_->on_quiet_job) {
+      uint32_t w[8];
+      for (uint32_t i = 0; i < 8; ++i) w[i] = kernel_.memory().read32(r[0] + i * 4);
+      engine_interp_->on_quiet_job(w[0], w + 1);
+      done = true;
+    }
+    break;
   case kEngineBottomKept:
     if (engine_interp_) engine_interp_->set_bottom_kept(), done = true;
     break;

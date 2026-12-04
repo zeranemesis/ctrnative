@@ -130,6 +130,7 @@ public:
   // Called by host main.cpp to present the newly rendered framebuffer immediately after each sub-frame.
   // mode: 0 = double-buffered, 1 = immediate Mailbox, 2 = queued metronomic GPU pacing ring.
   void set_present_callback(std::function<void(float alpha, bool is_last, int mode)> cb) { on_present_ = std::move(cb); }
+  std::function<void(uint32_t, const uint32_t*)> on_quiet_job; // native 80: Gsp::run_quiet
   // Called by host main.cpp to toggle picanative's static-texture fast path during intermediate sub-frames.
   void set_subframe_mode_callback(std::function<void(bool active)> cb) { on_subframe_mode_ = std::move(cb); }
   void set_fixed_step(bool fixed) { fixed_step_ = fixed; }

@@ -37,10 +37,12 @@ public:
   void last_bottom(std::array<pn_screen, 2>& s) const {
     if (const uint32_t made = made_bottom_.load(std::memory_order_relaxed)) s[1].address = s[1].right = made;
   }
-  // the top screen as the last transfer to it left it (EngineInterp::top_made)
-  // shortcut: the right eye stays the one the game swapped to; with the 3D on it is a step behind, to pair if needed
+  // the top screen as the last transfers to it left it (EngineInterp::top_made), each eye its own
+  // shortcut: an eye drawn into the left one's picture (no transfer of its own) stays the one the game swapped to, a step
+  // behind with the 3D on; to pair by its place in the picture if a game does that
   void last_top(std::array<pn_screen, 2>& s) const {
-    if (const uint32_t made = made_top_any_.load(std::memory_order_relaxed)) s[0].address = made, s[0].right = stereo_ ? s[0].right : made;
+    const uint32_t made = made_top_any_.load(std::memory_order_relaxed), right = made_top_right_.load(std::memory_order_relaxed);
+    if (made) s[0].address = made, s[0].right = !stereo_ ? made : right ? right : s[0].right;
   }
   std::atomic<bool> show_pictures{false};
 
@@ -62,8 +64,14 @@ public:
   // what the window shows (with the kernel's lock)
   std::array<pn_screen, 2> screens() const;
   void apply_framebuffer_updates();
+  // with the kernel's lock: a request of the queue (id, its 7 words) run now, none of its interrupts given to the game: an
+  // image added between two steps, which the console never drew (native 80). id 0x100: the memory at d[0] (d[1] bytes)
+  // kept aside, 0x101: put back, for what the added images draw over and the game's own run still reads
+  void run_quiet(uint32_t id, const uint32_t* d);
 
 private:
+  bool quiet_ = false; // run_quiet: the request's interrupts dropped
+  std::vector<uint8_t> quiet_kept_; uint32_t quiet_kept_at_ = 0;
   enum Interrupt : uint8_t { kPsc0, kPsc1, kPdc0, kPdc1, kPpf, kP3d, kDma };
   void interrupt(Interrupt id);
   void run_ring();
@@ -81,6 +89,7 @@ private:
     uint32_t id;
     uint32_t d[7];
     bool skip;
+    bool right; // a transfer to the right eye's picture only
   };
   void execute(const Job& job);  // a request's work and its interrupts (post)
   void post(Interrupt id);       // at once, or kept for the kernel's lock when on the worker
@@ -108,10 +117,11 @@ private:
   bool dirty_since_transfer_ = true;
   bool stereo_ = false;
   uint32_t made_top_ = 0; // the top screen's picture the last transfer made (physical)
-  std::atomic<uint32_t> made_bottom_{0}, made_top_any_{0}; // the last pictures made, without show_pictures too
+  std::atomic<uint32_t> made_bottom_{0}, made_top_any_{0}, made_top_right_{0}; // the last pictures made, without show_pictures too
   std::vector<uint32_t> top_left_, top_right_; // the top screen's framebuffers the game named, physical
   void note_top(uint32_t left, uint32_t right);
   bool right_only(uint32_t output) const;
+  bool right_eye(uint32_t output) const;
   std::array<std::pair<uint32_t, uint32_t>, 2> waiting_{};
   std::array<bool, 2> has_waiting_{};
 };

@@ -425,12 +425,12 @@ uint32_t EngineInterp::tick_start(bool cmdlist_mode) {
   baked_seq_.clear();
 
   in_frame_ = true;
+  mtx34_uses_.clear();
   // On the very first tick we have no prev_* yet: render 1 full frame to populate prev_*
   // (not in exact_, where the game's state is noted on every image: a screen with nothing of these to follow, as
   // Mario Kart 7's loading screen, a logo and a wheel turning, stayed at one image a step, 60 a second)
   if (!exact_ && prev_mtx34_.empty() && prev_cam_views_.empty() && prev_vsh_mtx34_.empty() && prev_vsh_mtx44_.empty() &&
       prev_vsh_pal_.empty() && prev_cl_mtx34_.empty() && prev_cl_mtx44_.empty() && prev_cl_pal_.empty() &&
-  mtx34_uses_.clear();
       active_baked_patches_.empty())
     return plan_tick(true);
   return plan_tick(false);

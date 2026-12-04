@@ -107,10 +107,14 @@ void Gsp::note_top(uint32_t left, uint32_t right) {
   if (top_left_.size() > 16 || top_right_.size() > 16) top_left_.clear(), top_right_.clear(); // a game changing them: learnt again
 }
 
+bool Gsp::right_eye(uint32_t output) const {
+  return std::find(top_right_.begin(), top_right_.end(), output) != top_right_.end() &&
+         std::find(top_left_.begin(), top_left_.end(), output) == top_left_.end();
+}
+
 bool Gsp::right_only(uint32_t output) const {
   static const bool keep = std::getenv("CTRN_KEEP_RIGHT_EYE") != nullptr;
-  return !keep && !stereo_ && std::find(top_right_.begin(), top_right_.end(), output) != top_right_.end() &&
-         std::find(top_left_.begin(), top_left_.end(), output) == top_left_.end();
+  return !keep && !stereo_ && right_eye(output);
 }
 
 void Gsp::apply_framebuffer_updates() {
@@ -182,6 +186,7 @@ struct TimedEngine {
 } // namespace
 
 void Gsp::post(Interrupt id) {
+  if (quiet_) return;
   if (std::this_thread::get_id() != worker_.get_id()) return interrupt(id);
   std::lock_guard<std::mutex> hold(jobs_mutex_);
   ended_.push_back(id);
@@ -296,6 +301,36 @@ Gsp::~Gsp() {
   if (worker_.joinable()) worker_.join();
 }
 
+void Gsp::run_quiet(uint32_t id, const uint32_t* d) {
+  drain();
+  if (id == 0x100 || id == 0x101) {
+    Memory& m = kernel_.memory();
+    if (id == 0x100 && d[1] <= (8u << 20)) {
+      quiet_kept_.resize(d[1]), quiet_kept_at_ = d[0];
+      pn_sync_for_cpu(engine_, physical(d[0]), d[1]);
+      m.read(d[0], quiet_kept_.data(), d[1]);
+    } else if (id == 0x101 && quiet_kept_at_) {
+      pn_cpu_wrote(engine_, physical(quiet_kept_at_), static_cast<uint32_t>(quiet_kept_.size())); // before the write, as for a DMA
+      m.write(quiet_kept_at_, quiet_kept_.data(), static_cast<uint32_t>(quiet_kept_.size()));
+      quiet_kept_at_ = 0;
+    }
+    return;
+  }
+  Job job{};
+  job.id = id;
+  std::copy(d, d + 7, job.d);
+  // as run_ring does: the engine mode places the list's matrices for this image; the right eye's transfer left out
+  const bool patched = id == 0x01 && engine_interp_ && engine_interp_->cmdlist_begin(physical(d[0] & ~7u), d[1] & ~3u);
+  if (id == 0x03) {
+    job.skip = right_only(physical(d[1]));
+    job.right = (d[3] >> 16) == 0x0190u && right_eye(physical(d[1]));
+  }
+  quiet_ = true;
+  execute(job);
+  quiet_ = false;
+  if (patched) engine_interp_->cmdlist_end();
+}
+
 void Gsp::execute(const Job& job) {
   const uint32_t* d = job.d;
   switch (job.id) {
@@ -338,7 +373,7 @@ void Gsp::execute(const Job& job) {
     // the bottom screen's picture: 320 lines of 240 pixels, or of 256 (Mario Kart 7)
     if (!job.skip && (d[3] == 0x014000F0u || d[3] == 0x01400100u)) made_bottom_.store(physical(d[1]), std::memory_order_relaxed);
     // the top screen's: 400 lines (240 wide, or 480 with both eyes as Mario Golf makes it)
-    if (!job.skip && (d[3] >> 16) == 0x0190u) made_top_any_.store(physical(d[1]), std::memory_order_relaxed);
+    if (!job.skip && (d[3] >> 16) == 0x0190u) (job.right ? made_top_right_ : made_top_any_).store(physical(d[1]), std::memory_order_relaxed);
     if (!job.skip && show_pictures.load(std::memory_order_relaxed) && on_picture) {
       if (d[3] == 0x019000F0u || d[3] == 0x032000F0u) made_top_ = physical(d[1]);
       if (d[3] == 0x014000F0u && made_top_) { // the bottom screen's: the image is whole
@@ -409,6 +444,7 @@ void Gsp::run_ring() {
       job.skip = is_bottom_fb && engine_interp_ && engine_interp_->pure_replay() &&
                  engine_interp_->in_intermediate() && engine_interp_->cur_sub_idx() > 0u && !dirty_since_transfer_;
       job.skip = job.skip || (is_top_fb && right_only(physical(d[1])));
+      job.right = (d[3] >> 16) == 0x0190u && right_eye(physical(d[1]));
       if ((is_top_fb || is_bottom_fb) && engine_interp_ && engine_interp_->in_intermediate())
         dirty_since_transfer_ = false;
       break;

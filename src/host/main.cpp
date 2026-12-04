@@ -1009,6 +1009,10 @@ int main(int argc, char** argv) {
       }
     };
   };
+  engine_interp.on_quiet_job = [&](uint32_t id, const uint32_t* d) {
+    auto lock = kernel.lock();
+    gsp.run_quiet(id, d);
+  };
   engine_interp.set_present_callback([&](float alpha, bool is_last, int mode) {
     std::array<pn_screen, 2> screens{};
     {

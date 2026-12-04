@@ -86,6 +86,7 @@ public:
     kEngineRows3 = 71, // kGfxRows3 for a game where it is right only while the engine mode draws (Mario Kart 7)
     kEngineRows3Keyed = 77, // kEngineRows3 for a matrix sent from a copy on the stack: r3 the name it is followed by
     kEngineRows3DataKeyed = 78, // the same for kGfxRows3Data (no header)
+    kEngineQuietJob = 80, // r0: 8 words, a request of the GPU's queue (id, its 7 words), run now without its interrupts (Gsp::run_quiet)
   };
 
   GfxNatives(Kernel& kernel, pn_engine* engine);
