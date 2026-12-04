@@ -147,6 +147,27 @@ EngineInterp::Mtx34 EngineInterp::make_mtx34(const float m[3][4]) {
   return out;
 }
 
+// A block whose 3x3 rows lean together (over 60 degrees) and whose 3x3 columns too, taking the 3x3 at columns 0-2 and
+// at columns 1-3 (some games send the translation first: 175, 0, 0, 1 / -105, 0, 1, 0 / -290, 1, 0, 0), is no
+// transform (a turn, a scale, a shear or a projection) but a table sent as a matrix: drawn as it is, never blended.
+// Mario Party: The Top 100's text sends its letters' places so (0.96, 32.25, 33, 14 / 1, 34.25, 35, 17 / ...);
+// blended, the letters between showed for a picture (the best time under the crown read "7:", "5:3", "3:").
+static bool is_table(const float (*m)[4]) {
+  auto leans = [&](bool rows, int c0) {
+    for (int i = 0; i < 3; ++i)
+      for (int j = i + 1; j < 3; ++j) {
+        float d = 0.0f, ni = 0.0f, nj = 0.0f;
+        for (int k = 0; k < 3; ++k) {
+          const float x = rows ? m[i][c0 + k] : m[k][c0 + i], y = rows ? m[j][c0 + k] : m[k][c0 + j];
+          d += x * y, ni += x * x, nj += y * y;
+        }
+        if (ni > 1e-12f && nj > 1e-12f && d * d > 0.25f * ni * nj) return true;
+      }
+    return false;
+  };
+  return leans(true, 0) && leans(false, 0) && leans(true, 1) && leans(false, 1);
+}
+
 void EngineInterp::interp_mtx34(const Mtx34& a, const Mtx34& b, float alpha, float out[3][4]) {
   if (std::memcmp(a.m, b.m, sizeof a.m) == 0) {
     std::memcpy(out, b.m, sizeof a.m);
@@ -181,6 +202,11 @@ void EngineInterp::interp_mtx34(const Mtx34& a, const Mtx34& b, float alpha, flo
     const float tr[3] = {a.t[0] + (b.t[0] - a.t[0]) * alpha, a.t[1] + (b.t[1] - a.t[1]) * alpha,
                          a.t[2] + (b.t[2] - a.t[2]) * alpha};
     compose(q, sc, tr, a.mirrored, out);
+    return;
+  }
+  // Not a turn and a scale: blended number by number (a sheared one), unless it is a table (is_table).
+  if (is_table(a.m) || is_table(b.m)) {
+    std::memcpy(out, b.m, sizeof a.m);
     return;
   }
   for (int i = 0; i < 3; ++i)
@@ -1737,6 +1763,7 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
                     std::memcpy(out, o34, sizeof o34);
                     std::memcpy(out[3], cur[3], 16);
                   } else {
+                    ok = !(is_table(a) || is_table(cur));
                     for (int r = 0; r < 4 && ok; ++r) {
                       for (int c = 0; c < 4; ++c) {
                         if (!std::isfinite(cur[r][c]) || !std::isfinite(a[r][c])) { ok = false; break; }
