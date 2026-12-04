@@ -678,7 +678,7 @@ void EngineInterp::subframe_present(int mode) {
   mark(is_last_ ? 0 : 6);
 }
 
-uint64_t EngineInterp::subframe_pace(bool& skip_to_last) {
+uint64_t EngineInterp::subframe_pace(bool& skip_to_last, bool by_first_refresh) {
   skip_to_last = false;
   if (is_last_ || fixed_step_) return 0;
   const auto now = Clock::now();
@@ -722,7 +722,23 @@ uint64_t EngineInterp::subframe_pace(bool& skip_to_last) {
   // images fit, lost half of them (59 a second for 118.6).
   static const char* by_refresh = std::getenv("CTRN_BUDGET_REFRESH_US");
   const bool past_refresh = by_refresh && exact_ && left >= 1 && ends_s > by_s - 0.0075 + std::atof(by_refresh) * 1e-6;
-  if (past_refresh || too_many || elapsed_s + reserve_s >= tick_period_s_) {
+  // The four main Pokemon games (by_first_refresh) draw their own image last and run its list at the step's first
+  // refresh: drawn past it, it waits for the next one and the step lasts a refresh more (Pokemon X's battles: 5 % of the
+  // steps 50 ms long, the game 3.5 % slow, 122 images a second). One more image added only when, at the usual time,
+  // it ends 1.5 ms before that refresh (measured: the own image started 15.2 ms into the step made the refresh at 16.7,
+  // started at 16.9 it did not).
+  bool past_first = false;
+  if (by_first_refresh && exact_ && left >= 1) {
+    // from the game's last refresh (gsp's vblank; the host's refresh_due_ns_ fell 8 ms into the step, not at 16.7)
+    const int64_t period = refresh_period_ns_.load(std::memory_order_relaxed);
+    if (int64_t refresh = last_refresh_ns_.load(std::memory_order_relaxed); period > 0 && refresh > 0) {
+      const int64_t from = step_from_ns_.load(std::memory_order_relaxed);
+      while (refresh - period > from + period / 4) refresh -= period;
+      while (refresh <= from + period / 4) refresh += period;
+      past_first = elapsed_s + ema_sub_s_ + 0.0015 > static_cast<double>(refresh - from) / 1e9;
+    }
+  }
+  if (past_first || past_refresh || too_many || elapsed_s + reserve_s >= tick_period_s_) {
     skip_to_last = true;
     ++subframes_skipped_;
     // CTRN_ENGINE_SKIP_LOG=1: each image given up, where in the step and why

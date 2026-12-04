@@ -229,7 +229,9 @@ RECOMP_OVERRIDE(0x001117A4) {
         const uint32_t count = ctx->r[0] ? ctx->r[0] : 1u;
         for (uint32_t sub = 0; sub + 1u < count; ++sub) {
             if (!oras_image_between(ctx, self, sub, count)) return;
-            ctx->r[12] = 63u; /* the pace: when late, straight to the last */
+            /* the pace: when late, straight to the last; RF1: this image of the game's own drawn before the
+               step's first refresh, whose list runs at it (past it, the step lasted a refresh more) */
+            ctx->r[0] = 0x52463100u, ctx->r[12] = 63u;
             SVC(0x001117A4u, 0xF0u);
             if (ctx->r[2]) break;
         }

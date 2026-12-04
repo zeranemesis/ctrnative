@@ -159,7 +159,8 @@ public:
 
   // Called right after nngxStartCmdlist (GPU execution done) + unlockGfx: computes exact sleep duration to hit
   // the next 144 Hz slot without double-counting GPU render time, and sets skip_to_last if budget is nearly spent.
-  uint64_t subframe_pace(bool& skip_to_last);
+  // by_first_refresh: the game's own image must be drawn before the step's first refresh (native 63, r0 'RF1')
+  uint64_t subframe_pace(bool& skip_to_last, bool by_first_refresh = false);
 
   // Camera registration from nw::gfx setCamera(ctx, camera, force).
   void note_camera(uint32_t camera_ptr);

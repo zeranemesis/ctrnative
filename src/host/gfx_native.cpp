@@ -851,7 +851,7 @@ bool GfxNatives::call(Thread& thread, uint32_t which) {
   case kEngineSubframePace:
     if (engine_interp_) {
       bool skip = false;
-      const uint64_t sleep_ns = engine_interp_->subframe_pace(skip);
+      const uint64_t sleep_ns = engine_interp_->subframe_pace(skip, r[0] == 0x52463100u); // 'RF1': see subframe_pace
       thread.ctx.r[0] = static_cast<uint32_t>(sleep_ns & 0xFFFFFFFFull);
       thread.ctx.r[1] = static_cast<uint32_t>(sleep_ns >> 32);
       thread.ctx.r[2] = skip ? 1u : 0u;
