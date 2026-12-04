@@ -22,7 +22,10 @@ enum { MGWT_G_NNGX = 0x00727BF8u, MGWT_SENTINEL = 0x001D9640u };
 enum { MGWT_SURFACES = 2 };
 static const uint32_t mgwt_surface[MGWT_SURFACES] = {0x1F000000u, 0x1F300000u}; /* the top screen's colour and depth (VRAM) */
 static const uint32_t mgwt_size[MGWT_SURFACES] = {0x298000u, 0x148000u};
-static const uint32_t mgwt_copy[MGWT_SURFACES] = {0x15F00000u, 0x16200000u}; /* their copies (linear memory) */
+/* their copies: at the top of the console's system FCRAM region (0x18000000-0x1A000000; the host gives out only its bottom, to
+ * the CRO modules a game loads, none here), not the game's own linear heap (0x14000000-0x17398000 here): at 0x15F00000 and
+ * 0x16200000 they overwrote the live data of the game's heap, a crash a few seconds in at 120 and 144 Hz */
+static const uint32_t mgwt_copy[MGWT_SURFACES] = {0x19800000u, 0x19C00000u};
 static uint32_t g_mgwt_swapped = 0u; /* the step's swap done here: the game's own at 0x0010F8BC left out */
 
 static inline int mgwt_call_arm(Context *ctx, uint32_t entry) {
