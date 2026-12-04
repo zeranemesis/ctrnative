@@ -195,7 +195,10 @@ RECOMP_OVERRIDE(0x001D963C) {
             mem_write32(ctx, MGWT_G_NNGX + 0x150u, swap1);
         }
 
-        ctx->r[0] = 2u; /* into the host's queue, shown from there at the display's own pace */
+        /* into the host's queue, shown from there at the display's own pace: the picture this image's transfer made
+         * (7), not the buffer swapped to, which every image of the step put back to the one of the step before (all
+         * the images of a step showed that step's last picture, made a step before) */
+        ctx->r[0] = 7u;
         ctx->r[12] = 54u;
         SVC(0x001D963Cu, 0xF0u);
 

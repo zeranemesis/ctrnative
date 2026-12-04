@@ -96,6 +96,10 @@ public:
   // bottom picture made, not the one of the buffers the game swaps to
   void set_bottom_kept() { bottom_kept_.store(true, std::memory_order_relaxed); }
   bool bottom_kept() const { return enabled() && bottom_kept_.load(std::memory_order_relaxed); }
+  // the game's override puts each image back in the buffers the game will swap to a step later (native 54, r0 = 7):
+  // the host shows the top screen's picture the last transfer made, not the one of the buffers the game swaps to
+  void set_top_made() { top_made_.store(true, std::memory_order_relaxed); }
+  bool top_made() const { return enabled() && top_made_.load(std::memory_order_relaxed); }
   void step_waiting(uint32_t counted = 0, uint32_t needed = 0) {
     told_counted_ = counted, told_needed_ = needed;
     step_told_ = true, step_busy_.store(false, std::memory_order_relaxed);
@@ -264,7 +268,7 @@ private:
   std::atomic<bool> step_busy_{false};
   std::atomic<int64_t> step_from_ns_{0};
   bool step_told_ = false; // this game's override calls step_waiting()
-  std::atomic<bool> bottom_kept_{false};
+  std::atomic<bool> bottom_kept_{false}, top_made_{false};
   float told_ms_ = 0;
   uint32_t told_counted_ = 0, told_needed_ = 0; // the game's own count of refreshes since its last step, and a step's
   std::atomic<int64_t> told_ns_{0};

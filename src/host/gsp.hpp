@@ -37,6 +37,11 @@ public:
   void last_bottom(std::array<pn_screen, 2>& s) const {
     if (const uint32_t made = made_bottom_.load(std::memory_order_relaxed)) s[1].address = s[1].right = made;
   }
+  // the top screen as the last transfer to it left it (EngineInterp::top_made)
+  // shortcut: the right eye stays the one the game swapped to; with the 3D on it is a step behind, to pair if needed
+  void last_top(std::array<pn_screen, 2>& s) const {
+    if (const uint32_t made = made_top_any_.load(std::memory_order_relaxed)) s[0].address = made, s[0].right = stereo_ ? s[0].right : made;
+  }
   std::atomic<bool> show_pictures{false};
 
   // a request to the service (with the kernel's lock); false when not there yet
@@ -103,7 +108,7 @@ private:
   bool dirty_since_transfer_ = true;
   bool stereo_ = false;
   uint32_t made_top_ = 0; // the top screen's picture the last transfer made (physical)
-  std::atomic<uint32_t> made_bottom_{0};
+  std::atomic<uint32_t> made_bottom_{0}, made_top_any_{0}; // the last pictures made, without show_pictures too
   std::vector<uint32_t> top_left_, top_right_; // the top screen's framebuffers the game named, physical
   void note_top(uint32_t left, uint32_t right);
   bool right_only(uint32_t output) const;

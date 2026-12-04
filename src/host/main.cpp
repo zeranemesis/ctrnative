@@ -1016,6 +1016,7 @@ int main(int argc, char** argv) {
       gsp.apply_framebuffer_updates();
       screens = gsp.screens();
       if (engine_interp.bottom_kept()) gsp.last_bottom(screens);
+      if (engine_interp.top_made()) gsp.last_top(screens);
     }
     engine_presented.store(true, std::memory_order_relaxed);
     // CTRN_ENGINE_PRESENT_LOG=1: when each image of the engine mode is shown (ms since the one before) and its place

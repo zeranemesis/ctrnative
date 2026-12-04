@@ -337,6 +337,8 @@ void Gsp::execute(const Job& job) {
     }
     // the bottom screen's picture: 320 lines of 240 pixels, or of 256 (Mario Kart 7)
     if (!job.skip && (d[3] == 0x014000F0u || d[3] == 0x01400100u)) made_bottom_.store(physical(d[1]), std::memory_order_relaxed);
+    // the top screen's: 400 lines (240 wide, or 480 with both eyes as Mario Golf makes it)
+    if (!job.skip && (d[3] >> 16) == 0x0190u) made_top_any_.store(physical(d[1]), std::memory_order_relaxed);
     if (!job.skip && show_pictures.load(std::memory_order_relaxed) && on_picture) {
       if (d[3] == 0x019000F0u || d[3] == 0x032000F0u) made_top_ = physical(d[1]);
       if (d[3] == 0x014000F0u && made_top_) { // the bottom screen's: the image is whole
