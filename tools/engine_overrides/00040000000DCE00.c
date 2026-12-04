@@ -1,15 +1,17 @@
 #include "overrides.h"
 
 /*
- * Mario Tennis Open (EUR Rev 1, 000400000007C800) - engine mode: the step's command list replayed
+ * Mario Golf: World Tour (EUR, 00040000000DCE00) - engine mode: the step's command list replayed
+ * (Camelot's engine, as Mario Tennis Open's override 000400000007C800.c; f_00117434 and f_001452FC below are that
+ * game's names, this game's own not looked for)
  *
  * Camelot's loop ends each step (30 a second, the game waits for two refreshes a step) in f_00117434(arg 0):
- * the display buffers bound, the previous list waited for and cleared (f_001452FC), then f_002F940C(clmgr) starts the
+ * the display buffers bound, the previous list waited for and cleared (f_001452FC), then f_001D963C(clmgr) starts the
  * step's list (the ring's two vectors swapped, +0x1C running, +0x18 the list run, then nngxRunCmdlist 0x001D9680),
  * the wait for the second refresh, nngxSwapbuffers(0x402) (0x0013696C, called at 0x0010F8BC), the ring turned.
- * Here, at that f_002F940C only (lr 0x0010F868), the list is run K times at once, one image per refresh of the
+ * Here, at that f_001D963C only (lr 0x0010F868), the list is run K times at once, one image per refresh of the
  * display, each with its moving matrices placed at its time by the host and shown through the host's queue; the
- * step's last image is the game's own: its list started as f_002F940C does, its pictures swapped as the game would
+ * step's last image is the game's own: its list started as f_001D963C does, its pictures swapped as the game would
  * at 0x0010F8BC, which is then left out (the game's other calls of nngxSwapbuffers run as they are).
  * nngx (same code as Majora's Mask 3D's): RunCmdlist 0x001D9680, WaitCmdlistDone 0x001D9950, Swapbuffers 0x0013696C,
  * its state 0x00727BF8.
@@ -49,7 +51,7 @@ static inline int mgwt_call_arm(Context *ctx, uint32_t entry) {
     }
 }
 
-/* f_002F940C(r0 = the command list ring): start the step's list */
+/* f_001D963C(r0 = the command list ring): start the step's list */
 RECOMP_OVERRIDE(0x001D963C) {
     const uint32_t ring = ctx->r[0];
     const uint32_t saved_lr = ctx->r[14];
@@ -163,7 +165,7 @@ RECOMP_OVERRIDE(0x001D963C) {
         mem_write8(ctx, MGWT_G_NNGX + 0x11u, 0u);
         mem_write8(ctx, MGWT_G_NNGX + 0x12u, 0u);
 
-        if (is_last) { /* f_002F940C's own work before the run: the ring's two vectors swapped, the list marked run */
+        if (is_last) { /* f_001D963C's own work before the run: the ring's two vectors swapped, the list marked run */
             for (uint32_t w = 0; w < 4u; ++w) {
                 const uint32_t a = mem_read32(ctx, ring + 0x350u + w * 4u);
                 mem_write32(ctx, ring + 0x350u + w * 4u, mem_read32(ctx, ring + 0x360u + w * 4u));
