@@ -945,6 +945,12 @@ ENGINE_PROFILES = {
     0x0004000000132800: ("mlpj_144hz.c",      30),  # Mario & Luigi: Paper Jam Bros. (EUR)
     0x00040000001B9000: ("mlss_144hz.c",      60),  # Mario & Luigi: Superstar Saga + Bowser's Minions (EUR)
     0x00040000001A0500: ("smm_144hz.c",       60),  # Super Mario Maker for Nintendo 3DS (EUR)
+    0x00040000001D1500: ("mlbis_144hz.c",     30),  # Mario & Luigi: Bowser's Inside Story + Bowser Jr.'s Journey (EUR)
+    0x000400000019BE00: ("mpsr_144hz.c",      30),  # Mario Party: Star Rush (EUR)
+    0x00040000000DCE00: ("mgwt_144hz.c",      30),  # Mario Golf: World Tour (EUR)
+    0x00040000001C4D00: ("mpt100_144hz.c",    30),  # Mario Party: The Top 100 (EUR)
+    0x0004000000188D00: ("mss_144hz.c",       30),  # Mario Sports Superstars (EUR)
+    0x00040000000BA900: ("pmdgti_144hz.c",    30),  # Pokémon Mystery Dungeon: Gates to Infinity (EUR)
 }
 
 
