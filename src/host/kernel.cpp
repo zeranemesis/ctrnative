@@ -795,6 +795,7 @@ void Kernel::block(Thread& self, std::unique_lock<std::mutex>& lock) {
 
 void Kernel::advance_to(uint64_t ns, std::unique_lock<std::mutex>& lock) {
   target_ns_ = ns;
+  host_turn_ = false;
   wake_timekeeper_.notify_all(); // the timekeeper, and a thread holding the core for the host (spend_slice)
   const auto host_turn = [&] {
     if (stopped_) return true;
@@ -812,6 +813,9 @@ void Kernel::advance_to(uint64_t ns, std::unique_lock<std::mutex>& lock) {
                  running_ ? running_->id : 0u, running_pc(), running_ ? running_->ctx.r[14] : 0u);
     stop("fixed step stalled");
   }
+  // until the next advance_to: the host's signals (refresh, GSP, HID, audio) all land before a game thread runs.
+  // A thread the keeper woke meanwhile ran alongside them, in an order of real time: under load, another run
+  host_turn_ = true;
 }
 
 void Kernel::virtual_keeper(std::unique_lock<std::mutex>& lock) {
@@ -819,7 +823,7 @@ void Kernel::virtual_keeper(std::unique_lock<std::mutex>& lock) {
   // to where the host waits (its next audio block or frame), never by the host's clock; the same run, the same game
   while (!stopped_) {
     pass();
-    if (!running_) {
+    if (!running_ && !host_turn_) {
       if (Thread* next = pick()) {
         hand_to(next);
         if (fibers_) {

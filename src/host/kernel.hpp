@@ -269,6 +269,7 @@ private:
   uint64_t vt_ns_ = 0, target_ns_ = 0;
   static constexpr uint64_t kSvcNanoseconds = 1000;
   bool holding_ = false; // fixed step: the running thread spent its slice up to the host's target and waits for it
+  bool host_turn_ = false; // fixed step: the host's target reached, the host at its turn; no game thread gets the core
   const Thread* time_still_ = nullptr; // set_time_still
   std::condition_variable reached_;
   Clock::time_point idle_since_{};
