@@ -15,6 +15,18 @@
  * thread would (nngx's slots put back after: the thread's own show later shows the same buffers) and handed to the
  * host's queue. The step's last image is the game's own list. Same nngx library as Superstar Saga's: the list's
  * 28-byte requests at cl+0x18, count cl+0x20.
+ *
+ * What the list carries and the host does not place: measured on M1-1 and in the editor, two lists one step apart
+ * differ by the view matrices alone (13 uploads of the 3x4 view, the world's camera: tiles and sprites are in world
+ * coordinates, parallax layers each have their own translation) and by the ring of two vertex buffers (their addresses
+ * alternate at every step); the host left the view at the step's place in every image (scrolling frozen between two
+ * steps: 0 of 39 scrolling steps in order in M1-1, 43 of 195 in the editor). Here the view is placed by this file,
+ * word by word, in the list's own buffers at each image's alpha, and put back after the image (see smm_find_views).
+ *
+ * Why not a redraw (the 3D Land way): the draw (f_00138E60, the scene's virtual +0x4C..+0x60) writes the render system's
+ * list ring (rs+0x23c) and alternates the two vertex buffers at each call, so each extra call changes the game's own
+ * state (a ring slot, the vertex ring) unless all of it is saved and put back; and nothing else is left to place:
+ * what moves on screen is in the list's uniforms (view matrices here, the objects' own matrices the host places).
  */
 
 enum {
@@ -24,7 +36,7 @@ enum {
 
 static uint32_t g_smm_reenter = 0u;
 
-static inline int smm_call_arm(Context *ctx, uint32_t entry) {
+static inline int smm_call_arm_inner(Context *ctx, uint32_t entry) {
     ctx->r[14] = SMM_SENTINEL;
     ctx->thumb = entry & 1u;
     ctx->r[15] = entry & (ctx->thumb ? ~1u : ~3u);
@@ -48,6 +60,15 @@ static inline int smm_call_arm(Context *ctx, uint32_t entry) {
     }
 }
 
+/* The nested call has its own slices: the caller's budget (what the kernel charges the game's time for) is put back
+ * after it, or the game's time drifts from the engine-off run. */
+static inline int smm_call_arm(Context *ctx, uint32_t entry) {
+    const int32_t budget = ctx->budget;
+    const int ok = smm_call_arm_inner(ctx, entry);
+    ctx->budget = budget;
+    return ok;
+}
+
 /* 0x00108BDC(display, left, right, stride, [sp] format): one screen's picture shown */
 static int smm_show(Context *ctx, uint32_t display, uint32_t left, uint32_t right, uint32_t stride, uint32_t format) {
     const uint32_t sp = ctx->r[13];
@@ -57,6 +78,61 @@ static int smm_show(Context *ctx, uint32_t display, uint32_t left, uint32_t righ
     const int ok = smm_call_arm(ctx, SMM_SHOW);
     ctx->r[13] = sp;
     return ok;
+}
+
+/* The camera of the world: the view matrix (3 rows, 12 words: uniform 0x5A of the vertex shader, 0x04 of the geometry
+ * shader) each draw of the list uploads. The game scrolls by it alone (the tiles and sprites are in world
+ * coordinates), once a step: the replayed list kept it at the step's place in every image. It is placed here, in the
+ * list's own words, at each image's time (between the step before's and this one's), put back after the image. */
+enum { SMM_VIEWS = 64 };
+static uint32_t g_smm_view_prev[SMM_VIEWS][12];
+static uint32_t g_smm_view_prev_n = 0u;
+
+static uint32_t smm_find_views(Context *ctx, const uint32_t *reqs, uint32_t nreq, uint32_t *at) {
+    uint32_t n = 0u;
+    for (uint32_t q = 0; q < nreq; ++q) {
+        const uint32_t *r = reqs + q * 7u;
+        if ((r[0] & 0xFFu) != 1u) continue;
+        const uint32_t base = r[1], words = (r[2] & ~3u) / 4u;
+        uint32_t vs = 0u, gs = 0u; /* the uniform each shader's next upload goes to (bit 31: floats of 32 bits) */
+        for (uint32_t i = 0; i + 2u <= words;) {
+            const uint32_t first = mem_read32(ctx, base + i * 4u), hdr = mem_read32(ctx, base + (i + 1u) * 4u);
+            const uint32_t reg = hdr & 0xFFFFu, extra = (hdr >> 20) & 0xFFu;
+            if (reg >= 0x300u || i + 2u + extra > words) break;
+            if (reg == 0x2C0u) vs = first;
+            else if (reg == 0x290u) gs = first;
+            else if (extra == 11u && n < SMM_VIEWS && ((reg == 0x2C1u && vs == 0x8000005Au) || (reg == 0x291u && gs == 0x80000004u)))
+                at[n++] = base + i * 4u;
+            i += 2u + extra;
+            i += i & 1u;
+        }
+    }
+    return n;
+}
+
+/* the 12 words of a view as the list holds them: the first, then the 11 after the header word */
+static void smm_view_read(Context *ctx, uint32_t at, uint32_t *w) {
+    w[0] = mem_read32(ctx, at);
+    for (uint32_t k = 1; k < 12u; ++k) w[k] = mem_read32(ctx, at + (k + 1u) * 4u);
+}
+static void smm_view_write(Context *ctx, uint32_t at, const uint32_t *w) {
+    mem_write32(ctx, at, w[0]);
+    for (uint32_t k = 1; k < 12u; ++k) mem_write32(ctx, at + (k + 1u) * 4u, w[k]);
+}
+
+/* prev + alpha * (cur - prev), word by word; 0 when they are not the same camera one step apart (a cut, a zoom) */
+static int smm_view_between(const uint32_t *prev, const uint32_t *cur, float alpha, uint32_t *out) {
+    for (uint32_t k = 0; k < 12u; ++k) {
+        float a, b;
+        __builtin_memcpy(&a, &prev[k], 4);
+        __builtin_memcpy(&b, &cur[k], 4);
+        const float d = b - a;
+        if (!(d == d) || d > 64.0f || d < -64.0f) return 0;
+        if ((k & 3u) != 0u && (d > 0.5f || d < -0.5f)) return 0; /* only the translation (word 0 of each row) moves that far */
+        const float v = a + d * alpha;
+        __builtin_memcpy(&out[k], &v, 4);
+    }
+    return 1;
 }
 
 /* nngxRunCmdlist() */
@@ -113,6 +189,11 @@ RECOMP_OVERRIDE(0x0010C90C) {
         top[tops++] = (int32_t)i;
     }
 
+    uint32_t view_at[SMM_VIEWS], view_cur[SMM_VIEWS][12], view_out[12];
+    const uint32_t views = smm_find_views(ctx, reqs, saved_20, view_at);
+    for (uint32_t v = 0; v < views; ++v) smm_view_read(ctx, view_at[v], view_cur[v]);
+    const uint32_t views_known = views == g_smm_view_prev_n; /* the same draws as the step before: each with its own */
+
     /* the pictures the display thread will show: the list's buffer index (+0x22), as f_00218BC4 reads it */
     const uint32_t idx = mem_read8(ctx, list + 0x22u);
     const uint32_t top_left = mem_read32(ctx, rs + 0x10u + idx * 4u), top_right = mem_read32(ctx, rs + 0x80u + idx * 4u);
@@ -143,6 +224,12 @@ RECOMP_OVERRIDE(0x0010C90C) {
         ctx->r[12] = 52u;
         SVC(0x0010C90Cu, 0xF0u);
         const uint32_t is_last = ctx->r[1];
+        float alpha;
+        __builtin_memcpy(&alpha, &ctx->r[0], 4);
+        uint32_t placed = 0u;
+        if (alpha < 0.999f && views_known) /* as the host places its matrices: an image not at the step's end, the last one too when it falls between two steps */
+            for (uint32_t v = 0; v < views; ++v)
+                if (smm_view_between(g_smm_view_prev[v], view_cur[v], alpha, view_out)) smm_view_write(ctx, view_at[v], view_out), ++placed;
 
         uint32_t n = 0u; /* the list without the requests run for nothing */
         for (uint32_t i = 0; i < saved_20; ++i) {
@@ -167,6 +254,8 @@ RECOMP_OVERRIDE(0x0010C90C) {
         int ok = smm_call_arm(ctx, SMM_RUN);        /* nngxRunCmdlist */
         if (ok) ok = smm_call_arm(ctx, SMM_WAIT);   /* nngxWaitCmdlistDone */
         g_smm_reenter = 0u;
+        if (placed)
+            for (uint32_t v = 0; v < views; ++v) smm_view_write(ctx, view_at[v], view_cur[v]); /* the game's own words back */
 
         ctx->r[12] = 53u; /* subframe_end */
         SVC(0x0010C90Cu, 0xF0u);
@@ -188,6 +277,9 @@ RECOMP_OVERRIDE(0x0010C90C) {
             if (ctx->r[2] && sub + 1u < sub_count - 1u) sub = sub_count - 2u;
         }
     }
+    for (uint32_t v = 0; v < views; ++v)
+        for (uint32_t k = 0; k < 12u; ++k) g_smm_view_prev[v][k] = view_cur[v][k];
+    g_smm_view_prev_n = views;
     /* the list left as the last image ran it (done: the render system's wait at the next step returns at once) */
     for (uint32_t w = 0; w < 8u; ++w) ctx->r[4 + w] = keep[w];
     ctx->r[13] = keep[8];
