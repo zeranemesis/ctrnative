@@ -185,6 +185,32 @@ uint16_t crc16(const uint8_t* bytes, size_t size) { // CCITT (0x1021, from 0), a
   return crc;
 }
 
+// A save's secure values (anti-rollback, FS's Set/GetSaveDataSecureValue): kept by the console outside the save, here
+// next to it, <save>.secure, records of {slot, 0, value lo, value hi}; a save's working copy (.work) shares its save's
+std::filesystem::path secure_file(std::filesystem::path save) {
+  if (save.extension() == ".work") save.replace_extension();
+  return save.string() + ".secure";
+}
+
+bool secure_get(const std::filesystem::path& save, uint32_t slot, uint64_t& value) {
+  std::ifstream in(secure_file(save), std::ios::binary);
+  for (uint32_t r[4]; in.read(reinterpret_cast<char*>(r), sizeof r);)
+    if (r[0] == slot) return value = r[2] | uint64_t{r[3]} << 32, true;
+  return false;
+}
+
+void secure_set(const std::filesystem::path& save, uint32_t slot, uint64_t value) {
+  std::vector<uint32_t> records;
+  {
+    std::ifstream in(secure_file(save), std::ios::binary);
+    for (uint32_t r[4]; in.read(reinterpret_cast<char*>(r), sizeof r);)
+      if (r[0] != slot) records.insert(records.end(), r, r + 4);
+  }
+  records.insert(records.end(), {slot, 0u, uint32_t(value), uint32_t(value >> 32)});
+  std::ofstream(secure_file(save), std::ios::binary)
+      .write(reinterpret_cast<const char*>(records.data()), std::streamsize(records.size() * 4));
+}
+
 // The console's Mii database (CFL_DB.dat of the shared extra data F000000B), the owner's Mii its first: the games'
 // Mii library reads the "personal Mii" there (Super Mario Maker stops without one). Laid out as that library
 // writes an empty one (compared byte for byte): "CFOG", 100 Miis of 0x5C from 8, "CFHE" and 3000 empty links,
@@ -324,7 +350,7 @@ bool Services::handle(Kernel& kernel, Thread& thread, const std::string& service
     static const bool log = std::getenv("CTRN_FS_LOG") != nullptr;
     if (log) std::printf("[fs] command %04x (%08x %08x %08x %08x %08x %08x)%c", command, c[1], c[2], c[3], c[4], c[5], c[6], 10);
     switch (command) {
-    case 0x0801: case 0x0861: case 0x0840: case 0x085A: case 0x085D: case 0x086E:
+    case 0x0801: case 0x0861: case 0x0840: case 0x085A: case 0x085D:
       reply(c, command);
       return true;
     case 0x0812: reply(c, command, {512u << 20, 0}); return true;                 // GetFreeBytes
@@ -332,9 +358,31 @@ bool Services::handle(Kernel& kernel, Thread& thread, const std::string& service
     case 0x0814: case 0x0815: case 0x0849: reply(c, command, {0x200, 0x4000, 0x80000, 0x80000}); return true;
     case 0x0817: case 0x0818: case 0x0821: case 0x083D: reply(c, command, {1}); return true;
     case 0x0862: fs_priority_ = c[1], reply(c, command); return true;
-    // GetThisSaveDataSecureValue(slot): the save's anti-rollback value; none was ever set here (a new save):
-    // exists 0, not a game card's, value 0
-    case 0x086F: reply(c, command, {0, 0, 0, 0}); return true;
+    // the save's anti-rollback values (secure_get): SetThisSaveDataSecureValue(slot, value) and Get(slot), the game's own
+    // save; SetSaveDataSecureValue(archive, slot, value, flush) and Get(archive, slot), an open save's. Get answers
+    // exists, not a game card's, the value (0 when never set)
+    case 0x086E: secure_set(save_root(), c[1], c[2] | uint64_t{c[3]} << 32), reply(c, command); return true;
+    case 0x0875: case 0x0876: {
+      const auto found = archives_.find(c[1] | uint64_t{c[2]} << 32);
+      if (found == archives_.end() || found->second == kSelfNcch) {
+        c[0] = header(command, 1, 0), c[1] = 0xC8804465; // an invalid archive handle
+        return true;
+      }
+      if (command == 0x0875) {
+        secure_set(found->second, c[3], c[4] | uint64_t{c[5]} << 32), reply(c, command);
+        return true;
+      }
+      uint64_t value = 0;
+      const bool exists = secure_get(found->second, c[3], value);
+      reply(c, command, {exists, 0, uint32_t(value), uint32_t(value >> 32)});
+      return true;
+    }
+    case 0x086F: {
+      uint64_t value = 0;
+      const bool exists = secure_get(save_root(), c[1], value);
+      reply(c, command, {exists, 0, uint32_t(value), uint32_t(value >> 32)});
+      return true;
+    }
     case 0x080C: { // OpenArchive(archive, path type, path size, <path>)
       uint32_t path[3] = {};
       kernel.memory().read(c[5], path, std::min<uint32_t>(c[3], sizeof path));
