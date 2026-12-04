@@ -954,6 +954,7 @@ ENGINE_PROFILES = {
     0x0004000000054900: ("msl2012_144hz.c",   30),  # Mario & Sonic at the London 2012 Olympic Games (EUR)
     0x000400000017E300: ("msr2016_144hz.c",   30),  # Mario & Sonic at the Rio 2016 Olympic Games (EUR)
     0x000400000017EB00: ("hwl_144hz.c",       30),  # Hyrule Warriors Legends (EUR)
+    0x0004000000066D00: ("rumble_144hz.c",    30),  # Super Pokemon Rumble (EUR Rev 1)
 }
 
 
