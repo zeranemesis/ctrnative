@@ -9,15 +9,19 @@ from pathlib import Path
 
 FONT_OFFSET = 0x80     # the font after the status word and the rest of the block's header
 SECTION_BODY = 8       # section pointers point past a section's magic and size
-CELL_W = CELL_H = 24
-STRIDE = CELL_W + 1    # cells a pixel apart on the sheet
-SHEET_W = SHEET_H = 256
-COLUMNS, ROWS = SHEET_W // STRIDE, SHEET_H // STRIDE
+CELL_W, CELL_H = 26, 31
+STRIDE_X, STRIDE_Y = CELL_W + 1, CELL_H + 1  # cells a pixel apart on the sheet
+# One row of cells per sheet, the sheet exactly as high as a cell with its border: the games do not read the rows of
+# cells the same way (Super Mario Maker from the sheet's first line down, Mario Party: Island Tour from its last line
+# up), and with one row both read the same line of the sheet (to a texel).
+SHEET_W, SHEET_H = 1024, STRIDE_Y
+COLUMNS, ROWS = SHEET_W // STRIDE_X, SHEET_H // STRIDE_Y
 SHEET_FORMAT_A4 = 11   # 4-bit alpha, as the console's sheets
 SHEET_ALIGN = 0x80
 BLOCK_LIMIT = 0x332000 # the console's font block: no title maps more
 DIRECT_RUN = 16        # characters in a row that get a map of their own
-EM, BASELINE = 22.0, 20
+EM, BASELINE = 24.0, 22
+LINE_H = 26            # the font's height (its glyphs are scaled to a text's size by it)
 
 
 def characters():
@@ -132,11 +136,11 @@ def build():
     unknown = next((i for i, (code, *_) in enumerate(faces) if code == ord("?")), 0)
     out[finf:finf + 4] = b"FINF"
     p32(finf + 4, 0x20)
-    out[finf + 8], out[finf + 9] = 1, CELL_H + 1  # glyph sheets; line feed
+    out[finf + 8], out[finf + 9] = 1, LINE_H + 1  # glyph sheets; line feed
     p16(finf + 10, unknown)
     out[finf + 12], out[finf + 13], out[finf + 14], out[finf + 15] = 0, CELL_W, default_advance, 1  # UTF-16
     p32(finf + 16, tglp + SECTION_BODY), p32(finf + 20, cwdh + SECTION_BODY), p32(finf + 24, cmaps[0] + SECTION_BODY)
-    out[finf + 28], out[finf + 29], out[finf + 30] = CELL_H, CELL_W, BASELINE
+    out[finf + 28], out[finf + 29], out[finf + 30] = LINE_H, CELL_W, BASELINE
     out[tglp:tglp + 4] = b"TGLP"
     p32(tglp + 4, cwdh - tglp)
     out[tglp + 8], out[tglp + 9], out[tglp + 10] = CELL_W, CELL_H, BASELINE
@@ -146,14 +150,12 @@ def build():
     p32(tglp + 28, sheet_at)
     for index, (code, alpha, *_rest) in enumerate(faces):
         sheet, cell = divmod(index, per_sheet)
-        cx, cy = (cell % COLUMNS) * STRIDE + 1, (cell // COLUMNS) * STRIDE + 1
+        cx, cy = (cell % COLUMNS) * STRIDE_X + 1, (cell // COLUMNS) * STRIDE_Y + 1
         for y in range(CELL_H):
             for x in range(CELL_W):
                 a = alpha[y * CELL_W + x]
                 if a:
-                    # rows of cells from the sheet's first line down, as the console's fonts (NSMB2's MessageFont14
-                    # fills its last sheet from there) and as Super Mario Maker reads it. Mario Party: Island Tour
-                    # alone draws the players' names from the mirror row with this: a fault of its path, still open.
+                    # a cell's lines from the sheet's first line down (its only row of cells fills the sheet)
                     texel = morton(cx + x, cy + y, SHEET_W)
                     out[sheet_at + sheet * sheet_size + texel // 2] |= a << (4 * (texel & 1))  # low nibble first
     out[cwdh:cwdh + 4] = b"CWDH"
