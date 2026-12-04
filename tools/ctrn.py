@@ -951,7 +951,7 @@ ENGINE_PROFILES = {
     0x00040000001C4D00: ("mpt100_144hz.c",    30),  # Mario Party: The Top 100 (EUR)
     0x0004000000188D00: ("mss_144hz.c",       30),  # Mario Sports Superstars (EUR)
     0x00040000000BA900: ("pmdgti_144hz.c",    30),  # Pokémon Mystery Dungeon: Gates to Infinity (EUR)
-    0x0004000000054900: ("msl2012_144hz.c",   60),  # Mario & Sonic at the London 2012 Olympic Games (EUR)
+    0x0004000000054900: ("msl2012_144hz.c",   30),  # Mario & Sonic at the London 2012 Olympic Games (EUR)
     0x000400000017E300: ("msr2016_144hz.c",   60),  # Mario & Sonic at the Rio 2016 Olympic Games (EUR)
     0x000400000017EB00: ("hwl_144hz.c",       30),  # Hyrule Warriors Legends (EUR)
 }
