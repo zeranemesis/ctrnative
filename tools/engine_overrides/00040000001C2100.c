@@ -17,7 +17,7 @@
 static uint32_t g_br_reenter = 0u;
 static uint32_t g_br_need_finish = 0u;
 
-static inline int br_call_arm(Context *ctx, uint32_t entry, uint32_t sentinel) {
+static inline int br_call_arm_inner(Context *ctx, uint32_t entry, uint32_t sentinel) {
     ctx->r[14] = sentinel;
     ctx->thumb = entry & 1u;
     ctx->r[15] = entry & (ctx->thumb ? ~1u : ~3u);
@@ -41,6 +41,14 @@ static inline int br_call_arm(Context *ctx, uint32_t entry, uint32_t sentinel) {
         if (ctx->exit == EXIT_UNWIND && ctx->host->lookup(ctx, ctx->r[15] | ctx->thumb)) continue;
         if (ctx->exit) return 0;
     }
+}
+
+/* the caller's budget (what the kernel charges the game's time for) kept across the nested call */
+static inline int br_call_arm(Context *ctx, uint32_t entry, uint32_t sentinel) {
+    const int32_t budget = ctx->budget;
+    const int ok = br_call_arm_inner(ctx, entry, sentinel);
+    ctx->budget = budget;
+    return ok;
 }
 
 /* RenderFrame(r0 = app, r1 = scene) at 0x00103664 */

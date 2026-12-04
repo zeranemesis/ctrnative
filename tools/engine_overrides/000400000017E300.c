@@ -24,7 +24,7 @@
 
 enum { MSR_G_NNGX = 0x008C81B8u, MSR_SENTINEL = 0x00718610u };
 
-static inline int msr_call_arm(Context *ctx, uint32_t entry) {
+static inline int msr_call_arm_inner(Context *ctx, uint32_t entry) {
     ctx->r[14] = MSR_SENTINEL;
     ctx->thumb = entry & 1u;
     ctx->r[15] = entry & (ctx->thumb ? ~1u : ~3u);
@@ -45,6 +45,14 @@ static inline int msr_call_arm(Context *ctx, uint32_t entry) {
         if (ctx->exit == EXIT_UNWIND && ctx->host->lookup(ctx, ctx->r[15] | ctx->thumb)) continue;
         if (ctx->exit) return 0;
     }
+}
+
+/* the caller's budget (what the kernel charges the game's time for) kept across the nested call */
+static inline int msr_call_arm(Context *ctx, uint32_t entry) {
+    const int32_t budget = ctx->budget;
+    const int ok = msr_call_arm_inner(ctx, entry);
+    ctx->budget = budget;
+    return ok;
 }
 
 /* The list is run by the refresh's event on nngx's own interrupt thread, which also finishes every request of the list

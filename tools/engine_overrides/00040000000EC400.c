@@ -23,7 +23,7 @@ enum {
 static uint32_t g_albw_reenter = 0u;
 static uint32_t g_albw_swapped = 0u; /* the step's pictures shown here: the next step's swap of an older one left out */
 
-static inline int albw_call_arm(Context *ctx, uint32_t entry) {
+static inline int albw_call_arm_inner(Context *ctx, uint32_t entry) {
     ctx->r[14] = ALBW_SENTINEL;
     ctx->thumb = entry & 1u;
     ctx->r[15] = entry & (ctx->thumb ? ~1u : ~3u);
@@ -45,6 +45,14 @@ static inline int albw_call_arm(Context *ctx, uint32_t entry) {
         if (ctx->exit == EXIT_UNWIND && ctx->host->lookup(ctx, ctx->r[15] | ctx->thumb)) continue;
         if (ctx->exit) return 0;
     }
+}
+
+/* the caller's budget (what the kernel charges the game's time for) kept across the nested call */
+static inline int albw_call_arm(Context *ctx, uint32_t entry) {
+    const int32_t budget = ctx->budget;
+    const int ok = albw_call_arm_inner(ctx, entry);
+    ctx->budget = budget;
+    return ok;
 }
 
 /* the address of display buffer `id` (nngx's object: id, address...; listed by id & 31 from the state +0xA4), 0 none */

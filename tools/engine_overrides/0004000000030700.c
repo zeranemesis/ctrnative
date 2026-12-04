@@ -20,7 +20,7 @@
  * on), and that path stays the console's own. */
 static uint32_t mk7_engine_draws;
 
-static inline int mk7_call_arm(Context *ctx, uint32_t entry) {
+static inline int mk7_call_arm_inner(Context *ctx, uint32_t entry) {
     const uint32_t sentinel = 0x0044EC44u;
     ctx->r[14] = sentinel;
     ctx->thumb = entry & 1u;
@@ -45,6 +45,14 @@ static inline int mk7_call_arm(Context *ctx, uint32_t entry) {
         if (ctx->exit == EXIT_UNWIND && ctx->host->lookup(ctx, ctx->r[15] | ctx->thumb)) continue;
         if (ctx->exit) return 0;
     }
+}
+
+/* the caller's budget (what the kernel charges the game's time for) kept across the nested call */
+static inline int mk7_call_arm(Context *ctx, uint32_t entry) {
+    const int32_t budget = ctx->budget;
+    const int ok = mk7_call_arm_inner(ctx, entry);
+    ctx->budget = budget;
+    return ok;
 }
 
 static inline int mk7_virtual(Context *ctx, uint32_t fw, uint32_t slot) {

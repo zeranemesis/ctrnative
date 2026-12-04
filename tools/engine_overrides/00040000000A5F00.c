@@ -27,7 +27,7 @@ static uint32_t g_pmss_reenter = 0u;
 /* the rings f_003137F0 was last given, by display (0 top, 1 bottom): left eye's, right eye's (0 none) */
 static uint32_t g_pmss_ring[2][2];
 
-static inline int pmss_call_arm(Context *ctx, uint32_t entry) {
+static inline int pmss_call_arm_inner(Context *ctx, uint32_t entry) {
     ctx->r[14] = PMSS_SENTINEL;
     ctx->thumb = entry & 1u;
     ctx->r[15] = entry & (ctx->thumb ? ~1u : ~3u);
@@ -49,6 +49,14 @@ static inline int pmss_call_arm(Context *ctx, uint32_t entry) {
         if (ctx->exit == EXIT_UNWIND && ctx->host->lookup(ctx, ctx->r[15] | ctx->thumb)) continue;
         if (ctx->exit) return 0;
     }
+}
+
+/* the caller's budget (what the kernel charges the game's time for) kept across the nested call */
+static inline int pmss_call_arm(Context *ctx, uint32_t entry) {
+    const int32_t budget = ctx->budget;
+    const int ok = pmss_call_arm_inner(ctx, entry);
+    ctx->budget = budget;
+    return ok;
 }
 
 /* the buffer of `ring` a transfer to `dest` writes into: the nearest at or below, 0 none */

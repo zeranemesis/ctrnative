@@ -24,7 +24,7 @@ enum {
 static uint32_t g_mpit_reenter = 0u;
 static uint32_t g_mpit_swapped = 0u; /* the step's pictures shown here: the next step's swap of them left out */
 
-static inline int mpit_call_arm(Context *ctx, uint32_t entry) {
+static inline int mpit_call_arm_inner(Context *ctx, uint32_t entry) {
     ctx->r[14] = MPIT_SENTINEL;
     ctx->thumb = entry & 1u;
     ctx->r[15] = entry & (ctx->thumb ? ~1u : ~3u);
@@ -46,6 +46,14 @@ static inline int mpit_call_arm(Context *ctx, uint32_t entry) {
         if (ctx->exit == EXIT_UNWIND && ctx->host->lookup(ctx, ctx->r[15] | ctx->thumb)) continue;
         if (ctx->exit) return 0;
     }
+}
+
+/* the caller's budget (what the kernel charges the game's time for) kept across the nested call */
+static inline int mpit_call_arm(Context *ctx, uint32_t entry) {
+    const int32_t budget = ctx->budget;
+    const int ok = mpit_call_arm_inner(ctx, entry);
+    ctx->budget = budget;
+    return ok;
 }
 
 /* the display buffer (nngx's objects: id, address...; listed by id & 31 from the state +0xA4) whose picture holds the

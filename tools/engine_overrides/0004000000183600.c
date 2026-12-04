@@ -21,7 +21,7 @@
 static uint32_t g_pr_reenter = 0u;
 static uint32_t g_pr_need_present = 0u;
 
-static inline int pr_call_arm(Context *ctx, uint32_t entry, uint32_t sentinel) {
+static inline int pr_call_arm_inner(Context *ctx, uint32_t entry, uint32_t sentinel) {
     ctx->r[14] = sentinel;
     ctx->thumb = entry & 1u;
     ctx->r[15] = entry & (ctx->thumb ? ~1u : ~3u);
@@ -45,6 +45,14 @@ static inline int pr_call_arm(Context *ctx, uint32_t entry, uint32_t sentinel) {
         if (ctx->exit == EXIT_UNWIND && ctx->host->lookup(ctx, ctx->r[15] | ctx->thumb)) continue;
         if (ctx->exit) return 0;
     }
+}
+
+/* the caller's budget (what the kernel charges the game's time for) kept across the nested call */
+static inline int pr_call_arm(Context *ctx, uint32_t entry, uint32_t sentinel) {
+    const int32_t budget = ctx->budget;
+    const int ok = pr_call_arm_inner(ctx, entry, sentinel);
+    ctx->budget = budget;
+    return ok;
 }
 
 /* StartCmdlist(r0 = gfx) at 0x0040A25C: defer GPU start until f_0040A2B0 when high-FPS is active */

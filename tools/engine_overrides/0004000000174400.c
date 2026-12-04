@@ -19,7 +19,7 @@ enum { PMD_G_NNGX = 0x00AC9FE0u, PMD_RUN = 0x00790248u, PMD_SENTINEL = 0x0079024
 
 static uint32_t g_pmd_reenter = 0u;
 
-static inline int pmd_call_arm(Context *ctx, uint32_t entry) {
+static inline int pmd_call_arm_inner(Context *ctx, uint32_t entry) {
     ctx->r[14] = PMD_SENTINEL;
     ctx->thumb = entry & 1u;
     ctx->r[15] = entry & (ctx->thumb ? ~1u : ~3u);
@@ -41,6 +41,14 @@ static inline int pmd_call_arm(Context *ctx, uint32_t entry) {
         if (ctx->exit == EXIT_UNWIND && ctx->host->lookup(ctx, ctx->r[15] | ctx->thumb)) continue;
         if (ctx->exit) return 0;
     }
+}
+
+/* the caller's budget (what the kernel charges the game's time for) kept across the nested call */
+static inline int pmd_call_arm(Context *ctx, uint32_t entry) {
+    const int32_t budget = ctx->budget;
+    const int ok = pmd_call_arm_inner(ctx, entry);
+    ctx->budget = budget;
+    return ok;
 }
 
 /* nngxRunCmdlist() */

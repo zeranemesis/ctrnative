@@ -10,7 +10,7 @@
 
 static uint32_t g_oras_reenter = 0u;
 
-static inline int oras_call_arm(Context *ctx, uint32_t entry, uint32_t sentinel) {
+static inline int oras_call_arm_inner(Context *ctx, uint32_t entry, uint32_t sentinel) {
     ctx->r[14] = sentinel;
     ctx->thumb = entry & 1u;
     ctx->r[15] = entry & (ctx->thumb ? ~1u : ~3u);
@@ -34,6 +34,14 @@ static inline int oras_call_arm(Context *ctx, uint32_t entry, uint32_t sentinel)
         if (ctx->exit == EXIT_UNWIND && ctx->host->lookup(ctx, ctx->r[15] | ctx->thumb)) continue;
         if (ctx->exit) return 0;
     }
+}
+
+/* the caller's budget (what the kernel charges the game's time for) kept across the nested call */
+static inline int oras_call_arm(Context *ctx, uint32_t entry, uint32_t sentinel) {
+    const int32_t budget = ctx->budget;
+    const int ok = oras_call_arm_inner(ctx, entry, sentinel);
+    ctx->budget = budget;
+    return ok;
 }
 
 /* Locate GSP shared memory base (0x1000-aligned page containing kFramebufferInfo at +0x200/+0x240) */

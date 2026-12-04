@@ -25,7 +25,7 @@
 
 enum { MSS_G_NNGX = 0x0034B648u, MSS_SENTINEL = 0x002BBBA0u, MSS_GFX_PTR = 0x0800AD3Cu, MSS_SHOW = 0x0073330Cu };
 
-static inline int mss_call_arm(Context *ctx, uint32_t entry) {
+static inline int mss_call_arm_inner(Context *ctx, uint32_t entry) {
     ctx->r[14] = MSS_SENTINEL;
     ctx->thumb = entry & 1u;
     ctx->r[15] = entry & (ctx->thumb ? ~1u : ~3u);
@@ -46,6 +46,14 @@ static inline int mss_call_arm(Context *ctx, uint32_t entry) {
         if (ctx->exit == EXIT_UNWIND && ctx->host->lookup(ctx, ctx->r[15] | ctx->thumb)) continue;
         if (ctx->exit) return 0;
     }
+}
+
+/* the caller's budget (what the kernel charges the game's time for) kept across the nested call */
+static inline int mss_call_arm(Context *ctx, uint32_t entry) {
+    const int32_t budget = ctx->budget;
+    const int ok = mss_call_arm_inner(ctx, entry);
+    ctx->budget = budget;
+    return ok;
 }
 
 /* nngxRunCmdlist(r0 = list) */

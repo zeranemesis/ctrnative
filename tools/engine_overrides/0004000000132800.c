@@ -24,7 +24,7 @@ enum { MLPJ_SENTINEL = 0x0010DB04u, MLPJ_DISPLAY = 0x007C406Cu };
 static uint32_t g_mlpj_draw = 0u; /* the override's own draw is under way (2: the right eye's): the matrices sent are the host's to place */
 static uint32_t g_mlpj_image = 0u; /* the images drawn, counted */
 
-static inline int mlpj_call_arm(Context *ctx, uint32_t entry) {
+static inline int mlpj_call_arm_inner(Context *ctx, uint32_t entry) {
     ctx->r[14] = MLPJ_SENTINEL;
     ctx->thumb = entry & 1u;
     ctx->r[15] = entry & (ctx->thumb ? ~1u : ~3u);
@@ -46,6 +46,14 @@ static inline int mlpj_call_arm(Context *ctx, uint32_t entry) {
         if (ctx->exit == EXIT_UNWIND && ctx->host->lookup(ctx, ctx->r[15] | ctx->thumb)) continue;
         if (ctx->exit) return 0;
     }
+}
+
+/* the caller's budget (what the kernel charges the game's time for) kept across the nested call */
+static inline int mlpj_call_arm(Context *ctx, uint32_t entry) {
+    const int32_t budget = ctx->budget;
+    const int ok = mlpj_call_arm_inner(ctx, entry);
+    ctx->budget = budget;
+    return ok;
 }
 
 static inline int mlpj_call(Context *ctx, uint32_t entry, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {

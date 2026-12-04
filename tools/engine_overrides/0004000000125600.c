@@ -17,7 +17,7 @@
  * of 41 ms for 33.4, and no matrix placed (the same picture drawn five times).
  */
 
-static inline int mm3d_call_arm(Context *ctx, uint32_t entry) {
+static inline int mm3d_call_arm_inner(Context *ctx, uint32_t entry) {
     const uint32_t sentinel = 0x00124EECu;
     ctx->r[14] = sentinel;
     ctx->thumb = entry & 1u;
@@ -42,6 +42,14 @@ static inline int mm3d_call_arm(Context *ctx, uint32_t entry) {
         if (ctx->exit == EXIT_UNWIND && ctx->host->lookup(ctx, ctx->r[15] | ctx->thumb)) continue;
         if (ctx->exit) return 0;
     }
+}
+
+/* the caller's budget (what the kernel charges the game's time for) kept across the nested call */
+static inline int mm3d_call_arm(Context *ctx, uint32_t entry) {
+    const int32_t budget = ctx->budget;
+    const int ok = mm3d_call_arm_inner(ctx, entry);
+    ctx->budget = budget;
+    return ok;
 }
 
 /* a display buffer object (app + 0x24 top left, + 0x50 top right, + 0x7C bottom): byte +1 the index, +4 the ids */

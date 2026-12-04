@@ -23,7 +23,7 @@ static uint32_t g_sub;     /* the image of the step being drawn */
 static uint32_t g_gfx;     /* the graphics object Present works on (its r0) */
 static uint32_t g_bypass;  /* test: the original, whatever the engine mode */
 
-static inline int hwl_call_arm(Context *ctx, uint32_t entry) {
+static inline int hwl_call_arm_inner(Context *ctx, uint32_t entry) {
     const uint32_t sentinel = 0x00120F54u;
     ctx->r[14] = sentinel;
     ctx->thumb = entry & 1u;
@@ -45,6 +45,14 @@ static inline int hwl_call_arm(Context *ctx, uint32_t entry) {
         if (ctx->exit == EXIT_UNWIND && ctx->host->lookup(ctx, ctx->r[15] | ctx->thumb)) continue;
         if (ctx->exit) return 0;
     }
+}
+
+/* the caller's budget (what the kernel charges the game's time for) kept across the nested call */
+static inline int hwl_call_arm(Context *ctx, uint32_t entry) {
+    const int32_t budget = ctx->budget;
+    const int ok = hwl_call_arm_inner(ctx, entry);
+    ctx->budget = budget;
+    return ok;
 }
 
 /* the draw frame (r0 = the system) */

@@ -52,7 +52,7 @@ static uint32_t g_mldt_world = 0u; /* where the world matrix last set was read f
 static uint32_t g_mldt_ran = 0u;  /* the list the last step ran itself (nngx's object), 0 none */
 static uint32_t g_mldt_stop = 0u; /* mldt_call_arm also stops when the code reaches it (0: only at the sentinel) */
 
-static inline int mldt_call_arm(Context *ctx, uint32_t entry) {
+static inline int mldt_call_arm_inner(Context *ctx, uint32_t entry) {
     ctx->r[14] = MLDT_SENTINEL;
     ctx->thumb = entry & 1u;
     ctx->r[15] = entry & (ctx->thumb ? ~1u : ~3u);
@@ -78,6 +78,14 @@ static inline int mldt_call_arm(Context *ctx, uint32_t entry) {
         if (ctx->exit == EXIT_UNWIND && ctx->host->lookup(ctx, ctx->r[15] | ctx->thumb)) continue;
         if (ctx->exit) return 0;
     }
+}
+
+/* the caller's budget (what the kernel charges the game's time for) kept across the nested call */
+static inline int mldt_call_arm(Context *ctx, uint32_t entry) {
+    const int32_t budget = ctx->budget;
+    const int ok = mldt_call_arm_inner(ctx, entry);
+    ctx->budget = budget;
+    return ok;
 }
 
 /* The list's requests (28 bytes each: kind, then for a transfer, kind 3, source, destination, sizes in and out):
