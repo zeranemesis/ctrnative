@@ -52,8 +52,14 @@ struct Object {
 
 struct Event : Object {
   Event() : Object(Kind::Event) {}
+  explicit Event(Kind k) : Object(k) {}
   int reset = 0; // 0 one-shot, 1 sticky, 2 pulse
   bool signaled = false;
+};
+struct Timer : Event { // signaled as an event when its time comes (pass), then every interval
+  Timer() : Event(Kind::Timer) {}
+  Clock::time_point at = Clock::time_point::max();
+  Clock::duration interval{};
 };
 struct Mutex : Object {
   Mutex() : Object(Kind::Mutex) {}
@@ -261,6 +267,8 @@ private:
   std::vector<uint32_t> free_tls_;
   uint32_t next_tls_ = 0;
   std::vector<Event*> pulsed_;
+  std::vector<std::weak_ptr<Timer>> timers_; // the set ones (svc 0x1B)
+  Clock::time_point timer_due() const;       // the earliest set timer's time, as a waiting thread's deadline
   std::map<std::pair<uint32_t, uint32_t>, uint64_t> svc_sites_;
   std::map<std::string, uint64_t> requests_;
   std::shared_ptr<Object> process_ = std::make_shared<Simple>(Object::Kind::Process);

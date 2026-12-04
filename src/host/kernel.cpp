@@ -557,7 +557,8 @@ void Kernel::report() const {
 
 bool Kernel::signaled(const Object& object, const Thread& waiter) const {
   switch (object.kind) {
-  case Object::Kind::Event: return static_cast<const Event&>(object).signaled;
+  case Object::Kind::Event:
+  case Object::Kind::Timer: return static_cast<const Event&>(object).signaled;
   case Object::Kind::Mutex: {
     const auto& m = static_cast<const Mutex&>(object);
     return !m.owner || m.owner == &waiter;
@@ -570,7 +571,8 @@ bool Kernel::signaled(const Object& object, const Thread& waiter) const {
 
 void Kernel::acquire(Object& object, Thread& waiter) {
   switch (object.kind) {
-  case Object::Kind::Event: {
+  case Object::Kind::Event:
+  case Object::Kind::Timer: {
     auto& e = static_cast<Event&>(object);
     if (e.reset == 0) e.signaled = false; // one-shot: the first waiter takes it
     break;
@@ -596,6 +598,17 @@ void Kernel::pass() {
   dead_fibers_.clear();
 #endif
   const auto now = this->now();
+  // the timers whose time came: signaled, then set again by their interval (one firing for all the passed ones)
+  timers_.erase(std::remove_if(timers_.begin(), timers_.end(), [&](auto& w) {
+                  auto t = w.lock();
+                  if (!t || t->at == Clock::time_point::max()) return true;
+                  if (now < t->at) return false;
+                  signal(*t, true);
+                  if (t->interval.count() <= 0) return t->at = Clock::time_point::max(), true;
+                  t->at = now + t->interval - (now - t->at) % t->interval;
+                  return false;
+                }),
+                timers_.end());
   // in thread-table order, as Zakuro: it decides who gets a contended object
   for (auto& t : threads_) {
     switch (t->state) {
@@ -774,6 +787,14 @@ void Kernel::look_ahead() {
     if (t->state == Thread::State::Sleeping || t->state == Thread::State::WaitSync ||
         t->state == Thread::State::WaitArbiter)
       check_at_ = std::min(check_at_, t->wake_at);
+  check_at_ = std::min(check_at_, timer_due());
+}
+
+Clock::time_point Kernel::timer_due() const {
+  auto due = Clock::time_point::max();
+  for (auto& w : timers_)
+    if (auto t = w.lock()) due = std::min(due, t->at);
+  return due;
 }
 
 void Kernel::block(Thread& self, std::unique_lock<std::mutex>& lock) {
@@ -836,6 +857,7 @@ void Kernel::virtual_keeper(std::unique_lock<std::mutex>& lock) {
           if (t->state == Thread::State::Sleeping || t->state == Thread::State::WaitSync ||
               t->state == Thread::State::WaitArbiter)
             earliest = std::min(earliest, t->wake_at);
+        earliest = std::min(earliest, timer_due());
         const auto target = start_ + std::chrono::nanoseconds(target_ns_);
         if (earliest <= target) {
           if (earliest > now())
@@ -895,6 +917,7 @@ void Kernel::timekeeper() {
       if ((t->state == Thread::State::Sleeping || t->state == Thread::State::WaitSync ||
            t->state == Thread::State::WaitArbiter) && t->wake_at <= deadline)
         deadline = t->wake_at, timed = true;
+    if (timer_due() <= deadline) deadline = timer_due(), timed = true;
     // the host's waits wake a millisecond late or more (Windows' timer): a game's short sleeps and the
     // pauses after its requests (tens of microseconds) would take that long each, its loading crawl;
     // so the last millisecond before a game's deadline is waited by spinning, the lock let go. Linux and
@@ -1037,6 +1060,9 @@ void Kernel::fit_slice(Thread& self) {
         (t->state == Thread::State::Sleeping || t->state == Thread::State::WaitSync || t->state == Thread::State::WaitArbiter))
       until = std::min(until, static_cast<uint64_t>(std::max<int64_t>(
                                   0, std::chrono::duration_cast<std::chrono::nanoseconds>(t->wake_at - start_).count())));
+  if (timer_due() != Clock::time_point::max()) // a timer may wake a more urgent thread
+    until = std::min(until, static_cast<uint64_t>(std::max<int64_t>(
+                                0, std::chrono::duration_cast<std::chrono::nanoseconds>(timer_due() - start_).count())));
   const uint64_t cycles = until > vt_ns_ ? (until - vt_ns_) * kTicksPerSecond / 1000000000ull : 0;
   self.grant = static_cast<int32_t>(std::clamp<uint64_t>(cycles, kBudget / 256, kBudget));
 }
@@ -1434,6 +1460,37 @@ void Kernel::svc(Thread& self, uint32_t number) {
       break;
     }
     if (o->kind == Object::Kind::Event) static_cast<Event&>(*o).signaled = false;
+    r[0] = kOk;
+    break;
+  }
+  case 0x1A: { // CreateTimer(_, reset) -> handle
+    auto t = std::make_shared<Timer>();
+    t->reset = r[1] == 1 ? 1 : r[1] == 2 ? 2 : 0;
+    r[0] = kOk, r[1] = add_handle(t);
+    break;
+  }
+  case 0x1B:   // SetTimer(handle, interval low, initial low, initial high; r4 interval high), in ns
+  case 0x1C:   // CancelTimer(handle)
+  case 0x1D: { // ClearTimer(handle)
+    auto o = resolve(r[0]);
+    if (!o || o->kind != Object::Kind::Timer) {
+      r[0] = kInvalidHandle;
+      break;
+    }
+    auto t = std::static_pointer_cast<Timer>(o);
+    if (number == 0x1B) {
+      const int64_t initial = static_cast<int64_t>(r[2] | uint64_t(r[3]) << 32);
+      const int64_t interval = static_cast<int64_t>(r[1] | uint64_t(r[4]) << 32);
+      t->at = after_ns(now(), static_cast<uint64_t>(std::max<int64_t>(initial, 0)));
+      t->interval = std::chrono::nanoseconds(std::max<int64_t>(interval, 0));
+      if (std::none_of(timers_.begin(), timers_.end(), [&](auto& w) { return w.lock() == t; })) timers_.push_back(t);
+      check_at_ = std::min(check_at_, t->at);
+      if (!virtual_ && t->at < keeper_until_) wake_timekeeper_.notify_one();
+    } else if (number == 0x1C) {
+      t->at = Clock::time_point::max();
+    } else {
+      t->signaled = false;
+    }
     r[0] = kOk;
     break;
   }
