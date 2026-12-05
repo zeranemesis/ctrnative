@@ -232,10 +232,12 @@ struct Choice {
 static const Choice kChoices_[kChoices] = {
   {"scale", L"Échelle de rendu", {"1", "2", "3", "4"}, {L"1× (défaut)", L"2×", L"3×", L"4×"},
    L"La résolution interne du rendu, en multiple de celle de la console. 1× donne les pixels d'origine (défaut)."},
-  {"layout", L"Disposition", {"stacked", "side", "large", "top", "custom"},
-   {L"Console", L"Côte à côte", L"Grand haut", L"Haut seul", L"Personnalisée"},
-   L"Comment les deux écrans se partagent la fenêtre (F10 en jeu). « Console » : l'un au-dessus de l'autre. "
-   L"« Personnalisée » : les quatre réglages du petit écran plus bas, ou les écrans placés à la souris (X)."},
+  {"layout", L"Disposition", {"auto", "stacked", "side", "large", "top", "custom"},
+   {L"Automatique", L"Console", L"Côte à côte", L"Grand haut", L"Haut seul", L"Personnalisée"},
+   L"Comment les deux écrans se partagent la fenêtre (F10 en jeu). « Automatique » (défaut) : l'un au-dessus de "
+   L"l'autre ou côte à côte selon la forme de la fenêtre, celle qui les montre le plus grand. « Console » : l'un au-dessus de l'autre. "
+   L"« Personnalisée » : les quatre réglages du petit écran plus bas, ou les écrans placés à la souris (X). "
+   L"En jeu, F9 : placer les écrans à la souris dans la fenêtre (glisser, molette pour la taille) ; le choix est gardé."},
   {"filter", L"Filtre de l'image", {"bilinear", "nearest", "sharp"}, {L"Désactivé", L"Pixels nets", L"Net lissé"},
    L"Comment l'image est agrandie à la taille de la fenêtre. Pixels nets : sans lissage ; net lissé : les pixels "
    L"restent nets, seuls leurs bords sont adoucis. Désactivé : lissage bilinéaire, comme jusqu'ici."},
@@ -270,7 +272,7 @@ static const Choice kChoices_[kChoices] = {
 struct Settings {
   int choice[kChoices] = {}; // all 0: the game as it is
 #if !defined(_WIN32)
-  Settings() { choice[SCALE] = 2, choice[LAYOUT] = 2; } // the AYN Thor's own: 3x, the top screen large
+  Settings() { choice[SCALE] = 2, choice[LAYOUT] = 3; } // the AYN Thor's own: 3x, the top screen large
 #endif
   std::wstring roms = L"C:\\jeu 3ds\\extrait;C:\\jeu 3ds";
   std::wstring recomp; // 3dsrecomp's executable, empty: CTRN_3DSRECOMP or found beside the repository
@@ -326,6 +328,27 @@ static void save_settings(const Settings& s) {
   std::snprintf(at[1], sizeof at[1], "%g,%g,%g,%g", s.bottom[0], s.bottom[1], s.bottom[2], s.bottom[3]);
   if (s.placed) f << "  \"layout_top\": \"" << at[0] << "\",\n  \"layout_bottom\": \"" << at[1] << "\",\n";
   f << "  \"roms\": " << json_string(s.roms) << ",\n  \"3dsrecomp\": " << json_string(s.recomp) << "\n}\n";
+}
+// the layout the player chose in the game's window (F9: placed with the mouse; F10), written by the host where
+// CTRN_LAYOUT_SAVE says: taken into the settings and saved, the file gone
+static fs::path chosen_layout_path() { return cache_dir() / "disposition.txt"; }
+static void take_chosen_layout(Settings& s) {
+  std::ifstream f(chosen_layout_path());
+  std::string name, top, bottom;
+  if (!(f >> name)) return;
+  f >> top >> bottom;
+  f.close();
+  std::error_code e;
+  fs::remove(chosen_layout_path(), e);
+  for (size_t i = 0; i < kChoices_[LAYOUT].names.size(); ++i)
+    if (name == kChoices_[LAYOUT].names[i]) s.choice[LAYOUT] = int(i);
+  float t[4], b[4];
+  if (name == "custom" && std::sscanf(top.c_str(), "%f,%f,%f,%f", &t[0], &t[1], &t[2], &t[3]) == 4 &&
+      std::sscanf(bottom.c_str(), "%f,%f,%f,%f", &b[0], &b[1], &b[2], &b[3]) == 4) {
+    s.placed = true;
+    for (int k = 0; k < 4; ++k) s.top[k] = t[k], s.bottom[k] = b[k];
+  }
+  save_settings(s);
 }
 // the layout « Personnalisée »: where the two screens go (the console's pixels, on a plane of their own)
 static void arrange(const Settings& s, float top[4], float bottom[4]) {
@@ -797,6 +820,7 @@ static void show_lower(ANativeWindow* window, const SDL_Surface* picture, float 
 // Android: the game chosen's name into *chosen (empty: the menu was left), the settings for it into *passed
 static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pair<std::string, std::string>>* passed) {
   Settings settings = load_settings();
+  take_chosen_layout(settings); // a game that ended without the menu seeing it
   std::vector<Game> games = find_games(settings.roms);
   bool list_only = false;
   std::string first_page, shot;
@@ -879,6 +903,7 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
     if (!g.ready) return; // its module is not in the app
 #endif
     // the settings, as the host and picanative read them; a setting off sets nothing (the game as it is)
+    take_chosen_layout(settings); // (a game's window may have changed it since)
     const int* c = settings.choice;
 #if defined(_WIN32)
     auto pass = [](const wchar_t* name, const std::string& value) {
@@ -897,6 +922,7 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
       std::snprintf(at[1], sizeof at[1], "%g,%g,%g,%g", bottom[0], bottom[1], bottom[2], bottom[3]);
       const bool custom = std::string(kChoices_[LAYOUT].names[c[LAYOUT]]) == "custom";
       pass(L"CTRN_LAYOUT_TOP", custom ? at[0] : ""), pass(L"CTRN_LAYOUT_BOTTOM", custom ? at[1] : "");
+      pass(L"CTRN_LAYOUT_SAVE", narrow(chosen_layout_path().wstring()));
     }
     pass(L"CTRN_FILTER", c[FILTER] ? kChoices_[FILTER].names[c[FILTER]] : "");
     std::string effects;
@@ -929,6 +955,7 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
   };
 #if defined(_WIN32)
   auto back_home = [&] {
+    take_chosen_layout(settings); // what the player chose in the game's window, shown here now
     if (running >= 0) games[running].ready = is_ready(games[running].title_id);
     run.reset();
     running = -1;

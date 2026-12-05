@@ -551,7 +551,8 @@ int main(int argc, char** argv) {
     if (window && l.scale != sized) pn_window_set_size_scale(window, static_cast<uint32_t>(sized = l.scale));
     if (on_fps_change) on_fps_change(l.target_fps);
   };
-  // how the screens share the window: CTRN_LAYOUT stacked (the console's), side, large or top (F10 cycles them)
+  // how the screens share the window: CTRN_LAYOUT auto (the default: stacked or side, by the window's shape), stacked
+  // (the console's), side, large or top (F10 cycles them)
   if (const char* layout = std::getenv("CTRN_LAYOUT"); (window || look) && layout) {
     pn_window* const shown = window ? window : look; // (no window: what CTRN_WINDOW_SHOT's would show)
     const std::string name = layout;
@@ -565,7 +566,7 @@ int main(int argc, char** argv) {
       pn_window_set_custom_layout(shown, top, bottom);
     else
     pn_window_set_layout(shown, name == "side" ? PN_LAYOUT_SIDE_BY_SIDE : name == "large" ? PN_LAYOUT_LARGE_TOP
-                                 : name == "top"  ? PN_LAYOUT_TOP_ONLY : PN_LAYOUT_STACKED);
+                                 : name == "top"  ? PN_LAYOUT_TOP_ONLY : name == "auto" ? PN_LAYOUT_AUTO : PN_LAYOUT_STACKED);
   }
   apply_look(settings_look);
 
@@ -1125,6 +1126,19 @@ int main(int argc, char** argv) {
     if (window && !pn_window_poll(window, &input)) {
       kernel.stop("the window was closed");
       break;
+    }
+    // the layout the player chose in the window (F9, F10), kept for the next games: CTRN_LAYOUT_SAVE, a file the menu
+    // takes back into its settings (the layout's name, then each screen's x,y,width,height for "custom").
+    // shortcut: getenv/fopen, the path in the system's code page; _wgetenv/_wfopen if a profile's folder name needs more
+    if (static const char* keep = std::getenv("CTRN_LAYOUT_SAVE"); window && keep) {
+      int chosen = 0;
+      float t[4], b[4];
+      if (pn_window_layout_chosen(window, &chosen, t, b))
+        if (FILE* f = std::fopen(keep, "w")) {
+          static const char* const names[] = {"stacked", "side", "large", "top", "custom", "auto"};
+          std::fprintf(f, "%s\n%g,%g,%g,%g\n%g,%g,%g,%g\n", names[std::clamp(chosen, 0, 5)], t[0], t[1], t[2], t[3], b[0], b[1], b[2], b[3]);
+          std::fclose(f);
+        }
     }
     // F1: the settings over the game, the game paused (its threads wait for the kernel's lock, the sound too)
     if (window && host::overlay_asked()) {
