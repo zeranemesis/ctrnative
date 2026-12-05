@@ -11,9 +11,14 @@
 //                           also "w32=ADDRESS:VALUE" / "w8=ADDRESS:VALUE" (hex): written into the game's memory on each
 //                           of those frames, to put a test where a player would take hours (a level, a course);
 //                           ADDRESS "*P+O" is O past the pointer stored at P
+//   CTRN_PILOTE=dir         a player outside (a model playing on pictures): from frame CTRN_PILOTE_DEBUT, every
+//                           CTRN_PILOTE_PAS frames (4), the frame after the shot f<frame>.ppm (CTRN_SHOT_DIR, same
+//                           start and step) waits for dir/a<frame>.txt (script lines, absolute frames), plays it and
+//                           adds it to dir/enregistrement.txt: that file as CTRN_INPUT_SCRIPT plays the same again
 #include "memory.hpp"
 #include "services.hpp"
 
+#include <string>
 #include <vector>
 
 namespace host {
@@ -36,9 +41,15 @@ private:
     struct Write { uint32_t pointer = 0, address = 0, value = 0, size = 4; bool indirect = false; };
     std::vector<Write> writes;
   };
+  static bool parse(const std::string& line, Step& s);
+  void pilot(uint64_t frame) const;
   bool press_a_ = false, tap_ = false;
   uint16_t tap_x_ = 0, tap_y_ = 0;
   std::vector<Step> script_;
+  std::string pilot_dir_;
+  uint64_t pilot_every_ = 4;
+  mutable uint64_t pilot_next_ = 0; // the next frame that waits for the player (0: none)
+  mutable std::vector<Step> piloted_; // what the player asked, not yet played out
 };
 
 } // namespace host
