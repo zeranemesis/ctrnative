@@ -1,4 +1,17 @@
 #include "overrides.h"
+#include <stdlib.h>
+
+/* The bottom screen drawn at every image (zero judder: its maps, menus and scrolling backgrounds moved 30 times a
+ * second); CTRN_BAS_PAR_PAS=1, and on Android, at the step's last image only, as before (the GPU's cost) */
+static int ctrn_bottom_every(void) {
+    static int every = -1;
+#if defined(__ANDROID__)
+    if (every < 0) every = getenv("CTRN_BAS_PAR_PAS") ? atoi(getenv("CTRN_BAS_PAR_PAS")) == 0 : 0;
+#else
+    if (every < 0) every = !(getenv("CTRN_BAS_PAR_PAS") && atoi(getenv("CTRN_BAS_PAR_PAS")) != 0);
+#endif
+    return every;
+}
 
 /*
  * Super Mario Maker for Nintendo 3DS (EUR, 00040000001A0500) - engine mode: the step's list replayed
@@ -216,6 +229,7 @@ RECOMP_OVERRIDE(0x0010C90C) {
         ctx->r[12] = 75u;
         SVC(0x0010C90Cu, 0xF0u);
     }
+    if (ctrn_bottom_every()) bot_from = bot_to = 0u; /* the host still shows the last bottom made: this image's */
 
     ctx->r[0] = 3u; /* a replayed list, one image per refresh of the display */
     ctx->r[12] = 51u;

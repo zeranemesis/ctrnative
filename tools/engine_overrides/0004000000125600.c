@@ -1,4 +1,17 @@
 #include "overrides.h"
+#include <stdlib.h>
+
+/* The bottom screen drawn at every image (zero judder: its maps, menus and scrolling backgrounds moved 30 times a
+ * second); CTRN_BAS_PAR_PAS=1, and on Android, at the step's last image only, as before (the GPU's cost) */
+static int ctrn_bottom_every(void) {
+    static int every = -1;
+#if defined(__ANDROID__)
+    if (every < 0) every = getenv("CTRN_BAS_PAR_PAS") ? atoi(getenv("CTRN_BAS_PAR_PAS")) == 0 : 0;
+#else
+    if (every < 0) every = !(getenv("CTRN_BAS_PAR_PAS") && atoi(getenv("CTRN_BAS_PAR_PAS")) != 0);
+#endif
+    return every;
+}
 
 /*
  * The Legend of Zelda: Majora's Mask 3D (EUR, 0004000000125600) - engine mode: the step's command list replayed
@@ -206,7 +219,13 @@ RECOMP_OVERRIDE(0x00124EE8) {
         }
     }
     const uint32_t noop_was[2] = {noop_at ? mem_read32(ctx, noop_at) : 0u, noop_at ? mem_read32(ctx, noop_at + 4u) : 0u};
-    if (bot_to) {
+    /* MM3D_FX_SKIP=1: the effect's copies left out of the images between, as before (to compare) */
+    static int fx_skip = -1;
+    if (fx_skip < 0) fx_skip = getenv("MM3D_FX_SKIP") != 0;
+    /* the bottom screen drawn at every image: its requests kept, the HUD left unpaired by its setup buffer run once
+     * more (the places after it shifted by one, as by the buffer doing nothing, which is the bottom screen's) */
+    const int bot_every = ctrn_bottom_every();
+    if (bot_to) { /* drawn at every image too: the last bottom made is this image's */
         ctx->r[12] = 75u;
         SVC(0x00124EE8u, 0xF0u);
     }
@@ -227,17 +246,21 @@ RECOMP_OVERRIDE(0x00124EE8) {
             const uint64_t image_from = mm3d_ticks(ctx);
 
             if (bot_to) { /* the list without the bottom screen's requests (nor the effect's), whole at the step's last image */
-                mem_write32(ctx, noop_at, is_last ? noop_was[0] : 0u);
-                mem_write32(ctx, noop_at + 4u, is_last ? noop_was[1] : 0x00000001u);
+                if (!bot_every) {
+                    mem_write32(ctx, noop_at, is_last ? noop_was[0] : 0u);
+                    mem_write32(ctx, noop_at + 4u, is_last ? noop_was[1] : 0x00000001u);
+                }
                 uint32_t n = 0u;
                 for (uint32_t i = 0; i < saved_20; ++i) {
                     const uint32_t *r = reqs + i * MM3D_REQ_WORDS;
                     if (!is_last && hud_from && i == hud_from) {
                         for (uint32_t w = 0; w < MM3D_REQ_WORDS; ++w)
-                            mem_write32(ctx, req_arr + (n * MM3D_REQ_WORDS + w) * 4u, w == 0u ? 1u : w == 1u ? noop_at : w == 2u ? 8u : 0u);
+                            mem_write32(ctx, req_arr + (n * MM3D_REQ_WORDS + w) * 4u, bot_every ? r[w] : w == 0u ? 1u : w == 1u ? noop_at : w == 2u ? 8u : 0u);
                         ++n;
                     }
-                    const int out = !is_last && ((i >= bot_from && i < bot_to) || (i >= fx_from && i < fx_to));
+                    /* the screen effect's copies at every image: left out, the images between had no effect at all
+                     * (the Giants' chamber, the Moon, the lairs dark and sharp 4 images in 5, the step's own hazy) */
+                    const int out = !is_last && !bot_every && ((i >= bot_from && i < bot_to) || (fx_skip && i >= fx_from && i < fx_to));
                     if (out && (r[0] & 0xFFu) != 1u) continue;
                     for (uint32_t w = 0; w < MM3D_REQ_WORDS; ++w)
                         mem_write32(ctx, req_arr + (n * MM3D_REQ_WORDS + w) * 4u, out && w == 1u ? noop_at : out && w == 2u ? 8u : r[w]);

@@ -1088,7 +1088,10 @@ int main(int argc, char** argv) {
     }
     if (engine_shots && look && shot_every) {
       const uint64_t cur_f = engine_frame_counter.load(std::memory_order_relaxed);
-      if (cur_f >= shot_start && cur_f > 0 && (cur_f % shot_every == 0 || (cur_f + 1) % shot_every == 0)) {
+      // CTRN_SHOT_BURST=n: the images of n frames in a row from each shot frame (bench-ref\saccades.py)
+      static const uint64_t burst = std::getenv("CTRN_SHOT_BURST") ? std::strtoull(std::getenv("CTRN_SHOT_BURST"), nullptr, 10) : 0;
+      if (cur_f >= shot_start && cur_f > 0 &&
+          (burst ? (cur_f - shot_start) % shot_every < burst : cur_f % shot_every == 0 || (cur_f + 1) % shot_every == 0)) {
         char name[64];
         std::snprintf(name, sizeof name, "/e%06llu-a%03d.ppm", static_cast<unsigned long long>(cur_f),
                       static_cast<int>(alpha * 100.0f + 0.5f));

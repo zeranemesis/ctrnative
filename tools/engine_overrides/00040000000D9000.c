@@ -1,4 +1,17 @@
 #include "overrides.h"
+#include <stdlib.h>
+
+/* The bottom screen drawn at every image (zero judder: its maps, menus and scrolling backgrounds moved 30 times a
+ * second); CTRN_BAS_PAR_PAS=1, and on Android, at the step's last image only, as before (the GPU's cost) */
+static int ctrn_bottom_every(void) {
+    static int every = -1;
+#if defined(__ANDROID__)
+    if (every < 0) every = getenv("CTRN_BAS_PAR_PAS") ? atoi(getenv("CTRN_BAS_PAR_PAS")) == 0 : 0;
+#else
+    if (every < 0) every = !(getenv("CTRN_BAS_PAR_PAS") && atoi(getenv("CTRN_BAS_PAR_PAS")) != 0);
+#endif
+    return every;
+}
 #include <string.h>
 
 /*
@@ -118,6 +131,7 @@ static MldtCut mldt_cut(Context *ctx, const uint32_t *reqs, uint32_t count) {
         if (tops == 2u) break; /* not the layout known */
         top[tops++] = (int32_t)i;
     }
+    if (ctrn_bottom_every()) cut.bot_from = cut.bot_to = 0u;
     return cut;
 }
 
@@ -185,7 +199,7 @@ RECOMP_OVERRIDE(0x0010C868) {
     uint32_t bound[4]; /* nngx's active display and its bound display buffers, put back after */
     for (uint32_t w = 0; w < 4u; ++w) bound[w] = mem_read32(ctx, MLDT_G_NNGX + 0x124u + w * 4u);
 
-    if (bot_to) {
+    if (bot_to || ctrn_bottom_every()) { /* the bottom drawn at every image too: the last made, this image's */
         ctx->r[12] = 75u;
         SVC(0x0010C868u, 0xF0u);
     }

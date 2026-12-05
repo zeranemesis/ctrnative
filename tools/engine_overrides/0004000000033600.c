@@ -1,4 +1,17 @@
 #include "overrides.h"
+#include <stdlib.h>
+
+/* The bottom screen drawn at every image (zero judder: its maps, menus and scrolling backgrounds moved 30 times a
+ * second); CTRN_BAS_PAR_PAS=1, and on Android, at the step's last image only, as before (the GPU's cost) */
+static int ctrn_bottom_every(void) {
+    static int every = -1;
+#if defined(__ANDROID__)
+    if (every < 0) every = getenv("CTRN_BAS_PAR_PAS") ? atoi(getenv("CTRN_BAS_PAR_PAS")) == 0 : 0;
+#else
+    if (every < 0) every = !(getenv("CTRN_BAS_PAR_PAS") && atoi(getenv("CTRN_BAS_PAR_PAS")) != 0);
+#endif
+    return every;
+}
 
 /*
  * The Legend of Zelda: Ocarina of Time 3D (EUR Rev 1, 0004000000033600)
@@ -176,6 +189,7 @@ RECOMP_OVERRIDE(0x003FD27C) {
         ctx->r[12] = 75u;
         SVC(0x003FD27Cu, 0xF0u);
     }
+    if (ctrn_bottom_every()) bot_from = bot_to = 0u; /* the host still shows the last bottom made: this image's */
 
     if (has_reqs) {
         /* Enable cmdlist_mode (r0=1) and get sub-frame count K (K=5 @ 144 Hz, K=4 @ 120 Hz) */

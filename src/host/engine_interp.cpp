@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 
 namespace host {
 
@@ -152,6 +153,11 @@ EngineInterp::Mtx34 EngineInterp::make_mtx34(const float m[3][4]) {
 // transform (a turn, a scale, a shear or a projection) but a table sent as a matrix: drawn as it is, never blended.
 // Mario Party: The Top 100's text sends its letters' places so (0.96, 32.25, 33, 14 / 1, 34.25, 35, 17 / ...);
 // blended, the letters between showed for a picture (the best time under the crown read "7:", "5:3", "3:").
+// CTRN_CMDLIST_DIFF=1 (a test): what became of the values that moved, at the first image of each step: kind << 8 | nvec4
+// (1 a vec4 uniform, 2 a 4x4, 3 a TEV colour, 4 a uniform of no shape handled) -> {none earlier, left, placed}
+static std::map<uint32_t, std::array<uint32_t, 3>> g_moved_dbg;
+static const bool g_moved_dbg_on = std::getenv("CTRN_CMDLIST_DIFF") != nullptr;
+
 static bool is_table(const float (*m)[4]) {
   auto leans = [&](bool rows, int c0) {
     for (int i = 0; i < 3; ++i)
@@ -1479,6 +1485,11 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
   if (!active() || !cmdlist_mode_ || size < 8u || size > 4u * 1024u * 1024u) return false;
 
   const uint32_t pass = cmdlist_pass_idx_++;
+  // CTRN_INTERP_VEC: what of it is blended, a mask (default 5): 1 the 1-2 vec4 uniforms, 2 the combiner and blend colours
+  // (off: paired by place they took another object's, A Link Between Worlds' castle darker between two steps than at
+  // both), 4 the layout blocks' corner colours;
+  // 0 none of them (left at the step's value)
+  static const int vec_mask = std::getenv("CTRN_INTERP_VEC") ? std::atoi(std::getenv("CTRN_INTERP_VEC")) : 5;
   bool any_patched = false;
 
   auto save_and_write_phys = [&](uint32_t paddr, const void* data, uint32_t nbytes) {
@@ -1545,6 +1556,14 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
     save_and_write_phys(phys_rest, rest, (nwords - 1u) * 4u);
     ++cmdlist_patched_;
   };
+  // rows of a float32 uniform block past its first word: 4 words a row, w first, at phys on
+  auto patch_tail_rows = [&](uint32_t phys, uint32_t nrows, const float* rows) {
+    uint32_t words[16];
+    for (uint32_t r = 0; r < nrows; ++r)
+      for (uint32_t k = 0; k < 4u; ++k) std::memcpy(&words[r * 4u + k], &rows[r * 4u + (3u - k)], 4);
+    save_and_write_phys(phys, words, nrows * 16u);
+    ++cmdlist_patched_;
+  };
 
   // FAST PATH for pure GPU-replayed command lists on sub = 1..K-1:
   // ONLY used when pure_replay_ is true (command list bytes are immutable across sub-frames).
@@ -1559,7 +1578,18 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
       for (uint32_t idx = pc.patch_start; idx < end; ++idx) {
         const CmdPatch& p = active_cmd_patches_[idx];
         const bool is_f24 = (p.flags & 2u) != 0u;
-        if (p.nvec4 == 3u) {
+        if (p.flags & 8u) { // a combiner/blend colour (RGBA8)
+          uint32_t out = 0;
+          for (int c = 0; c < 4; ++c)
+            out |= static_cast<uint32_t>(std::lround(p.prev44.m[0][c] + (p.curr44.m[0][c] - p.prev44.m[0][c]) * alpha_)) << (8 * c);
+          save_and_write_phys(p.phys_w0, &out, 4u);
+        } else if (p.flags & (4u | 16u)) { // 1-4 vec4 values (colours, fades, scrolls, a block's piece) on their way
+          float out[4][4];
+          for (uint32_t r = 0; r < p.nvec4; ++r)
+            for (int c = 0; c < 4; ++c) out[r][c] = p.prev44.m[r][c] + (p.curr44.m[r][c] - p.prev44.m[r][c]) * alpha_;
+          if (p.flags & 16u) patch_tail_rows(p.phys_w0, p.nvec4, &out[0][0]);
+          else patch_rows_at(p.phys_w0, p.phys_rest, p.nvec4, &out[0][0], is_f24);
+        } else if (p.nvec4 == 3u) {
           float out[3][4];
           interp_mtx34(p.prev34, p.curr34, alpha_, out);
           patch_rows_at(p.phys_w0, p.phys_rest, 3u, &out[0][0], is_f24);
@@ -1659,6 +1689,80 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
           texture_addresses[unit] = (texture_addresses[unit] & ~bits) | (value & bits);
         }
       }
+      // CTRN_CMDLIST_DIFF=1 (a test): at each step's last image, the registers whose values differ from the step
+      // before's at the same place of the same pass, counted, printed every 30 steps
+      static const bool diff_dbg = std::getenv("CTRN_CMDLIST_DIFF") != nullptr;
+      if (diff_dbg && record_curr) {
+        static std::vector<std::vector<uint32_t>> before(64), now(64);
+        static std::map<uint32_t, uint32_t> changed_regs;
+        static uint32_t steps = 0;
+        if (pass == 0 && i == 0 && cur_phys == phys_addr) {
+          before.swap(now);
+          for (auto& w : now) w.clear();
+          if (++steps % 30 == 0) {
+            std::printf("[cmdlist-diff]");
+            for (const auto& [r, n] : changed_regs) std::printf(" %03x:%u", r, n);
+            for (const auto& [k, v] : g_moved_dbg) std::printf(" [%u/%u %u,%u,%u]", k >> 8, k & 0xFFu, v[0], v[1], v[2]);
+            g_moved_dbg.clear();
+            std::printf("\n");
+            std::fflush(stdout);
+            changed_regs.clear();
+          }
+        }
+        if (pass < 64) {
+          auto& cur_words = now[pass];
+          for (uint32_t k = 0; k <= extra; ++k) {
+            const uint32_t r = consec ? reg + k : reg;
+            const uint32_t v = k ? ws[i + 1u + k] : first;
+            const size_t at = cur_words.size();
+            cur_words.push_back(r), cur_words.push_back(v);
+            if (at + 1 < before[pass].size() && before[pass][at] == r && before[pass][at + 1] != v) ++changed_regs[r];
+          }
+        }
+      }
+      // the texture combiner stages' constant colours and the blend colour (fades, flashes, tints: RGBA8), each on its
+      // way between the steps as the 1-2 vec4 uniforms below; a channel that jumps leaves the colour at the step's.
+      // Off by default (CTRN_INTERP_VEC).
+      if ((vec_mask & 2) && ((hdr >> 16) & 0xFu) == 0xFu && reg <= 0x103u && last_reg >= 0x0C3u) {
+        for (uint32_t k = 0; k <= extra; ++k) {
+          const uint32_t r = consec ? reg + k : reg;
+          if (r != 0x0C3u && r != 0x0CBu && r != 0x0D3u && r != 0x0DBu && r != 0x0F3u && r != 0x0FBu && r != 0x103u) continue;
+          const uint32_t v = k ? ws[i + 1u + k] : first;
+          const uint32_t phys = cur_phys + static_cast<uint32_t>((k ? i + 1u + k : i) * 4u);
+          uint64_t base_key = (uint64_t{pass} << 48) | (uint64_t{0x1000u | r} << 16);
+          for (uint32_t address : texture_addresses) base_key = (base_key ^ (address & 0x0FFFFFFFu)) * 0x9E3779B97F4A7C15ull;
+          const uint64_t key = base_key ^ (uint64_t{cl_seq_.next_seq(base_key)} * 0x9E3779B97F4A7C15ull);
+          Mtx44 cur{};
+          for (int c = 0; c < 4; ++c) cur.m[0][c] = static_cast<float>(v >> (8 * c) & 0xFFu);
+          if (record_curr) curr_cl_mtx44_.emplace_or_assign(key, cur);
+          if (is_last_) continue;
+          const Mtx44* prev = prev_cl_mtx44_.find(key);
+          if (!prev) {
+            if (g_moved_dbg_on && build_cache) ++g_moved_dbg[3u << 8][0];
+            continue;
+          }
+          bool ok = true, changed = false;
+          uint32_t out = 0;
+          for (int c = 0; c < 4; ++c) {
+            const float a = prev->m[0][c], b = cur.m[0][c];
+            changed |= a != b;
+            ok &= std::fabs(b - a) <= 100.0f;
+            out |= static_cast<uint32_t>(std::lround(a + (b - a) * alpha_)) << (8 * c);
+          }
+          if (g_moved_dbg_on && build_cache && changed) ++g_moved_dbg[3u << 8][ok ? 2 : 1];
+          if (!ok || !changed) continue;
+          ++cmdlist_hits_;
+          save_and_write_phys(phys, &out, 4u);
+          if (build_cache) {
+            CmdPatch cp{};
+            cp.phys_w0 = phys;
+            cp.flags = 8u;
+            cp.prev44 = *prev;
+            cp.curr44 = cur;
+            active_cmd_patches_.push_back(cp);
+          }
+        }
+      }
       if (reg == 0x2C0u) {
         cur_f32 = (first >> 31) != 0;
         cur_reg = first & 0xFFu;
@@ -1686,7 +1790,10 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
         const bool is_m34 = (nvec4 == 3u);
         const bool is_m44 = (nvec4 == 4u);
         const bool is_pal = (nvec4 >= 6u && nvec4 <= 96u && (nvec4 % 3u) == 0u);
-        if (is_m34 || is_m44 || is_pal) {
+        const bool is_vec = (vec_mask & 1) && (nvec4 == 1u || nvec4 == 2u);
+        const bool is_blk = (vec_mask & 4) && !is_f24 && nvec4 >= 5u && nvec4 <= 32u && !is_pal;
+        if (g_moved_dbg_on && build_cache && !(is_m34 || is_m44 || is_pal || is_vec || is_blk)) ++g_moved_dbg[4u << 8 | (nwords & 0xFFu)][1];
+        if (is_m34 || is_m44 || is_pal || is_vec || is_blk) {
           // Key by (pass, cur_reg, nvec4, texture_addresses, per-texture ordinal) — NOT draw_idx!
           // Frustum culling & dynamic particles shift draw_idx every frame in 3D games (MK7, OoT3D, etc.),
           // which caused scenery & characters to miss prev_cl_* and judder whenever any unrelated object culled.
@@ -1737,6 +1844,97 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
               std::memcpy(moved.cur, cur, sizeof cur);
               moved_m34.push_back(moved);
             }
+          } else if (is_vec) {
+            Mtx44 cur{};
+            decode_rows(&cur.m[0][0]);
+            if (record_curr) curr_cl_mtx44_.emplace_or_assign(key, cur);
+            if (!is_last_) {
+              if (const Mtx44* prev = prev_cl_mtx44_.find(key)) {
+                ++cmdlist_hits_;
+                ++hits_in_pass;
+                // a value that jumps (a scroll wrapping round, another object's after one culled) or goes from a whole
+                // number to another (a switch) is left at the step's
+                float out[2][4];
+                bool ok = true, changed = false;
+                for (uint32_t r = 0; r < nvec4 && ok; ++r)
+                  for (int c = 0; c < 4; ++c) {
+                    const float a = prev->m[r][c], b = cur.m[r][c];
+                    if (!std::isfinite(a) || !std::isfinite(b)) { ok = false; break; }
+                    if (a != b) {
+                      changed = true;
+                      if (std::fabs(b - a) > 0.4f * std::max({1.0f, std::fabs(a), std::fabs(b)}) ||
+                          (a == std::floor(a) && b == std::floor(b))) { ok = false; break; }
+                    }
+                    out[r][c] = a + (b - a) * alpha_;
+                  }
+                if (g_moved_dbg_on && build_cache && changed) ++g_moved_dbg[1u << 8 | nvec4][ok ? 2 : 1];
+                if (ok && changed) {
+                  const Mtx44 prev_v = *prev;
+                  patch_rows_at(phys_w0, phys_rest, nvec4, &out[0][0], is_f24);
+                  if (build_cache) {
+                    CmdPatch cp{};
+                    cp.phys_w0 = phys_w0;
+                    cp.phys_rest = phys_rest;
+                    cp.nvec4 = static_cast<uint16_t>(nvec4);
+                    cp.flags = static_cast<uint16_t>(4u | (is_f24 ? 2u : 0u));
+                    cp.prev44 = prev_v;
+                    cp.curr44 = cur;
+                    active_cmd_patches_.push_back(cp);
+                  }
+                }
+              } else {
+                ++cmdlist_misses_;
+                if (g_moved_dbg_on && build_cache) ++g_moved_dbg[1u << 8 | nvec4][0];
+              }
+            }
+          } else if (is_blk) {
+            // A block of 5-32 vec4 (Nd Cube's layout panes: the pane's matrix and values, then its four corners'
+            // colours as the last 4): those colours on their way between the steps (fades), when all of them are in
+            // 0-1. Left at the step's: a value that jumps, or goes from a whole number to another (as for 1-2 vec4).
+            // The rest of the block too: the panes' matrices, blended, took the pieces of a panel sliding in apart
+            // (Island Tour's players' panels: bar, names and frame each on its own way, paired with others' when a
+            // panel appeared).
+            float rows[32][4];
+            decode_rows(&rows[0][0]);
+            const uint32_t r0 = nvec4 - 4u;
+            const uint64_t pkey = key ^ 0xC2B2AE3D27D4EB4Full;
+            Mtx44 cur{};
+            std::memcpy(cur.m, rows[r0], sizeof cur.m);
+            if (record_curr) curr_cl_mtx44_.emplace_or_assign(pkey, cur);
+            const Mtx44* prev = !is_last_ ? prev_cl_mtx44_.find(pkey) : nullptr;
+            bool unit = prev && std::memcmp(prev->m, cur.m, sizeof cur.m) != 0;
+            for (int r = 0; r < 4 && unit; ++r)
+              for (int c = 0; c < 4; ++c)
+                unit &= prev->m[r][c] >= 0.0f && prev->m[r][c] <= 1.0f && cur.m[r][c] >= 0.0f && cur.m[r][c] <= 1.0f;
+            Mtx44 from = cur; // a value left at the step's: blended from itself
+            bool moves = false;
+            for (int r = 0; r < 4 && unit; ++r)
+              for (int c = 0; c < 4; ++c) {
+                const float a = prev->m[r][c], b = cur.m[r][c];
+                if (a == b || std::fabs(b - a) > 0.4f || (a == std::floor(a) && b == std::floor(b))) continue;
+                from.m[r][c] = a;
+                moves = true;
+              }
+            if (g_moved_dbg_on && build_cache && prev) ++g_moved_dbg[5u << 8 | nvec4][moves ? 2 : 1];
+            if (moves) {
+              ++cmdlist_hits_;
+              ++hits_in_pass;
+              float out[4][4];
+              for (int r = 0; r < 4; ++r)
+                for (int c = 0; c < 4; ++c) out[r][c] = from.m[r][c] + (cur.m[r][c] - from.m[r][c]) * alpha_;
+              // rows r0.. of the block: the first word is the command's own, the others follow its header
+              const uint32_t at = phys_rest + (r0 * 4u - 1u) * 4u;
+              patch_tail_rows(at, 4u, &out[0][0]);
+              if (build_cache) {
+                CmdPatch cp{};
+                cp.phys_w0 = at;
+                cp.nvec4 = 4u;
+                cp.flags = 16u;
+                cp.prev44 = from;
+                cp.curr44 = cur;
+                active_cmd_patches_.push_back(cp);
+              }
+            }
           } else if (is_m44) {
             float cur[4][4];
             decode_rows(&cur[0][0]);
@@ -1773,6 +1971,7 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
                       }
                     }
                   }
+                  if (g_moved_dbg_on && build_cache) ++g_moved_dbg[2u << 8 | 4u][ok ? 2 : 1];
                   if (ok && std::memcmp(out, cur, sizeof cur) != 0) {
                     patch_rows_at(phys_w0, phys_rest, 4u, &out[0][0], is_f24);
                     if (build_cache) {
