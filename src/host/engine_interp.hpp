@@ -447,6 +447,23 @@ private:
   std::vector<PassCache> pass_cache_;
   std::vector<CmdPatch> active_cmd_patches_;
   std::vector<Mtx34> active_pal_prev_, active_pal_curr_;
+  // vertex arrays the game writes each step (particles, sword trails): a draw's array as the step left it, by draw
+  // (pass, textures, place among the draws of those textures) and array; bytes kept only once it moved (a new place
+  // each step: the game's dynamic buffers), so a still model costs nothing
+  struct VtxSnap {
+    uint64_t sig = 0;    // the array's layout (stride, size, float fields)
+    uint32_t phys = 0;   // where it starts (base + array offset)
+    uint32_t off = 0, nbytes = 0, nverts = 0; // its bytes in the pool (nbytes 0: not kept)
+    uint64_t hash = 0;   // some of its vertices, to see it written where it stays (0: not looked at)
+    uint64_t draw = 0;   // the draw's own vertices (its indices, or its first one and count)
+  };
+  FlatMap<VtxSnap> prev_cl_vtx_, curr_cl_vtx_;
+  std::vector<uint8_t> prev_cl_vtx_pool_, curr_cl_vtx_pool_;
+  struct VtxEnt { uint32_t at; float a, b; }; // a float of the array (byte offset) on its way from a to b
+  struct VtxPatch { uint32_t phys, nbytes, bytes_off, ent_off, ent_n; };
+  std::vector<VtxPatch> active_vtx_patches_;
+  std::vector<uint8_t> active_vtx_bytes_; // the step's own bytes of each patched array
+  std::vector<VtxEnt> active_vtx_ents_;
   uint64_t cmdlist_hits_ = 0, cmdlist_misses_ = 0, cmdlist_patched_ = 0, cmdlist_fast_hits_ = 0;
   float alpha_ = 1.0f;
   float prev_alpha_ = 1.0f;

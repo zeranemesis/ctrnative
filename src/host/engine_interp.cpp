@@ -284,10 +284,17 @@ uint32_t EngineInterp::tick_start(bool cmdlist_mode) {
     curr_cl_pal_.clear();
     prev_cl_pal_pool_.clear();
     curr_cl_pal_pool_.clear();
+    prev_cl_vtx_.clear();
+    curr_cl_vtx_.clear();
+    prev_cl_vtx_pool_.clear();
+    curr_cl_vtx_pool_.clear();
     pass_cache_.clear();
     active_cmd_patches_.clear();
     active_pal_prev_.clear();
     active_pal_curr_.clear();
+    active_vtx_patches_.clear();
+    active_vtx_bytes_.clear();
+    active_vtx_ents_.clear();
     active_baked_patches_.clear();
   }
   const auto now = Clock::now();
@@ -416,10 +423,17 @@ uint32_t EngineInterp::tick_start(bool cmdlist_mode) {
   curr_cl_pal_.clear();
   prev_cl_pal_pool_.swap(curr_cl_pal_pool_);
   curr_cl_pal_pool_.clear();
+  prev_cl_vtx_.swap(curr_cl_vtx_);
+  curr_cl_vtx_.clear();
+  prev_cl_vtx_pool_.swap(curr_cl_vtx_pool_);
+  curr_cl_vtx_pool_.clear();
   pass_cache_.clear();
   active_cmd_patches_.clear();
   active_pal_prev_.clear();
   active_pal_curr_.clear();
+  active_vtx_patches_.clear();
+  active_vtx_bytes_.clear();
+  active_vtx_ents_.clear();
   prev_baked_34_.swap(building_baked_34_);
   building_baked_34_.clear();
   prev_baked_44_.swap(building_baked_44_);
@@ -1564,6 +1578,18 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
     save_and_write_phys(phys, words, nrows * 16u);
     ++cmdlist_patched_;
   };
+  // a vertex array between the steps: the step's bytes, its moving floats on their way
+  static thread_local std::vector<uint8_t> vtx_tmp;
+  auto apply_vtx = [&](const VtxPatch& v) {
+    vtx_tmp.assign(active_vtx_bytes_.begin() + v.bytes_off, active_vtx_bytes_.begin() + v.bytes_off + v.nbytes);
+    for (uint32_t e = v.ent_off; e < v.ent_off + v.ent_n; ++e) {
+      const VtxEnt& t = active_vtx_ents_[e];
+      const float f = t.a + (t.b - t.a) * alpha_;
+      std::memcpy(vtx_tmp.data() + t.at, &f, 4);
+    }
+    save_and_write_phys(v.phys, vtx_tmp.data(), v.nbytes);
+    ++cmdlist_patched_;
+  };
 
   // FAST PATH for pure GPU-replayed command lists on sub = 1..K-1:
   // ONLY used when pure_replay_ is true (command list bytes are immutable across sub-frames).
@@ -1578,7 +1604,9 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
       for (uint32_t idx = pc.patch_start; idx < end; ++idx) {
         const CmdPatch& p = active_cmd_patches_[idx];
         const bool is_f24 = (p.flags & 2u) != 0u;
-        if (p.flags & 8u) { // a combiner/blend colour (RGBA8)
+        if (p.flags & 32u) { // a vertex array the game wrote this step
+          apply_vtx(active_vtx_patches_[p.pal_off]);
+        } else if (p.flags & 8u) { // a combiner/blend colour (RGBA8)
           uint32_t out = 0;
           for (int c = 0; c < 4; ++c)
             out |= static_cast<uint32_t>(std::lround(p.prev44.m[0][c] + (p.curr44.m[0][c] - p.prev44.m[0][c]) * alpha_)) << (8 * c);
@@ -1655,6 +1683,143 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
   auto is_affine_row3 = [](const float r[4]) {
     return std::fabs(r[0]) < 1e-4f && std::fabs(r[1]) < 1e-4f && std::fabs(r[2]) < 1e-4f &&
            std::fabs(r[3] - 1.0f) < 1e-4f;
+  };
+
+  // CTRN_INTERP_VTX=0: the vertex arrays the game writes each step left at the step's (particles, sword trails)
+  static const bool vtx_on = !(std::getenv("CTRN_INTERP_VTX") && std::atoi(std::getenv("CTRN_INTERP_VTX")) == 0);
+  uint32_t vr[0x30] = {}; // the vertex registers 0x200-0x22F as the list sets them
+  auto vtx_draw = [&](bool indexed) {
+    const uint32_t base = (vr[0x00] & 0x0FFFFFFFu) << 3, count = vr[0x28];
+    if (!count || count > 16384u) return;
+    const uint64_t formats = vr[0x01] | uint64_t{vr[0x02]} << 32;
+    uint64_t base_key = (uint64_t{pass} << 48) | 0x22E0000ull;
+    for (uint32_t address : texture_addresses) base_key = (base_key ^ (address & 0x0FFFFFFFu)) * 0x9E3779B97F4A7C15ull;
+    const uint64_t draw_key = base_key ^ (uint64_t{cl_seq_.next_seq(base_key)} * 0x9E3779B97F4A7C15ull);
+    bool ranged = false;
+    uint32_t low = 0, high = 0;
+    uint64_t draw_hash = 0xCBF29CE484222325ull;
+    for (uint32_t l = 0; l < 12u; ++l) {
+      const uint32_t cfg_lo = vr[0x04 + l * 3u], cfg_hi = vr[0x05 + l * 3u], ncomp = cfg_hi >> 28;
+      const uint32_t stride = cfg_hi >> 16 & 0xFFu;
+      if (!ncomp || !stride) continue;
+      // the array's fields as the GPU reads them (picanative's vertex::decode): which bytes are floats
+      uint32_t floats[16], nfloats = 0, size = 0;
+      uint64_t sig = stride;
+      const uint64_t comps = cfg_lo | uint64_t{cfg_hi & 0xFFFFu} << 32;
+      for (uint32_t slot = 0; slot < std::min(ncomp, 12u); ++slot) {
+        const uint32_t id = comps >> (slot * 4u) & 0xFu;
+        if (id >= 12u) { size = (size + 3u) / 4u * 4u + (id - 11u) * 4u; continue; }
+        const uint32_t nib = formats >> (id * 4u) & 0xFu, type = nib & 3u, n = (nib >> 2) + 1u;
+        const uint32_t csize = type <= 1u ? 1u : type == 2u ? 2u : 4u;
+        size = (size + csize - 1u) / csize * csize;
+        for (uint32_t c = 0; c < n && type == 3u && nfloats < 16u; ++c) floats[nfloats++] = size + c * 4u;
+        size += csize * n;
+        sig = (sig ^ (uint64_t{nib} << 8 | slot)) * 0x100000001B3ull;
+      }
+      if (!nfloats || size > stride) continue;
+      const uint32_t phys = base + (vr[0x03 + l * 3u] & 0x0FFFFFFFu);
+      const uint64_t key = draw_key ^ (uint64_t{l + 1u} * 0xD6E8FEB86659FD93ull);
+      const VtxSnap* prev = prev_cl_vtx_.find(key);
+      if (!prev || prev->sig != sig) {
+        if (record_curr) curr_cl_vtx_.emplace_or_assign(key, VtxSnap{sig, phys, 0, 0, 0, 0});
+        continue;
+      }
+      if (!ranged) { // the vertices the draw names: lowest to highest
+        ranged = true;
+        if (!indexed) {
+          low = vr[0x2A], high = low + count - 1u;
+          draw_hash = (uint64_t{low} << 32 | count) * 0x9E3779B97F4A7C15ull;
+        } else {
+          const bool wide = vr[0x27] >> 31;
+          const uint8_t* ib = memory_.physical(base + (vr[0x27] & 0x0FFFFFFFu), count * (wide ? 2u : 1u));
+          if (!ib) return;
+          low = UINT32_MAX, high = 0;
+          for (uint32_t k = 0; k < count; ++k) {
+            const uint32_t v = wide ? (ib[k * 2u] | ib[k * 2u + 1u] << 8) : ib[k];
+            low = std::min(low, v), high = std::max(high, v);
+            draw_hash = (draw_hash ^ v) * 0x100000001B3ull;
+          }
+        }
+      }
+      const uint32_t nverts = high - low + 1u, start = phys + low * stride;
+      const uint32_t nbytes = (nverts - 1u) * stride + size;
+      if (nverts > 16384u || nbytes > 256u * 1024u) continue;
+      const uint8_t* cur = memory_.physical(start, nbytes);
+      if (!cur) continue;
+      // kept and blended only once the array changed two steps running: moved (the game's buffers of a step) or
+      // written where it stays (a sword's trail). One that changed once may be another model's, taking this place
+      // among the draws (culling); one that stays as it was is a model's own
+      uint64_t h = 0xCBF29CE484222325ull;
+      const uint32_t samples = std::min(nverts, 32u);
+      for (uint32_t s = 0; s < samples; ++s) {
+        const uint8_t* p = cur + uint64_t{s} * nverts / samples * stride;
+        for (uint32_t b = 0; b < size; ++b) h = (h ^ p[b]) * 0x100000001B3ull;
+      }
+      const bool moved = prev->phys != phys || (prev->hash && prev->hash != h);
+      if (g_moved_dbg_on && record_curr) ++g_moved_dbg[6u << 8 | (prev->phys != phys ? 2u : moved ? 1u : 0u)][0];
+      if (!moved) {
+        if (record_curr) curr_cl_vtx_.emplace_or_assign(key, VtxSnap{sig, phys, 0, 0, 0, h, draw_hash});
+        continue;
+      }
+      if (record_curr && curr_cl_vtx_pool_.size() + nbytes <= 8u * 1024u * 1024u) {
+        const uint32_t off = static_cast<uint32_t>(curr_cl_vtx_pool_.size());
+        curr_cl_vtx_pool_.insert(curr_cl_vtx_pool_.end(), cur, cur + nbytes);
+        curr_cl_vtx_.emplace_or_assign(key, VtxSnap{sig, phys, off, nbytes, nverts, h, draw_hash});
+      }
+      // as many vertices as the step before, drawn the same way: a line growing or shrinking (Kirby's yarn drawn in),
+      // or other vertices of the array drawn, puts other points in the same slots, blended they stretched across the
+      // screen
+      if (is_last_ || !prev->nbytes || prev->nverts != nverts || prev->draw != draw_hash) continue;
+      // slot for slot, the whole array or none of it: blended when each of its values moved all of a piece, or by less
+      // than half the array's spread of it at both steps (and 48 at most). Left at the step's: another particle in the
+      // slot, a shape that became another (Mario Golf's aiming arrow at the top, a thin line at the bottom the step
+      // after, blended into a long spike)
+      const uint8_t* pb = prev_cl_vtx_pool_.data() + prev->off;
+      const uint32_t nv = nverts, ent_off = static_cast<uint32_t>(active_vtx_ents_.size());
+      float alo[16], ahi[16], lo[16], hi[16], dlo[16], dhi[16];
+      for (uint32_t f = 0; f < nfloats; ++f) alo[f] = lo[f] = dlo[f] = INFINITY, ahi[f] = hi[f] = dhi[f] = -INFINITY;
+      bool ok = true;
+      for (uint32_t v = 0; v < nv && ok; ++v)
+        for (uint32_t f = 0; f < nfloats; ++f) {
+          float a, b;
+          std::memcpy(&a, pb + v * stride + floats[f], 4), std::memcpy(&b, cur + v * stride + floats[f], 4);
+          if (!std::isfinite(a) || !std::isfinite(b) || std::fabs(b - a) > 48.0f) { ok = false; break; }
+          alo[f] = std::min(alo[f], a), ahi[f] = std::max(ahi[f], a);
+          lo[f] = std::min(lo[f], b), hi[f] = std::max(hi[f], b);
+          dlo[f] = std::min(dlo[f], b - a), dhi[f] = std::max(dhi[f], b - a);
+        }
+      // each value (x, a colour channel...): moved all of a piece, or by less than half its spread at both steps
+      for (uint32_t f = 0; f < nfloats && ok; ++f) {
+        const float d = std::max(std::fabs(dlo[f]), std::fabs(dhi[f]));
+        const bool rigid = dhi[f] - dlo[f] <= 1e-3f * std::max(1.0f, d);
+        // all of a piece by about a whole number: a scrolling texture wrapping round (Mario Golf's dotted aim line,
+        // +0.05 a step then -0.95, its arrow slid down the line); left at the step's
+        if (rigid && d >= 0.5f && std::fabs(d - std::round(d)) < 0.1f) { ok = false; break; }
+        ok = rigid || d <= 0.5f * std::min(hi[f] - lo[f], ahi[f] - alo[f]);
+      }
+      if (g_moved_dbg_on && record_curr) ++g_moved_dbg[7u << 8 | 1u][ok ? 1 : 0];
+      for (uint32_t v = 0; v < nv && ok; ++v)
+        for (uint32_t f = 0; f < nfloats; ++f) {
+          float a, b;
+          std::memcpy(&a, pb + v * stride + floats[f], 4), std::memcpy(&b, cur + v * stride + floats[f], 4);
+          if (a != b) active_vtx_ents_.push_back({v * stride + floats[f], a, b});
+        }
+      const uint32_t ent_n = static_cast<uint32_t>(active_vtx_ents_.size()) - ent_off;
+      if (g_moved_dbg_on && record_curr) ++g_moved_dbg[7u << 8][ent_n ? 2 : 1], g_moved_dbg[7u << 8][0] += nv;
+      if (!ent_n) continue;
+      const uint32_t bytes_off = static_cast<uint32_t>(active_vtx_bytes_.size());
+      active_vtx_bytes_.insert(active_vtx_bytes_.end(), cur, cur + nbytes);
+      active_vtx_patches_.push_back({start, nbytes, bytes_off, ent_off, ent_n});
+      apply_vtx(active_vtx_patches_.back());
+      ++cmdlist_hits_;
+      ++hits_in_pass;
+      if (build_cache) {
+        CmdPatch cp{};
+        cp.flags = 32u;
+        cp.pal_off = static_cast<uint32_t>(active_vtx_patches_.size() - 1u);
+        active_cmd_patches_.push_back(cp);
+      }
+    }
   };
 
   for (;;) {
@@ -1761,6 +1926,17 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
             cp.curr44 = cur;
             active_cmd_patches_.push_back(cp);
           }
+        }
+      }
+      if (vtx_on && reg <= 0x22Fu && last_reg >= 0x200u) {
+        const uint32_t mask = (hdr >> 16) & 0xFu;
+        const uint32_t bits = ((mask & 1u) ? 0xFFu : 0u) | ((mask & 2u) ? 0xFF00u : 0u) |
+                              ((mask & 4u) ? 0xFF0000u : 0u) | ((mask & 8u) ? 0xFF000000u : 0u);
+        for (uint32_t k = 0; k <= extra; ++k) {
+          const uint32_t r = consec ? reg + k : reg;
+          if (r < 0x200u || r > 0x22Fu) continue;
+          if (r == 0x22Eu || r == 0x22Fu) vtx_draw(r == 0x22Fu);
+          else vr[r - 0x200u] = (vr[r - 0x200u] & ~bits) | ((k ? ws[i + 1u + k] : first) & bits);
         }
       }
       if (reg == 0x2C0u) {
