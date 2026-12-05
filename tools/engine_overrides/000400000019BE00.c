@@ -27,6 +27,7 @@ enum {
 static uint32_t g_mpsr_reenter = 0u;
 
 static inline int mpsr_call_arm_inner(Context *ctx, uint32_t entry) {
+    uint32_t gone = 0; /* a slice ended in this call: the frames below it are the run loop's */
     ctx->r[14] = MPSR_SENTINEL;
     ctx->thumb = entry & 1u;
     ctx->r[15] = entry & (ctx->thumb ? ~1u : ~3u);
@@ -35,22 +36,31 @@ static inline int mpsr_call_arm_inner(Context *ctx, uint32_t entry) {
         recomp_call(ctx);
         if (ctx->exit == EXIT_BUDGET) {
             ctx->exit = 0;
-            if (!getenv("MPSR_NOSVC")) ctx->host->svc(ctx, 0xFFu); /* TEST */
+            ctx->host->svc(ctx, 0xFFu);
             if (ctx->exit) return 0;
+            gone = 1;
             continue;
         }
         if (ctx->r[15] == MPSR_SENTINEL && !ctx->thumb) {
             ctx->exit = 0;
+            if (gone) ctx->host->svc(ctx, 0xFEu);
             return 1;
         }
         /* the translated code came back for the host to carry on from r15 (calls nested too deep): carried on here */
-        if (ctx->exit == EXIT_UNWIND && ctx->host->lookup(ctx, ctx->r[15] | ctx->thumb)) continue;
+        if (ctx->exit == EXIT_UNWIND && ctx->host->lookup(ctx, ctx->r[15] | ctx->thumb)) {
+            gone = 1;
+            ctx->host->svc(ctx, 0xFEu);
+            continue;
+        }
         if (ctx->exit) return 0;
+        if (gone) ctx->host->svc(ctx, 0xFEu);
     }
 }
 
 /* the nested call spends the caller's budget: at each exit the kernel charges the slice and gives a new one
- * (svc 0xFF); an added image's work costs the game's time nothing (set_time_still) */
+ * (svc 0xFF); past it, each return comes back here as it would to the host's run loop, which gives it a new
+ * slice, uncharged (svc 0xFE): charged, Mario Kart 7's race loading took 0.5 s longer at 144 than with the
+ * mode off. An added image's work costs the game's time nothing (set_time_still) */
 static inline int mpsr_call_arm(Context *ctx, uint32_t entry) { return mpsr_call_arm_inner(ctx, entry); }
 
 /* f_001159E4(display, left buffer, right buffer, 240, format): a picture shown (the format is its fifth argument, on the stack) */

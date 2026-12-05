@@ -1221,6 +1221,12 @@ void Kernel::svc(Thread& self, uint32_t number) {
           std::fflush(stdout); // a crash may follow
     return;
   }
+  if (number == 0xFE) { // not a console svc: an override's nested call came back past frames a slice's end took away.
+    // The run loop gives such a return a new slice, uncharged (the code comes back to it); so does the nested call
+    // now. Charged instead, Mario Kart 7's race loading took 0.5 s longer at 144 than with the mode off
+    c.budget = self.grant;
+    return;
+  }
   test_stall();
   auto lock = this->lock();
   // counted for CTRN_SVC_STATS's report only: a map lookup at each call is the host's own cost, millions a second
@@ -1228,7 +1234,8 @@ void Kernel::svc(Thread& self, uint32_t number) {
   static const bool stats = std::getenv("CTRN_SVC_STATS") != nullptr;
   if (stats) ++svc_sites_[{number, r[14]}];
   // the game's time moves on as it works; the host's natives (0xF0) cost it nothing: with or without them, the same run
-  if (virtual_ && number != 0xF0 && !still_for(self)) vt_ns_ += kSvcNanoseconds;
+  // (0xFF, a slice's end in an override's nested call, is the run loop's give_way: no svc either)
+  if (virtual_ && number != 0xF0 && number != 0xFF && !still_for(self)) vt_ns_ += kSvcNanoseconds;
   auto signed64 = [](uint32_t low, uint32_t high) { return static_cast<int64_t>(uint64_t{high} << 32 | low); };
   // a state change: whoever should run now runs (only higher priority preempts)
   auto yield = [&] { reschedule(self, lock); };

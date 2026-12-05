@@ -25,6 +25,7 @@
 enum { MSR_G_NNGX = 0x008C81B8u, MSR_SENTINEL = 0x00718610u };
 
 static inline int msr_call_arm_inner(Context *ctx, uint32_t entry) {
+    uint32_t gone = 0; /* a slice ended in this call: the frames below it are the run loop's */
     ctx->r[14] = MSR_SENTINEL;
     ctx->thumb = entry & 1u;
     ctx->r[15] = entry & (ctx->thumb ? ~1u : ~3u);
@@ -35,19 +36,28 @@ static inline int msr_call_arm_inner(Context *ctx, uint32_t entry) {
             ctx->exit = 0;
             ctx->host->svc(ctx, 0xFFu);
             if (ctx->exit) return 0;
+            gone = 1;
             continue;
         }
         if (ctx->r[15] == MSR_SENTINEL && !ctx->thumb) {
             ctx->exit = 0;
+            if (gone) ctx->host->svc(ctx, 0xFEu);
             return 1;
         }
-        if (ctx->exit == EXIT_UNWIND && ctx->host->lookup(ctx, ctx->r[15] | ctx->thumb)) continue;
+        if (ctx->exit == EXIT_UNWIND && ctx->host->lookup(ctx, ctx->r[15] | ctx->thumb)) {
+            gone = 1;
+            ctx->host->svc(ctx, 0xFEu);
+            continue;
+        }
         if (ctx->exit) return 0;
+        if (gone) ctx->host->svc(ctx, 0xFEu);
     }
 }
 
 /* the nested call spends the caller's budget: at each exit the kernel charges the slice and gives a new one
- * (svc 0xFF); an added image's work costs the game's time nothing (set_time_still) */
+ * (svc 0xFF); past it, each return comes back here as it would to the host's run loop, which gives it a new
+ * slice, uncharged (svc 0xFE): charged, Mario Kart 7's race loading took 0.5 s longer at 144 than with the
+ * mode off. An added image's work costs the game's time nothing (set_time_still) */
 static inline int msr_call_arm(Context *ctx, uint32_t entry) { return msr_call_arm_inner(ctx, entry); }
 
 /* The list is run by the refresh's event on nngx's own interrupt thread, which also finishes every request of the list

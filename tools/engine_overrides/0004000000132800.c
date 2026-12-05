@@ -25,6 +25,7 @@ static uint32_t g_mlpj_draw = 0u; /* the override's own draw is under way (2: th
 static uint32_t g_mlpj_image = 0u; /* the images drawn, counted */
 
 static inline int mlpj_call_arm_inner(Context *ctx, uint32_t entry) {
+    uint32_t gone = 0; /* a slice ended in this call: the frames below it are the run loop's */
     ctx->r[14] = MLPJ_SENTINEL;
     ctx->thumb = entry & 1u;
     ctx->r[15] = entry & (ctx->thumb ? ~1u : ~3u);
@@ -35,20 +36,29 @@ static inline int mlpj_call_arm_inner(Context *ctx, uint32_t entry) {
             ctx->exit = 0;
             ctx->host->svc(ctx, 0xFFu);
             if (ctx->exit) return 0;
+            gone = 1;
             continue;
         }
         if (ctx->r[15] == MLPJ_SENTINEL && !ctx->thumb) {
             ctx->exit = 0;
+            if (gone) ctx->host->svc(ctx, 0xFEu);
             return 1;
         }
         /* the translated code came back for the host to carry on from r15 (calls nested too deep): carried on here */
-        if (ctx->exit == EXIT_UNWIND && ctx->host->lookup(ctx, ctx->r[15] | ctx->thumb)) continue;
+        if (ctx->exit == EXIT_UNWIND && ctx->host->lookup(ctx, ctx->r[15] | ctx->thumb)) {
+            gone = 1;
+            ctx->host->svc(ctx, 0xFEu);
+            continue;
+        }
         if (ctx->exit) return 0;
+        if (gone) ctx->host->svc(ctx, 0xFEu);
     }
 }
 
 /* the nested call spends the caller's budget: at each exit the kernel charges the slice and gives a new one
- * (svc 0xFF); an added image's work costs the game's time nothing (set_time_still) */
+ * (svc 0xFF); past it, each return comes back here as it would to the host's run loop, which gives it a new
+ * slice, uncharged (svc 0xFE): charged, Mario Kart 7's race loading took 0.5 s longer at 144 than with the
+ * mode off. An added image's work costs the game's time nothing (set_time_still) */
 static inline int mlpj_call_arm(Context *ctx, uint32_t entry) { return mlpj_call_arm_inner(ctx, entry); }
 
 static inline int mlpj_call(Context *ctx, uint32_t entry, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {

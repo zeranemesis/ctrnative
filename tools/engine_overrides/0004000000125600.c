@@ -18,6 +18,7 @@
  */
 
 static inline int mm3d_call_arm_inner(Context *ctx, uint32_t entry) {
+    uint32_t gone = 0; /* a slice ended in this call: the frames below it are the run loop's */
     const uint32_t sentinel = 0x00124EECu;
     ctx->r[14] = sentinel;
     ctx->thumb = entry & 1u;
@@ -29,22 +30,31 @@ static inline int mm3d_call_arm_inner(Context *ctx, uint32_t entry) {
             ctx->exit = 0;
             ctx->host->svc(ctx, 0xFFu);
             if (ctx->exit) return 0;
+            gone = 1;
             continue;
         }
         if (ctx->r[15] == sentinel && !ctx->thumb) {
             ctx->exit = 0;
+            if (gone) ctx->host->svc(ctx, 0xFEu);
             return 1;
         }
         /* the translated code came all the way back for the host to carry on from r15 (calls nested too deep, say):
          * carried on here. Returning to the game's loop instead, it ran the rest outside this override and came back
          * to the sentinel, which is no code (New Super Mario Bros. 2 stopped on half its courses that way). */
-        if (ctx->exit == EXIT_UNWIND && ctx->host->lookup(ctx, ctx->r[15] | ctx->thumb)) continue;
+        if (ctx->exit == EXIT_UNWIND && ctx->host->lookup(ctx, ctx->r[15] | ctx->thumb)) {
+            gone = 1;
+            ctx->host->svc(ctx, 0xFEu);
+            continue;
+        }
         if (ctx->exit) return 0;
+        if (gone) ctx->host->svc(ctx, 0xFEu);
     }
 }
 
 /* the nested call spends the caller's budget: at each exit the kernel charges the slice and gives a new one
- * (svc 0xFF); an added image's work costs the game's time nothing (set_time_still) */
+ * (svc 0xFF); past it, each return comes back here as it would to the host's run loop, which gives it a new
+ * slice, uncharged (svc 0xFE): charged, Mario Kart 7's race loading took 0.5 s longer at 144 than with the
+ * mode off. An added image's work costs the game's time nothing (set_time_still) */
 static inline int mm3d_call_arm(Context *ctx, uint32_t entry) { return mm3d_call_arm_inner(ctx, entry); }
 
 /* a display buffer object (app + 0x24 top left, + 0x50 top right, + 0x7C bottom): byte +1 the index, +4 the ids */

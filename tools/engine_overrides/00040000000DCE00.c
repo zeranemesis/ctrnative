@@ -29,6 +29,7 @@ static const uint32_t mgwt_copy[MGWT_SURFACES] = {0x19800000u, 0x19C00000u};
 static uint32_t g_mgwt_swapped = 0u; /* the step's swap done here: the game's own at 0x0010F8BC left out */
 
 static inline int mgwt_call_arm(Context *ctx, uint32_t entry) {
+    uint32_t gone = 0; /* a slice ended in this call: the frames below it are the run loop's */
     ctx->r[14] = MGWT_SENTINEL;
     ctx->thumb = entry & 1u;
     ctx->r[15] = entry & (ctx->thumb ? ~1u : ~3u);
@@ -39,17 +40,24 @@ static inline int mgwt_call_arm(Context *ctx, uint32_t entry) {
             ctx->exit = 0;
             ctx->host->svc(ctx, 0xFFu);
             if (ctx->exit) return 0;
+            gone = 1;
             continue;
         }
         if (ctx->r[15] == MGWT_SENTINEL && !ctx->thumb) {
             ctx->exit = 0;
+            if (gone) ctx->host->svc(ctx, 0xFEu);
             return 1;
         }
         /* the translated code came all the way back for the host to carry on from r15 (calls nested too deep, say):
          * carried on here. Returning to the game's loop instead, it ran the rest outside this override and came back
          * to the sentinel, which is no code (New Super Mario Bros. 2 stopped on half its courses that way). */
-        if (ctx->exit == EXIT_UNWIND && ctx->host->lookup(ctx, ctx->r[15] | ctx->thumb)) continue;
+        if (ctx->exit == EXIT_UNWIND && ctx->host->lookup(ctx, ctx->r[15] | ctx->thumb)) {
+            gone = 1;
+            ctx->host->svc(ctx, 0xFEu);
+            continue;
+        }
         if (ctx->exit) return 0;
+        if (gone) ctx->host->svc(ctx, 0xFEu);
     }
 }
 

@@ -20,6 +20,7 @@ enum { MTO_G_NNGX = 0x005A6CE8u, MTO_SENTINEL = 0x002F9410u };
 static uint32_t g_mto_swapped = 0u; /* the step's swap done here: the game's own at 0x00117560 left out */
 
 static inline int mto_call_arm_inner(Context *ctx, uint32_t entry) {
+    uint32_t gone = 0; /* a slice ended in this call: the frames below it are the run loop's */
     ctx->r[14] = MTO_SENTINEL;
     ctx->thumb = entry & 1u;
     ctx->r[15] = entry & (ctx->thumb ? ~1u : ~3u);
@@ -30,22 +31,31 @@ static inline int mto_call_arm_inner(Context *ctx, uint32_t entry) {
             ctx->exit = 0;
             ctx->host->svc(ctx, 0xFFu);
             if (ctx->exit) return 0;
+            gone = 1;
             continue;
         }
         if (ctx->r[15] == MTO_SENTINEL && !ctx->thumb) {
             ctx->exit = 0;
+            if (gone) ctx->host->svc(ctx, 0xFEu);
             return 1;
         }
         /* the translated code came all the way back for the host to carry on from r15 (calls nested too deep, say):
          * carried on here. Returning to the game's loop instead, it ran the rest outside this override and came back
          * to the sentinel, which is no code (New Super Mario Bros. 2 stopped on half its courses that way). */
-        if (ctx->exit == EXIT_UNWIND && ctx->host->lookup(ctx, ctx->r[15] | ctx->thumb)) continue;
+        if (ctx->exit == EXIT_UNWIND && ctx->host->lookup(ctx, ctx->r[15] | ctx->thumb)) {
+            gone = 1;
+            ctx->host->svc(ctx, 0xFEu);
+            continue;
+        }
         if (ctx->exit) return 0;
+        if (gone) ctx->host->svc(ctx, 0xFEu);
     }
 }
 
 /* the nested call spends the caller's budget: at each exit the kernel charges the slice and gives a new one
- * (svc 0xFF); an added image's work costs the game's time nothing (set_time_still) */
+ * (svc 0xFF); past it, each return comes back here as it would to the host's run loop, which gives it a new
+ * slice, uncharged (svc 0xFE): charged, Mario Kart 7's race loading took 0.5 s longer at 144 than with the
+ * mode off. An added image's work costs the game's time nothing (set_time_still) */
 static inline int mto_call_arm(Context *ctx, uint32_t entry) { return mto_call_arm_inner(ctx, entry); }
 
 /* f_002F940C(r0 = the command list ring): start the step's list */
