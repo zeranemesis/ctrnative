@@ -42,7 +42,6 @@ static inline int smm_call_arm_inner(Context *ctx, uint32_t entry) {
     ctx->r[15] = entry & (ctx->thumb ? ~1u : ~3u);
     for (;;) {
         ctx->exit = 0;
-        ctx->budget = 65536;
         recomp_call(ctx);
         if (ctx->exit == EXIT_BUDGET) {
             ctx->exit = 0;
@@ -60,14 +59,9 @@ static inline int smm_call_arm_inner(Context *ctx, uint32_t entry) {
     }
 }
 
-/* The nested call has its own slices: the caller's budget (what the kernel charges the game's time for) is put back
- * after it, or the game's time drifts from the engine-off run. */
-static inline int smm_call_arm(Context *ctx, uint32_t entry) {
-    const int32_t budget = ctx->budget;
-    const int ok = smm_call_arm_inner(ctx, entry);
-    ctx->budget = budget;
-    return ok;
-}
+/* the nested call spends the caller's budget: at each exit the kernel charges the slice and gives a new one
+ * (svc 0xFF); an added image's work costs the game's time nothing (set_time_still) */
+static inline int smm_call_arm(Context *ctx, uint32_t entry) { return smm_call_arm_inner(ctx, entry); }
 
 /* 0x00108BDC(display, left, right, stride, [sp] format): one screen's picture shown */
 static int smm_show(Context *ctx, uint32_t display, uint32_t left, uint32_t right, uint32_t stride, uint32_t format) {

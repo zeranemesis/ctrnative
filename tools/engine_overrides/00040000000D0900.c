@@ -54,10 +54,10 @@ static int rw_job(const uint32_t *r, uint32_t *j) {
  * after the config 0x80000008 (float32, from c8). The host knows no such block as a matrix, so the added images would repeat
  * the step's picture: here the corners that moved since the step before are placed at the image's time, in the list's own
  * command buffers, and put back for the game's own run.
- * shortcut: a block is the same pane as the step before's when it has the same rank in the list and the same words but its
- * corners, which moved less than AA_MAX_MOVE pixels (a larger move: a cut, shown as it is, not slid across).
+ * shortcut: a block is the same pane as the step before's when it is within AA_SEARCH places of its rank (as the last pair's
+ * offset shifts it) and has the same words but its corners, which moved less than AA_MAX_MOVE pixels (a larger move: a cut, shown as it is, not slid across).
  */
-enum { AA_MAXB = 2048, AA_MAX_MOVE = 96 };
+enum { AA_MAXB = 2048, AA_MAX_MOVE = 96, AA_SEARCH = 6 };
 typedef struct { uint32_t addr0, addr_rest; uint32_t w[28]; } AaBlock;
 static AaBlock g_aa_prev[AA_MAXB], g_aa_cur[AA_MAXB];
 static uint32_t g_aa_nprev = 0u, g_aa_have = 0u;
@@ -169,22 +169,38 @@ RECOMP_OVERRIDE(0x001EF298) {
     static uint8_t moving[AA_MAXB];
     uint32_t nmoving = 0u;
     for (uint32_t i = 0; i < ncur; ++i) moving[i] = 0u;
-    if (g_aa_have && ncur && ncur == g_aa_nprev && !getenv("AA_NOMOVE"))
+    /* each pane with the step before's one of the same words but its corners: in order, within AA_SEARCH places of the last
+     * one matched (a pane coming or going shifts the ranks) */
+    static int32_t part[AA_MAXB];
+    if (g_aa_have && ncur && !getenv("AA_NOMOVE")) {
+        uint32_t from = 0u;
+        int32_t off = 0; /* the last match's place less its rank */
         for (uint32_t i = 0; i < ncur; ++i) {
-            const AaBlock *a = &g_aa_prev[i], *b = &g_aa_cur[i];
-            int same = 1, moved = 0, near = 1;
-            for (uint32_t w = 0; w < 28u && same; ++w) {
-                const int corner_xy = w >= 12u && (w & 3u) >= 2u; /* y then x of each corner */
-                if (!corner_xy) same = a->w[w] == b->w[w];
-                else if (a->w[w] != b->w[w]) {
-                    moved = 1;
-                    const float d = aa_f(a->w[w]) - aa_f(b->w[w]);
-                    if (!(d > -AA_MAX_MOVE && d < AA_MAX_MOVE)) near = 0;
+            part[i] = -1;
+            const AaBlock *b = &g_aa_cur[i];
+            for (int32_t k = 0; k < 2 * AA_SEARCH + 1; ++k) { /* around the place its rank and the offset give: 0, +1, -1, +2... */
+                const int32_t at = (int32_t)i + off + ((k & 1) ? (k + 1) / 2 : -(k / 2));
+                if (at < (int32_t)from || at >= (int32_t)g_aa_nprev) continue;
+                const uint32_t j = (uint32_t)at;
+                const AaBlock *a = &g_aa_prev[j];
+                int same = 1, moved = 0, near = 1;
+                for (uint32_t w = 0; w < 28u && same; ++w) {
+                    const int corner_xy = w >= 12u && (w & 3u) >= 2u; /* y then x of each corner */
+                    if (!corner_xy) same = a->w[w] == b->w[w];
+                    else if (a->w[w] != b->w[w]) {
+                        moved = 1;
+                        const float d = aa_f(a->w[w]) - aa_f(b->w[w]);
+                        if (!(d > -AA_MAX_MOVE && d < AA_MAX_MOVE)) near = 0;
+                    }
                 }
+                if (!same || !near) continue;
+                part[i] = (int32_t)j, from = j + 1u, off = (int32_t)j - (int32_t)i;
+                if (moved) moving[i] = 1u, ++nmoving;
+                if (getenv("AA_SONDE") && moved) fprintf(stderr, "[M] blk %u y0 %g->%g x0 %g->%g%c", i, aa_f(a->w[14]), aa_f(b->w[14]), aa_f(a->w[15]), aa_f(b->w[15]), 10);
+                break;
             }
-            if (same && moved && near) moving[i] = 1u, ++nmoving;
-            if (getenv("AA_SONDE") && moved) fprintf(stderr, "[M] blk %u same=%d near=%d y0 %g->%g x0 %g->%g%c", i, same, near, aa_f(a->w[14]), aa_f(b->w[14]), aa_f(a->w[15]), aa_f(b->w[15]), 10);
         }
+    }
     if (getenv("AA_SONDE")) fprintf(stderr, "[A] ncur=%u nprev=%u have=%u nmoving=%u count=%u n=%u%c", ncur, g_aa_nprev, g_aa_have, nmoving, count, n, 10);
     for (uint32_t sub = 0; sub + 1u < count; ++sub) {
         ctx->r[0] = sub;
@@ -197,8 +213,8 @@ RECOMP_OVERRIDE(0x001EF298) {
             for (uint32_t i = 0; i < ncur; ++i) {
                 if (!moving[i]) continue;
                 for (uint32_t w = 12; w < 28u; ++w)
-                    if ((w & 3u) >= 2u && g_aa_prev[i].w[w] != g_aa_cur[i].w[w])
-                        aa_put(ctx, &g_aa_cur[i], w, aa_u(aa_f(g_aa_prev[i].w[w]) + (aa_f(g_aa_cur[i].w[w]) - aa_f(g_aa_prev[i].w[w])) * alpha));
+                    if ((w & 3u) >= 2u && g_aa_prev[part[i]].w[w] != g_aa_cur[i].w[w])
+                        aa_put(ctx, &g_aa_cur[i], w, aa_u(aa_f(g_aa_prev[part[i]].w[w]) + (aa_f(g_aa_cur[i].w[w]) - aa_f(g_aa_prev[part[i]].w[w])) * alpha));
                 if (getenv("AA_TEST")) for (uint32_t w = 15; w < 28u; w += 4u) aa_put(ctx, &g_aa_cur[i], w, aa_u(aa_f(g_aa_cur[i].w[w]) + 40.0f));
                 aa_flush(ctx, &g_aa_cur[i], scratch);
             }

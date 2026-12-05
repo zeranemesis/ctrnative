@@ -27,7 +27,6 @@ static inline int td_call_arm_inner(Context *ctx, uint32_t entry, uint32_t senti
     ctx->r[15] = entry & (ctx->thumb ? ~1u : ~3u);
     for (;;) {
         ctx->exit = 0;
-        ctx->budget = 65536;
         recomp_call(ctx);
         if (ctx->exit == EXIT_BUDGET) {
             ctx->exit = 0;
@@ -47,13 +46,9 @@ static inline int td_call_arm_inner(Context *ctx, uint32_t entry, uint32_t senti
     }
 }
 
-/* the caller's budget (what the kernel charges the game's time for) kept across the nested call */
-static inline int td_call_arm(Context *ctx, uint32_t entry, uint32_t sentinel) {
-    const int32_t budget = ctx->budget;
-    const int ok = td_call_arm_inner(ctx, entry, sentinel);
-    ctx->budget = budget;
-    return ok;
-}
+/* the nested call spends the caller's budget: at each exit the kernel charges the slice and gives a new one
+ * (svc 0xFF); an added image's work costs the game's time nothing (set_time_still) */
+static inline int td_call_arm(Context *ctx, uint32_t entry, uint32_t sentinel) { return td_call_arm_inner(ctx, entry, sentinel); }
 
 /* StartCmdlist(r0 = gfx) at 0x002328A4: defer GPU start until f_002328F8 when high-FPS is active */
 RECOMP_OVERRIDE(0x002328A4) {

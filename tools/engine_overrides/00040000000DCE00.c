@@ -34,7 +34,6 @@ static inline int mgwt_call_arm(Context *ctx, uint32_t entry) {
     ctx->r[15] = entry & (ctx->thumb ? ~1u : ~3u);
     for (;;) {
         ctx->exit = 0;
-        ctx->budget = 65536;
         recomp_call(ctx);
         if (ctx->exit == EXIT_BUDGET) {
             ctx->exit = 0;

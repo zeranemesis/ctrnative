@@ -62,7 +62,6 @@ static inline int mldt_call_arm_inner(Context *ctx, uint32_t entry) {
             return 1;
         }
         ctx->exit = 0;
-        ctx->budget = 65536;
         recomp_call(ctx);
         if (ctx->exit == EXIT_BUDGET) {
             ctx->exit = 0;
@@ -80,13 +79,9 @@ static inline int mldt_call_arm_inner(Context *ctx, uint32_t entry) {
     }
 }
 
-/* the caller's budget (what the kernel charges the game's time for) kept across the nested call */
-static inline int mldt_call_arm(Context *ctx, uint32_t entry) {
-    const int32_t budget = ctx->budget;
-    const int ok = mldt_call_arm_inner(ctx, entry);
-    ctx->budget = budget;
-    return ok;
-}
+/* the nested call spends the caller's budget: at each exit the kernel charges the slice and gives a new one
+ * (svc 0xFF); an added image's work costs the game's time nothing (set_time_still) */
+static inline int mldt_call_arm(Context *ctx, uint32_t entry) { return mldt_call_arm_inner(ctx, entry); }
 
 /* The list's requests (28 bytes each: kind, then for a transfer, kind 3, source, destination, sizes in and out):
  * the top screen's first transfer, the right eye's (its second, to another picture), the bottom screen's (320 wide

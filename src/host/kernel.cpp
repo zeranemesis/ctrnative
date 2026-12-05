@@ -1784,6 +1784,10 @@ void Kernel::svc(Thread& self, uint32_t number) {
   }
   case 0xFF: // not a console svc: the bridge's time slice ran out inside decompiled code
     give_way(self, lock);
+    // a new slice, as the run loop gives one: an override's nested call into the game goes on with it. With a fixed
+    // small budget of its own (65536) each exit was charged a whole slice: Bowser's Inside Story's loading ran 2-3 times
+    // slower at 144 (its draw, prio 26, took the loading threads' time)
+    c.budget = self.grant;
     break;
   default: {
     char why[64];

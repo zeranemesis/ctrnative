@@ -18,15 +18,12 @@
 
 enum { RUM_G_NNGX = 0x007CCB50u, RUM_SENTINEL = 0x0032A210u, RUM_RUN = 0x0032A234u, RUM_WAIT = 0x0032A208u };
 
-/* The nested call has its own slices: the caller's budget (what the kernel charges the game's time for) is put back
- * after it, or the game's time ran differently from the console-off run (the game's logic then lagged 3 steps). */
 static inline int rum_call_arm_inner(Context *ctx, uint32_t entry) {
     ctx->r[14] = RUM_SENTINEL;
     ctx->thumb = entry & 1u;
     ctx->r[15] = entry & (ctx->thumb ? ~1u : ~3u);
     for (;;) {
         ctx->exit = 0;
-        ctx->budget = 65536;
         recomp_call(ctx);
         if (ctx->exit == EXIT_BUDGET) {
             ctx->exit = 0;
@@ -43,12 +40,9 @@ static inline int rum_call_arm_inner(Context *ctx, uint32_t entry) {
     }
 }
 
-static inline int rum_call_arm(Context *ctx, uint32_t entry) {
-    const int32_t budget = ctx->budget;
-    const int ok = rum_call_arm_inner(ctx, entry);
-    ctx->budget = budget;
-    return ok;
-}
+/* the nested call spends the caller's budget: at each exit the kernel charges the slice and gives a new one
+ * (svc 0xFF); an added image's work costs the game's time nothing (set_time_still) */
+static inline int rum_call_arm(Context *ctx, uint32_t entry) { return rum_call_arm_inner(ctx, entry); }
 
 static uint32_t g_rum_pending = 0u; /* the last image of the step is run, its picture not shown yet */
 
