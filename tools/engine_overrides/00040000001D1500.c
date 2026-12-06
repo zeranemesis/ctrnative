@@ -95,6 +95,73 @@ enum { MLSS_DISPLAY = 0x0042606Cu };
 
 static uint32_t g_mlss_draw = 0u; /* the override's own draw is under way: the matrices sent are the host's to place */
 static uint32_t g_mlss_between = 0u; /* that draw is of an image between two steps (not the step's last) */
+static uint32_t g_mlss_alpha = 0u; /* that image's time in the step (native 52's r0, a float's bits) */
+static uint32_t g_mlss_image_run = 0u; /* the image's list run by mlss_image, under way */
+
+/* The fades: the colour the scene's materials blend toward, the TEV stages' constant colour (0x0C3: the Toads' room's
+ * dark fade, 7920 steps in, alpha +0x20 a step), written by the step's update once a step: each image of the step had
+ * the step's. The constant colours written in the list (the buffers it calls followed) are placed at the image's
+ * time, from the step before's last image's, when the list wrote as many, and put back once the image has run. */
+enum { MLSS_COLS = 256 };
+static uint32_t g_mlss_col_prev[MLSS_COLS], g_mlss_col_cur[MLSS_COLS], g_mlss_col_va[MLSS_COLS];
+static uint32_t g_mlss_col_prev_n = 0u, g_mlss_col_kept_n = 0u, g_mlss_col_kept_va[MLSS_COLS], g_mlss_col_kept[MLSS_COLS];
+
+static void mlss_colours(Context *ctx, uint32_t cl, uint32_t alpha_bits, uint32_t is_last) {
+    enum { REQS = 64, REQ_WORDS = 7 };
+    const uint32_t count = cl ? mem_read32(ctx, cl + 0x20u) : 0u, req_arr = cl ? mem_read32(ctx, cl + 0x18u) : 0u;
+    uint32_t n = 0u;
+    g_mlss_col_kept_n = 0u;
+    for (uint32_t q = 0; q < count && q < REQS && req_arr; ++q) {
+        if ((mem_read32(ctx, req_arr + q * REQ_WORDS * 4u) & 0xFFu) != 1u) continue; /* a list run */
+        uint32_t base = mem_read32(ctx, req_arr + (q * REQ_WORDS + 1u) * 4u);
+        uint32_t words = (mem_read32(ctx, req_arr + (q * REQ_WORDS + 2u) * 4u) & ~3u) / 4u;
+        uint32_t jsz[2] = {0u, 0u}, jad[2] = {0u, 0u};
+        for (uint32_t hop = 0; hop < 64u && base; ++hop) { /* the list, then the buffers it jumps to (a call: channel 0 there, channel 1 back) */
+            uint32_t next = 0u;
+            for (uint32_t i = 0; i + 2u <= words && !next;) {
+                const uint32_t hdr = mem_read32(ctx, base + (i + 1u) * 4u);
+                const uint32_t reg = hdr & 0x3FFu, extra = (hdr >> 20) & 0xFFu;
+                if (i + 2u + extra > words) break;
+                for (uint32_t e = 0; e <= extra; ++e) {
+                    const uint32_t r = (hdr >> 31) ? reg + e : reg, at = base + (e ? i + 1u + e : i) * 4u, v = mem_read32(ctx, at);
+                    if (r == 0x238u || r == 0x239u) jsz[r - 0x238u] = v;
+                    else if (r == 0x23Au || r == 0x23Bu) jad[r - 0x23Au] = v;
+                    else if ((r == 0x23Cu || r == 0x23Du) && jad[r - 0x23Cu] && jsz[r - 0x23Cu] && jsz[r - 0x23Cu] < 0x10000u) {
+                        const uint32_t jp = jad[r - 0x23Cu] << 3; /* FCRAM (the linear heap) or VRAM */
+                        next = jp >= 0x20000000u && jp < 0x28000000u ? jp - 0x0C000000u : jp >= 0x18000000u && jp < 0x18600000u ? jp + 0x07000000u : 0u;
+                        if (next) words = jsz[r - 0x23Cu] * 2u;
+                    } else if (((r >= 0xC0u && r < 0xE0u) || r >= 0xF0u) && r < 0x100u && (r & 7u) == 3u && n < MLSS_COLS)
+                        g_mlss_col_va[n] = at, g_mlss_col_cur[n++] = v; /* a stage's constant colour */
+                }
+                i += 2u + extra;
+                i += i & 1u;
+            }
+            base = next;
+        }
+    }
+    if (is_last || n != g_mlss_col_prev_n) { /* the step's own, kept for the next step's images */
+        if (is_last) memcpy(g_mlss_col_prev, g_mlss_col_cur, n * 4u), g_mlss_col_prev_n = n;
+        return;
+    }
+    float alpha;
+    memcpy(&alpha, &alpha_bits, 4);
+    for (uint32_t k = 0; k < n; ++k) {
+        const uint32_t p = g_mlss_col_prev[k], c = g_mlss_col_cur[k];
+        if (p == c) continue;
+        uint32_t v = 0u;
+        for (uint32_t s = 0; s < 32u; s += 8u) {
+            const int pb = (int)(p >> s & 0xFFu), cb = (int)(c >> s & 0xFFu);
+            v |= (uint32_t)(uint8_t)(pb + (cb - pb) * alpha + 0.5f) << s;
+        }
+        g_mlss_col_kept_va[g_mlss_col_kept_n] = g_mlss_col_va[k], g_mlss_col_kept[g_mlss_col_kept_n++] = c; /* put back after the image */
+        mem_write32(ctx, g_mlss_col_va[k], v);
+    }
+}
+
+static void mlss_colours_back(Context *ctx) {
+    for (uint32_t k = 0; k < g_mlss_col_kept_n; ++k) mem_write32(ctx, g_mlss_col_kept_va[k], g_mlss_col_kept[k]);
+    g_mlss_col_kept_n = 0u;
+}
 
 static inline int mlss_call(Context *ctx, uint32_t entry, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
     ctx->r[0] = a0, ctx->r[1] = a1, ctx->r[2] = a2, ctx->r[3] = a3;
@@ -209,8 +276,12 @@ static int mlss_image(Context *ctx, uint32_t self, uint32_t stereo, uint32_t is_
 
     /* run, waited for, shown (0x00140C44.., 0x00140EF8..) */
     mem_write32(ctx, self + 0x184u, list);
-    if (!mlss_call(ctx, 0x00288048u, list, 1u, 0u, 0u)) return 0;
-    if (!mlss_call_arm(ctx, 0x002879E8u)) return 0;
+    g_mlss_image_run = 1u;
+    const int ran = mlss_call(ctx, 0x00288048u, list, 1u, 0u, 0u);
+    g_mlss_image_run = 0u;
+    const int waited = ran && mlss_call_arm(ctx, 0x002879E8u);
+    mlss_colours_back(ctx);
+    if (!waited) return 0;
     mem_write32(ctx, self + 0x198u, mem_read32(ctx, list + 0x78u));
     mlss_free(ctx, self, list);
     mem_write32(ctx, self + 0x184u, 0u);
@@ -295,6 +366,7 @@ RECOMP_OVERRIDE(0x0013DC00) {
         ctx->r[12] = 52u;
         SVC(0x0013DC00u, 0xF0u);
         const uint32_t is_last = ctx->r[1];
+        g_mlss_alpha = ctx->r[0];
 
         g_mlss_draw = 1u, g_mlss_between = !is_last;
         const int ok = mlss_image(ctx, self, stereo, is_last, mode);
@@ -373,6 +445,10 @@ RECOMP_OVERRIDE(0x00288048) {
 /* nngxRunCmdlist(cl) */
 RECOMP_OVERRIDE(0x0028780C) {
     const uint32_t saved_lr = ctx->r[14];
+    if (g_mlss_image_run && !g_mlss_reenter) { /* mlss_image's list, closed: its fade colours placed at the image's time */
+        g_mlss_image_run = 0u; /* once an image */
+        mlss_colours(ctx, ctx->r[0], g_mlss_alpha, !g_mlss_between);
+    }
     if (g_mlss_reenter || !g_mlss_from_render || saved_lr != 0x0028808Cu) {
         CALL(RECOMP_ORIGINAL(0x0028780C));
         return;
