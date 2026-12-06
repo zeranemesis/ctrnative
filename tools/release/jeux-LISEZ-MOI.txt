@@ -1,0 +1,2 @@
+Posez ici vos ROM Nintendo 3DS déchiffrées (.3ds ou .cci), copies de vos propres cartouches.
+Le menu (ctrnative_menu.exe) les voit en quelques secondes et les prépare tout seul.

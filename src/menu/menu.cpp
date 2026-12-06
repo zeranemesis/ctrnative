@@ -292,7 +292,7 @@ struct Settings {
 #if !defined(_WIN32)
   Settings() { choice[SCALE] = 2, choice[LAYOUT] = 3; } // the AYN Thor's own: 3x, the top screen large
 #endif
-  std::wstring roms = L"C:\\jeu 3ds\\extrait;C:\\jeu 3ds";
+  std::wstring roms; // the folders, ; between them. Not set: the « jeux » folder beside the menu (the release's)
   std::wstring recomp; // 3dsrecomp's executable, empty: CTRN_3DSRECOMP or found beside the repository
   // the layout « Personnalisée » placed with the mouse: each screen's x, y, width, height in the console's pixels
   // (not placed: the four settings of the small screen say)
@@ -330,6 +330,9 @@ static Settings load_settings() {
       if (v == kChoices_[c].names[i]) s.choice[c] = int(i);
   }
   if (const std::string v = json_value(text, "roms"); !v.empty()) s.roms = widen(v);
+#if defined(_WIN32)
+  if (s.roms.empty()) s.roms = (fs::path(SDL_GetBasePath()) / "jeux").wstring();
+#endif
   s.recomp = widen(json_value(text, "3dsrecomp"));
   s.placed = std::sscanf(json_value(text, "layout_top").c_str(), "%f,%f,%f,%f", &s.top[0], &s.top[1], &s.top[2], &s.top[3]) == 4 &&
              std::sscanf(json_value(text, "layout_bottom").c_str(), "%f,%f,%f,%f", &s.bottom[0], &s.bottom[1], &s.bottom[2], &s.bottom[3]) == 4;

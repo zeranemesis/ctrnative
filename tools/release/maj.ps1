@@ -26,6 +26,8 @@ try {
   Expand-Archive -Path $fichier -DestinationPath (Join-Path $temp 'x')
   $source = Join-Path $temp 'x\ctrnative'
   if ($Attendre) { Wait-Process -Id $Attendre -ErrorAction SilentlyContinue }
+  # the menu of this folder too: it stays open, hidden, while its game runs, and its files would be in use
+  Get-Process ctrnative_menu -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($dir) } | Wait-Process -ErrorAction SilentlyContinue
   $fichiers = Get-ChildItem -Recurse -File $source | ForEach-Object { @{ de = $_.FullName; vers = Join-Path $dir $_.FullName.Substring($source.Length + 1) } }
   # tous ou aucun : un fichier encore ouvert (un autre ctrnative lancé), rien n'est remplacé, essayé au prochain lancement
   foreach ($f in $fichiers) { if (Test-Path $f.vers) { ([IO.File]::Open($f.vers, 'Open', 'ReadWrite', 'None')).Close() } }

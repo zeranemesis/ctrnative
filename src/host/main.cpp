@@ -401,7 +401,7 @@ int main(int argc, char** argv) {
   SetUnhandledExceptionFilter(report_crash);
 #endif
 #if defined(_WIN32) && defined(CTRN_VERSION)
-  look_for_update();
+  if (!std::getenv("CTRN_WARM_ONLY")) look_for_update(); // not from the 4 hosts of a warm-up, each its own look
 #endif
   const auto started = std::chrono::steady_clock::now();
   if (argc != 3 && argc != 4) {

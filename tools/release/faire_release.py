@@ -3,7 +3,8 @@ r"""faire_release.py <tag> [--publier] : les fichiers d'une release de ctrnative
 Construit depuis l'état commité de ctrnative, picanative et 3dsrecomp (dépôts voisins, exportés par git archive dans
 <sortie>\src : le travail en cours n'y entre pas), avec CTRN_VERSION=<tag> : ces versions se mettent à jour seules
 (maj.ps1 sur PC, Maj.java sur Android). Sortie (RELEASE_DIR, par défaut ..\..\..\release) :
-  ctrnative-windows-x64.zip   l'hôte, picanative, Dawn, DXC, SDL3, maj.ps1, sysdata libres, licences
+  ctrnative-windows-x64.zip   le menu, l'hôte, picanative, Dawn, DXC, SDL3, maj.ps1, sysdata libres, licences, et
+                              de quoi construire un jeu depuis sa ROM : tools/ (ctrn.py...), 3dsrecomp.exe
   ctrnative-android-arm64.apk le paquet fr.portnatif.ctrnative : hôte, picanative, SDL3, Maj ; aucun module de jeu
 --publier : le tag poussé sur origin et la release créée par gh avec ces fichiers et NOTES.md (de la sortie).
 Les chemins de cette machine (Dawn, SDL3, NDK, partie Java de l'APK de développement) se changent par variables."""
@@ -59,11 +60,21 @@ lancer(f'cmake -S {q(P)} -B {q(P / "build")} -G "Visual Studio 18 2026" -DCMAKE_
        f'copy /y {q(Path(DAWN) / "bin" / "dxcompiler.dll").replace("/", chr(92))} {q(P / "build" / "Release").replace("/", chr(92))}',
        f'copy /y {q(Path(DAWN) / "bin" / "dxil.dll").replace("/", chr(92))} {q(P / "build" / "Release").replace("/", chr(92))}',
        f'cmake -S {q(C)} -B {q(C / "build")} -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl -DPICANATIVE_DIR={q(P)} -DRECOMP_DIR={q(R)} {V}',
-       f'cmake --build {q(C / "build")} --target ctrnative')
+       f'cmake --build {q(C / "build")} --target ctrnative',
+       f'cmake -S {q(C / "src" / "menu")} -B {q(C / "build-menu")} -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang-cl -DSDL3_DIR={q(SDL3_PC)}',
+       f'cmake --build {q(C / "build-menu")}')
+X = SRC / "3dsrecomp"  # its own target folder: the repository's builds are not the committed state
+subprocess.run(["cargo", "build", "--release", "--manifest-path", str(X / "Cargo.toml")], check=True)
 B = C / "build"
 pc = OUT / "ctrnative-windows-x64.zip"
 fichiers = {n: B / n for n in ["ctrnative.exe", "picanative_engine.dll", "webgpu_dawn.dll", "dxcompiler.dll", "dxil.dll",
                                "SDL3.dll", "pn_shaders.exe"]}
+fichiers.update({"ctrnative_menu.exe": C / "build-menu" / "ctrnative_menu.exe",
+                 "3dsrecomp.exe": X / "target" / "release" / "3dsrecomp.exe", "LISEZ-MOI.txt": ICI / "LISEZ-MOI.txt",
+                 "jeux/LISEZ-MOI.txt": ICI / "jeux-LISEZ-MOI.txt"})
+# the launcher and what it runs (tools/ctrn.py: build_module, mii_setup, cheats... and engine_overrides/)
+fichiers.update({"tools/" + f.relative_to(C / "tools").as_posix(): f for f in (C / "tools").rglob("*")
+                 if f.is_file() and "release" not in f.parts and "__pycache__" not in f.parts})
 fichiers.update({"maj.ps1": ICI / "maj.ps1", "LICENSE": C / "LICENSE", "README.md": C / "README.md",
                  "licences/picanative-LICENSE": P / "LICENSE",
                  "licences/SDL3-LICENSE.txt": Path(SDL3_PC).parent / "LICENSE.txt"})
@@ -118,7 +129,13 @@ print("prêts :", pc, pc.stat().st_size >> 20, "Mo ;", android, android.stat().s
 # 4. publication
 if PUBLIER:
     gh = os.environ.get("GH", str(RACINE / "outils" / "gh" / "bin" / "gh.exe"))
+    env = dict(os.environ)
+    # gh not logged in: git's own GitHub access (its credential manager), handed to gh alone, never shown
+    if "GH_TOKEN" not in env and subprocess.run([gh, "auth", "status"], capture_output=True).returncode:
+        sortie = subprocess.run(["git", "credential", "fill"], input="protocol=https\nhost=github.com\n\n", text=True,
+                                capture_output=True, check=True).stdout
+        env["GH_TOKEN"] = dict(l.split("=", 1) for l in sortie.splitlines() if "=" in l)["password"]
     subprocess.run(["git", "-C", str(CTRN), "tag", TAG], check=True)
     subprocess.run(["git", "-C", str(CTRN), "push", "origin", "HEAD", TAG], check=True)
     subprocess.run([gh, "release", "create", TAG, str(pc), str(android), "--repo", "zeranemesis/ctrnative", "--title",
-                    "ctrnative " + TAG, "--notes-file", str(OUT / "NOTES.md"), "--verify-tag"], check=True)
+                    "ctrnative " + TAG, "--notes-file", str(OUT / "NOTES.md"), "--verify-tag"], check=True, env=env)
