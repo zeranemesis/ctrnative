@@ -94,6 +94,7 @@ struct Game {
   std::string name; // Android: its folder in the app's own, and its module's name (lib<name>_aot.so)
   uint64_t title_id = 0;
   std::wstring title, description, publisher;
+  std::wstring title_en; // the SMDH's English title: the name GameBanana knows it by (the mods)
   std::vector<uint32_t> icon; // 48x48 ARGB, empty when the ROM has none (or is encrypted)
   bool encrypted = false, ready = false;
   bool warm = true;   // PC: its GPU pipelines compiled ahead for this host (ctrn.py's shaders.warmed)
@@ -157,6 +158,7 @@ static bool load_game(const fs::path& rom, Game& g) {
         g.title = utf16(t, 0x40), g.description = utf16(t + 0x80, 0x80), g.publisher = utf16(t + 0x180, 0x40);
         break;
       }
+      g.title_en = utf16(smdh.data() + 8 + 0x200, 0x40);
       g.icon = untile(smdh.data() + 0x24C0);
     }
   std::fclose(f);
@@ -436,6 +438,34 @@ static void save_cheats(uint64_t title_id, const std::vector<Cheat>& cheats) {
   std::ofstream f(path, std::ios::binary);
   for (const Cheat& c : cheats) if (c.on) f << c.name << "\n";
 }
+
+// ---- the mods (PC): <mods>/<title ID>/<id> <name>/, installed from GameBanana by tools/mods.py and applied by
+// tools/ctrn.py in their folders' order; a « desactive » file in one leaves it out ----
+struct Mod { std::wstring id, name, detail; fs::path dir; bool on = false; }; // dir empty: on GameBanana, not installed
+#if defined(_WIN32)
+static fs::path mods_dir(uint64_t title_id) {
+  const wchar_t* dir = _wgetenv(L"CTRN_MODS_DIR");
+  char name[32];
+  std::snprintf(name, sizeof name, "%016llX", static_cast<unsigned long long>(title_id));
+  return (dir && *dir ? fs::path(dir) : cache_dir() / "mods") / name;
+}
+static std::vector<Mod> installed_mods(uint64_t title_id) {
+  std::vector<Mod> out;
+  std::error_code e;
+  for (const auto& d : fs::directory_iterator(mods_dir(title_id), e)) {
+    if (!d.is_directory(e)) continue;
+    const std::wstring folder = d.path().filename().wstring();
+    const size_t space = folder.find(L' ');
+    Mod m{space == std::wstring::npos ? L"" : folder.substr(0, space), space == std::wstring::npos ? folder : folder.substr(space + 1)};
+    m.dir = d.path(), m.on = !fs::exists(d.path() / "desactive", e);
+    m.detail = fs::is_regular_file(d.path() / "code.ips", e) ? L"change le code du jeu (traduit à nouveau au lancement)"
+                                                              : L"remplace des fichiers du jeu";
+    out.push_back(m);
+  }
+  std::sort(out.begin(), out.end(), [](const Mod& a, const Mod& b) { return a.dir.filename() < b.dir.filename(); });
+  return out;
+}
+#endif
 
 // ---- text: drawn by GDI (any character of the titles, smoothed) into textures, kept by content ----
 struct Label { SDL_Texture* texture = nullptr; int w = 0, h = 0; };
@@ -794,7 +824,7 @@ static void icon(Where s, const Game& g, float x, float y, float size) {
 static bool inside(float px, float py, float x, float y, float w, float h) { return px >= x && px < x + w && py >= y && py < y + h; }
 
 // ---- the screens ----
-enum class Page { Home, Settings, Cheats, Launch, Layout };
+enum class Page { Home, Settings, Cheats, Launch, Layout, Mods };
 static const uint32_t kAccent = 0x1E88E5, kInk = 0x26303B, kMuted = 0x66717E;
 static const int kColumns = 5, kRows = 3; // the grid on the bottom screen: cells of 60, from (10, 30)
 
@@ -939,6 +969,14 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
   bool has_cheats = false;
   int cheat = 0, cheat_top = 0;
   const int kCheatRows = 6;
+#if defined(_WIN32)
+  std::vector<Mod> mods, online; // the chosen game's on the Mods page: installed then GameBanana's; GameBanana's
+  int mod = 0, mod_top = 0;
+  const int kModRows = 6;
+  std::unique_ptr<Run> mods_run; // tools/mods.py: GameBanana's list, or an installation
+  bool mods_installing = false;
+  std::wstring mods_note, installing_id, installing_name; // the last run's outcome; the mod being installed
+#endif
   int option_top = 0;
   const int kOptionRows = 7;
 
@@ -967,6 +1005,34 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
       if (path.find(L"LLVM\\bin") == std::wstring::npos) SetEnvironmentVariableW(L"PATH", (L"C:\\Program Files\\LLVM\\bin;" + path).c_str());
     }
     return command;
+  };
+  auto tid_text = [](uint64_t id) {
+    wchar_t t[32];
+    swprintf(t, 32, L"%016llX", static_cast<unsigned long long>(id));
+    return std::wstring(t);
+  };
+  auto mods_command = [&](const std::wstring& args) {
+    // the game's folder made by the menu: the Store's python may keep a folder it makes in a %LOCALAPPDATA% of its own
+    std::error_code e;
+    fs::create_directories(mods_dir(games[selected].title_id), e);
+    mods_run = std::make_unique<Run>();
+    if (!mods_run->begin(L"python -u \"" + (root / "tools" / "mods.py").wstring() + L"\" " + args, root))
+      mods_run.reset(), mods_installing = false, mods_note = L"échec : python introuvable (Python 3 est nécessaire)";
+  };
+  auto merge_mods = [&] {
+    mods = installed_mods(games[selected].title_id);
+    for (const Mod& o : online)
+      if (std::none_of(mods.begin(), mods.end(), [&](const Mod& m) { return m.id == o.id; })) mods.push_back(o);
+    mod = std::clamp(mod, 0, std::max(0, int(mods.size()) - 1));
+  };
+  auto open_mods = [&] {
+    const Game& g = games[selected];
+    online.clear(), mod = mod_top = 0, mods_installing = false, mods_note.clear();
+    merge_mods();
+    page = Page::Mods;
+    std::wstring title = g.title_en.empty() ? g.title : g.title_en;
+    std::replace(title.begin(), title.end(), L'"', L' ');
+    mods_command(L"liste " + tid_text(g.title_id) + L" \"" + title + L"\"");
   };
 #endif
   auto launch = [&](int i) {
@@ -1103,7 +1169,7 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
   };
 #endif
 
-  enum Action { NONE, UP, DOWN, LEFT_, RIGHT_, A, B, X, Y, QUIT };
+  enum Action { NONE, UP, DOWN, LEFT_, RIGHT_, A, B, X, Y, MODS, QUIT };
   auto act = [&](Action a) {
     if (a == NONE || SDL_GetTicks() < deaf_until) return;
     if (page == Page::Home) {
@@ -1117,6 +1183,7 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
       if (a == Y) page = Page::Settings, option = 0;
 #if defined(_WIN32)
       if (a == X) page = Page::Cheats, has_cheats = load_cheats(games[selected].title_id, cheats), cheat = cheat_top = 0;
+      if (a == MODS) open_mods();
 #endif
       keep_visible();
     } else if (page == Page::Cheats) {
@@ -1126,6 +1193,27 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
       if (a == A && cheat < n) cheats[cheat].on = !cheats[cheat].on, save_cheats(games[selected].title_id, cheats);
       if (a == B || a == QUIT || a == X) page = Page::Home;
       cheat_top = std::clamp(cheat_top, std::max(0, cheat - kCheatRows + 1), cheat);
+#if defined(_WIN32)
+    } else if (page == Page::Mods) {
+      const int n = int(mods.size());
+      if (a == UP && mod > 0) --mod;
+      if (a == DOWN && mod + 1 < n) ++mod;
+      if (a == A && mod < n) {
+        Mod& m = mods[mod];
+        std::error_code e;
+        if (!m.dir.empty()) { // installed: on or off, for the next launch
+          if (m.on) std::ofstream{m.dir / "desactive"};
+          else fs::remove(m.dir / "desactive", e);
+          m.on = !fs::exists(m.dir / "desactive", e);
+        } else if (!mods_run) {
+          mods_installing = true, installing_id = m.id, installing_name = m.name;
+          mods_command(L"installe " + tid_text(games[selected].title_id) + L" " + m.id);
+        }
+      }
+      // an installation is waited for (cut, it would leave half a mod); the list is not
+      if ((a == B || a == QUIT || a == MODS) && !mods_installing) mods_run.reset(), page = Page::Home;
+      mod_top = std::clamp(mod_top, std::max(0, mod - kModRows + 1), mod);
+#endif
     } else if (page == Page::Layout) { // the screens placed with the mouse
       if (a == Y) settings.placed = false, save_settings(settings); // back to the small screen's four settings
       if (a == A || a == B || a == X || a == QUIT) page = Page::Settings;
@@ -1155,6 +1243,7 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
       if (inside(x, y, 236, 3, 78, 20)) return act(Y);
 #if defined(_WIN32)
       if (inside(x, y, 152, 3, 78, 20)) return act(X);
+      if (inside(x, y, 70, 3, 76, 20)) return act(MODS);
 #endif
       for (int i = top_row * kColumns; i < std::min(games_count, (top_row + kRows) * kColumns); ++i) {
         const float cx = 10 + i % kColumns * 60.f, cy = 32 + (i / kColumns - top_row) * 60.f;
@@ -1179,6 +1268,12 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
       if (y >= 32 && y < 32 + kCheatRows * 30 && i < int(cheats.size())) cheat = i, act(A);
     }
 #if defined(_WIN32)
+    else if (page == Page::Mods) {
+      if (inside(x, y, 236, 3, 78, 20)) return act(B);
+      const int i = mod_top + int((y - 32) / 30);
+      // as for the games: a touch chooses, a second one acts (an installation is a download)
+      if (y >= 32 && y < 32 + kModRows * 30 && i < int(mods.size())) i == mod ? act(A) : void(mod = i);
+    }
     else act(run && !run->finished ? B : A);
 #endif
   };
@@ -1271,6 +1366,7 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
             : k == SDLK_RIGHT || k == SDLK_D ? RIGHT_ : k == SDLK_RETURN || k == SDLK_KP_ENTER || k == SDLK_SPACE || k == SDLK_X || k == SDLK_J ? A
             : k == SDLK_BACKSPACE || k == SDLK_C || k == SDLK_K || k == SDLK_LSHIFT ? B : k == SDLK_TAB || k == SDLK_V || k == SDLK_I ? Y
             : k == SDLK_F2 || k == SDLK_U ? X
+            : k == SDLK_F3 || k == SDLK_M ? MODS
             : k == SDLK_ESCAPE || k == SDLK_AC_BACK ? (page == Page::Home ? QUIT : B) : NONE);
       }
       if (e.type == SDL_EVENT_GAMEPAD_ADDED)
@@ -1286,7 +1382,7 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
             // the AYN Thor's pad gives its Back key (and Select) as this button: Back, as the page says
             : b == SDL_GAMEPAD_BUTTON_BACK ? (page == Page::Home ? QUIT : B)
 #endif
-            : b == SDL_GAMEPAD_BUTTON_NORTH ? X : NONE);
+            : b == SDL_GAMEPAD_BUTTON_NORTH ? X : b == SDL_GAMEPAD_BUTTON_LEFT_SHOULDER ? MODS : NONE);
       }
       if (e.type == SDL_EVENT_GAMEPAD_AXIS_MOTION && e.gaxis.axis <= SDL_GAMEPAD_AXIS_LEFTY) {
         const int axis = e.gaxis.axis, now = e.gaxis.value > 16000 ? 1 : e.gaxis.value < -16000 ? -1 : 0;
@@ -1304,7 +1400,7 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
         drag((e.motion.x - g_x[BOTTOM]) / g_k, (e.motion.y - g_y[BOTTOM]) / g_k);
       }
       if (e.type == SDL_EVENT_MOUSE_BUTTON_UP && held >= 0) held = -1, save_settings(settings);
-      if (e.type == SDL_EVENT_MOUSE_WHEEL && (page == Page::Home || page == Page::Cheats)) act(e.wheel.y > 0 ? UP : e.wheel.y < 0 ? DOWN : NONE);
+      if (e.type == SDL_EVENT_MOUSE_WHEEL && (page == Page::Home || page == Page::Cheats || page == Page::Mods)) act(e.wheel.y > 0 ? UP : e.wheel.y < 0 ? DOWN : NONE);
     } while (!quit && SDL_PollEvent(&e));
 
 #if defined(_WIN32)
@@ -1343,6 +1439,39 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
           if (!prep->begin(ctrn_command(g) + L" --build-only", root, true)) prep.reset();
           break;
         }
+    // tools/mods.py done: GameBanana's list (« mod<tab>id<tab>name<tab>category<tab>likes<tab>author » lines) or an
+    // installation; its last « [mods] » line says how it went
+    if (mods_run && mods_run->poll()) {
+      std::vector<std::wstring> lines;
+      {
+        std::lock_guard<std::mutex> hold(mods_run->lock);
+        lines = mods_run->recent;
+      }
+      std::vector<Mod> found;
+      std::wstring last;
+      for (const std::wstring& l : lines) {
+        if (l.starts_with(L"[mods] ")) last = l.substr(7);
+        if (!l.starts_with(L"mod\t")) continue;
+        std::vector<std::wstring> f;
+        for (size_t at = 4;;) {
+          const size_t end = l.find(L'\t', at);
+          f.push_back(l.substr(at, end == std::wstring::npos ? end : end - at));
+          if (end == std::wstring::npos) break;
+          at = end + 1;
+        }
+        if (f.size() >= 5) found.push_back({f[0], f[1], f[2] + L" · " + f[3] + L" j'aime · par " + f[4]});
+      }
+      if (!mods_installing) online = found;
+      const bool installed = mods_installing && mods_run->code == 0;
+      mods_note = installed ? L"Installé : " + installing_name + L", pris en compte au prochain lancement"
+                  : !last.empty() ? last : L"échec : tools/mods.py s'est arrêté sans rien dire";
+      mods_installing = false;
+      mods_run.reset();
+      merge_mods();
+      for (int i = 0; installed && i < int(mods.size()); ++i)
+        if (mods[i].id == installing_id && !mods[i].dir.empty()) mod = i;
+      mod_top = std::clamp(mod_top, std::max(0, mod - kModRows + 1), mod);
+    }
 #endif
     if (SDL_GetWindowFlags(window) & SDL_WINDOW_HIDDEN) continue;
 
@@ -1402,8 +1531,11 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
       wchar_t heading[64];
       swprintf(heading, 64, L"Jeux (%d)", games_count);
 #if defined(_WIN32)
-      bottom_bars(heading, L"Réglages", L"A / Entrée : jouer     X / F2 : codes     Y / Tab : réglages     Échap : quitter");
+      bottom_bars(heading, L"Réglages", L"A : jouer     X / F2 : codes     L / F3 : mods     Y / Tab : réglages");
       if (games_count) {
+        fill(BOTTOM, 70, 3, 76, 20, 0xFFFFFF);
+        frame(BOTTOM, 70, 3, 76, 20, 1, 0xAEB8C4);
+        text(BOTTOM, 108, 5, L"Mods", {12, kInk, false, false, false, CENTER});
 #else
       bottom_bars(heading, L"Réglages", L"A : jouer     Y : réglages     Retour : quitter");
       if (false) {
@@ -1514,6 +1646,46 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
       }
     }
 #if defined(_WIN32)
+    else if (page == Page::Mods) {
+      const Game& g = games[selected];
+      game_card(g, 30);
+      std::wstring last;
+      if (mods_run) {
+        std::lock_guard<std::mutex> hold(mods_run->lock);
+        for (const std::wstring& l : mods_run->recent) if (l.starts_with(L"[mods] ")) last = l.substr(7);
+      }
+      if (mods_run) chip(170, kAccent, mods_installing ? L"Installation de " + installing_name + L" : " + (last.empty() ? L"démarrage" : last)
+                                                       : L"Recherche des mods du jeu sur GameBanana…");
+      else if (!mods_note.empty())
+        chip(170, mods_note.starts_with(L"refusé") || mods_note.starts_with(L"échec") ? 0xD32F2F : online.empty() ? 0xEF8A17 : 0x2E9D4A, mods_note);
+      if (mod < int(mods.size())) {
+        const Mod& m = mods[mod];
+        text(TOP, 40, 190, m.name, {11.5f, kInk, true}, 344);
+        text(TOP, 40, 207, m.dir.empty() ? m.detail + L"      A : installer"
+                                         : (m.on ? L"Activé : " : L"Désactivé : ") + m.detail, {10, kMuted}, 344);
+      }
+      const int count = int(std::count_if(mods.begin(), mods.end(), [](const Mod& m) { return !m.dir.empty(); }));
+      wchar_t heading[64];
+      swprintf(heading, 64, L"Mods (%d installé%ls)", count, count > 1 ? L"s" : L"");
+      bottom_bars(heading, L"Retour", L"↑ ↓ : choisir      A / Entrée : activer, installer      B / Échap : retour");
+      if (mods.empty() && !mods_run) text(BOTTOM, 160, 100, L"Aucun mod pour ce jeu.", {12, kMuted, false, false, false, CENTER});
+      for (int i = mod_top; i < std::min(int(mods.size()), mod_top + kModRows); ++i) {
+        const float y = 32 + (i - mod_top) * 30.f;
+        const Mod& m = mods[i];
+        fill(BOTTOM, 6, y, 308, 27, 0xFFFFFF);
+        if (i == mod) frame(BOTTOM, 6, y, 308, 27, 2, kAccent);
+        if (!m.dir.empty()) {
+          frame(BOTTOM, 14, y + 7, 13, 13, 1.5f, m.on ? kAccent : 0x8A96A3);
+          if (m.on) fill(BOTTOM, 17, y + 10, 7, 7, kAccent);
+        } else text(BOTTOM, 20, y + 4, L"+", {15, 0x8A96A3, true, false, false, CENTER});
+        text(BOTTOM, 36, y + 6, m.name, {12, kInk, !m.dir.empty() && m.on}, 220);
+        text(BOTTOM, 306, y + 7, m.dir.empty() ? L"GameBanana" : L"installé", {10, kMuted, false, false, false, RIGHT});
+      }
+      if (int(mods.size()) > kModRows) {
+        fill(BOTTOM, 316, 32, 2, 180, 0xC9D0D8);
+        fill(BOTTOM, 316, 32 + 180.f * mod_top / mods.size(), 2, 180.f * kModRows / mods.size(), 0x8A96A3);
+      }
+    }
     else if (running >= 0) {
       const Game& g = games[running];
       game_card(g, 30);

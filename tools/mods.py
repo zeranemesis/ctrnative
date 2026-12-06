@@ -1,0 +1,174 @@
+r"""mods.py : les mods d'un jeu sur GameBanana, pour le menu (une ligne « mod⇥id⇥nom⇥catégorie⇥j'aime⇥auteur » par
+mod, séparée par des tabulations ; « [mods] ... » sinon).
+
+  mods.py liste <title id> <titre anglais> [page]   les mods du jeu, les plus téléchargés d'abord
+  mods.py installe <title id> <id du mod>           son fichier téléchargé, vérifié, rangé dans <mods>/<title id>/
+
+Un mod installé est un dossier <mods>/<title id>/<id> <nom>/ : romfs/ (fichiers en place de ceux du jeu) et code.ips
+(le code du jeu modifié), comme Luma3DS les range ; mod.json dit d'où il vient ; un fichier « desactive » l'écarte.
+<mods> : CTRN_MODS_DIR, sinon %LOCALAPPDATA%\ctrnative\mods (ce que lit ctrn.py)."""
+import hashlib, json, os, re, shutil, subprocess, sys, tempfile, urllib.parse, urllib.request, zipfile
+from pathlib import Path
+
+API = "https://gamebanana.com/apiv11"
+ARCHIVES = (".zip", ".7z", ".rar")
+# the games GameBanana names apart from their 3DS title (simple() of the SMDH's English title: its page's ID)
+NAMED = {"marioluigibowsersinsidestorybowserjrsjourney": 8683}  # « Mario & Luigi: Bowser's Inside Story DX »
+
+
+def mods_root():
+    base = os.environ.get("LOCALAPPDATA")
+    default = Path(base) / "ctrnative" / "mods" if base else Path.home() / ".cache" / "ctrnative" / "mods"
+    return Path(os.environ.get("CTRN_MODS_DIR") or default)
+
+
+def get(url):
+    request = urllib.request.Request(url, headers={"User-Agent": "ctrnative"})
+    with urllib.request.urlopen(request, timeout=30) as r:
+        return json.load(r)
+
+
+def simple(name):  # for comparing names: letters and digits only, é as e
+    import unicodedata
+    return re.sub(r"[^a-z0-9]", "", unicodedata.normalize("NFKD", name.lower()).encode("ascii", "ignore").decode())
+
+
+def simple_words(name):  # lower case without accents, words kept apart
+    import unicodedata
+    return unicodedata.normalize("NFKD", name.lower()).encode("ascii", "ignore").decode()
+
+
+def game_id(title_id, title):
+    """the game's page on GameBanana: found once by its name, kept in <mods>/gamebanana.json"""
+    known_file = mods_root() / "gamebanana.json"
+    known = json.loads(known_file.read_text(encoding="utf-8")) if known_file.is_file() else {}
+    if title_id in known:
+        return known[title_id]
+    if simple(title) in NAMED:
+        found = NAMED[simple(title)]
+    else:
+        import unicodedata  # searched without accents: « Pokémon X » finds nothing, « Pokemon X » its page
+        plain = unicodedata.normalize("NFKD", title).encode("ascii", "ignore").decode()
+        query = urllib.parse.urlencode({"_sModelName": "Game", "_sSearchString": plain, "_nPage": 1})
+        records = get(f"{API}/Util/Search/Results?{query}").get("_aRecords", [])
+        # the same name, else one that holds all its words (« Pokemon Omega Ruby and Alpha Sapphire », « Pokemon X and
+        # Y »; not « Pokemon Yellow » for « Pokemon Y »)
+        words = lambda name: set(re.findall(r"[a-z0-9]+", simple_words(name)))
+        exact = [r for r in records if simple(r["_sName"]) == simple(title)]
+        holding = [r for r in records if words(title) <= words(r["_sName"])]
+        if not exact and not holding:
+            return None  # shortcut: a name GameBanana writes otherwise is not found; then NAMED gets it
+        found = (exact or holding)[0]["_idRow"]
+    known[title_id] = found
+    known_file.parent.mkdir(parents=True, exist_ok=True)
+    known_file.write_text(json.dumps(known, indent=1), encoding="utf-8")
+    return known[title_id]
+
+
+def liste(title_id, title, page=1):
+    gid = game_id(title_id, title)
+    if gid is None:
+        print(f"[mods] « {title} » n'est pas sur GameBanana sous ce nom", flush=True)
+        return
+    query = urllib.parse.urlencode({"_nPage": page, "_nPerpage": 30, "_aFilters[Generic_Game]": gid,
+                                    "_sSort": "Generic_MostDownloaded"})
+    data = get(f"{API}/Mod/Index?{query}")
+    for r in data.get("_aRecords", []):
+        if not r.get("_bHasFiles") or r.get("_bIsObsolete"):
+            continue
+        fields = [r["_idRow"], r["_sName"], (r.get("_aRootCategory") or {}).get("_sName", ""), r.get("_nLikeCount", 0),
+                  (r.get("_aSubmitter") or {}).get("_sName", "")]
+        print("\t".join(["mod", *(re.sub(r"\s", " ", str(f)) for f in fields)]), flush=True)
+    print(f"[mods] {data['_aMetadata']['_nRecordCount']} mods pour ce jeu sur GameBanana", flush=True)
+
+
+def extract(archive, into):
+    """zip by Python (no path outside into), 7z and rar by Windows' tar (libarchive, which refuses those paths)"""
+    if archive.suffix.lower() == ".zip":
+        with zipfile.ZipFile(archive) as z:
+            for item in z.infolist():
+                target = (into / item.filename).resolve()
+                if not target.is_relative_to(into.resolve()):
+                    raise ValueError(f"chemin hors de l'archive : {item.filename}")
+            z.extractall(into)
+    else:
+        subprocess.run(["tar", "-xf", str(archive), "-C", str(into)], check=True, capture_output=True)
+
+
+def mod_folders(top, title_id):
+    """the folders of the archive that are a mod (a romfs folder, or code.ips, at its top or in exefs/), each with the
+    title ID its path names (luma/titles/<id>/, <id>/), or None"""
+    found = []
+    for d in [top, *[p for p in top.rglob("*") if p.is_dir()]]:
+        if (d / "romfs").is_dir() or (d / "code.ips").is_file() or (d / "exefs" / "code.ips").is_file():
+            named = next((p.name.upper() for p in [d, *d.parents] if re.fullmatch(r"[0-9A-Fa-f]{16}", p.name)), None)
+            found.append((d, named))
+    # the folder for this game first (a mod for several regions has one each)
+    found.sort(key=lambda f: (f[1] != title_id, f[1] is None, len(f[0].parts)))
+    return found
+
+
+def installe(title_id, mod_id):
+    page = get(f"{API}/Mod/{mod_id}/DownloadPage")
+    files = [f for f in page.get("_aFiles", []) if f.get("_sAnalysisResult") == "ok" and not f.get("_bContainsExe")
+             and Path(f["_sFile"]).suffix.lower() in ARCHIVES]
+    if not files:
+        print("[mods] refusé : aucun fichier de ce mod n'est une archive vérifiée par GameBanana (sans exécutable)", flush=True)
+        return 1
+    info = get(f"{API}/Mod/{mod_id}?_csvProperties=_sName,_sVersion,_aSubmitter")
+    chosen = files[0]  # shortcut: the first file GameBanana lists; a mod of several files (variants) gets a choice later
+    with tempfile.TemporaryDirectory(prefix="ctrnative-mod-") as temp:
+        temp = Path(temp)
+        archive = temp / ("mod" + Path(chosen["_sFile"]).suffix.lower())
+        print(f"[mods] téléchargement de {chosen['_sFile']} ({chosen['_nFilesize'] >> 10} Kio)", flush=True)
+        request = urllib.request.Request(chosen["_sDownloadUrl"], headers={"User-Agent": "ctrnative"})
+        md5 = hashlib.md5()
+        with urllib.request.urlopen(request, timeout=60) as r, archive.open("wb") as out:
+            while block := r.read(1 << 16):
+                out.write(block)
+                md5.update(block)
+        if archive.stat().st_size != chosen["_nFilesize"] or md5.hexdigest() != chosen.get("_sMd5Checksum", md5.hexdigest()):
+            print("[mods] refusé : le fichier reçu n'est pas celui annoncé (taille ou MD5)", flush=True)
+            return 1
+        extract(archive, temp / "x")
+        folders = mod_folders(temp / "x", title_id)
+        if not folders:
+            print("[mods] refusé : rien dans l'archive n'est rangé comme un mod 3DS (romfs/ ou code.ips)", flush=True)
+            return 1
+        source, named = folders[0]
+        name = re.sub(r'[<>:"/\\|?*]', "", info.get("_sName", str(mod_id))).strip()[:60]
+        target = mods_root() / title_id / f"{mod_id} {name}"
+        if target.exists():
+            shutil.rmtree(target)  # the same mod again: its new version in place of the old
+        target.mkdir(parents=True)
+        if (source / "romfs").is_dir():
+            shutil.copytree(source / "romfs", target / "romfs")
+        ips = source / "code.ips" if (source / "code.ips").is_file() else source / "exefs" / "code.ips"
+        code_kept = ips.is_file() and named in (None, title_id)
+        if code_kept:
+            shutil.copy2(ips, target / "code.ips")
+        elif ips.is_file():  # its code patch is for another version of the game: its addresses are not this one's
+            print(f"[mods] son code.ips est fait pour {named}, pas ce jeu ({title_id}) : laissé de côté", flush=True)
+        if not code_kept and not (target / "romfs").is_dir():
+            shutil.rmtree(target)
+            print(f"[mods] refusé : ce mod ne change que le code d'une autre version du jeu ({named})", flush=True)
+            return 1
+        (target / "mod.json").write_text(json.dumps({
+            "gamebanana": mod_id, "nom": info.get("_sName"), "version": info.get("_sVersion", ""),
+            "auteur": (info.get("_aSubmitter") or {}).get("_sName", ""), "fichier": chosen["_sFile"],
+            "code": code_kept}, ensure_ascii=False, indent=1), encoding="utf-8")
+        print(f"[mods] installé : {target}", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    command, title_id = sys.argv[1], sys.argv[2].upper()
+    try:
+        if command == "liste":
+            liste(title_id, sys.argv[3], int(sys.argv[4]) if len(sys.argv) > 4 else 1)
+        elif command == "installe":
+            sys.exit(installe(title_id, int(sys.argv[3])))
+    except Exception as e:  # the network, GameBanana's answer: said to the menu, not a trace
+        print(f"[mods] échec : {e}", flush=True)
+        sys.exit(1)

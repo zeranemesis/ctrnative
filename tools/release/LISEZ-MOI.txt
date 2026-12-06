@@ -13,6 +13,10 @@ Puis :
      puis shaders (quelques minutes par jeu). Un jeu lancé avant la fin montre une barre de chargement et
      démarre tout seul après.
 
+Mods : touche L (manette) ou F3 dans le menu. Les mods du jeu choisi sur GameBanana, les plus téléchargés
+d'abord : A en installe un (archive vérifiée par GameBanana, sans exécutable), puis l'active ou le désactive.
+Ils sont rangés dans %LOCALAPPDATA%\ctrnative\mods\<id du jeu>\, appliqués dans l'ordre de leurs noms.
+
 Autres dossiers : réglage « roms » de %LOCALAPPDATA%\ctrnative\menu.json (dossiers séparés par « ; »).
 Les jeux construits et les sauvegardes sont dans %LOCALAPPDATA%\ctrnative.
 Mises à jour : automatiques (maj.ps1, journal maj.log), appliquées une fois le menu fermé.
