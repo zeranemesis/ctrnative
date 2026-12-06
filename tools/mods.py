@@ -125,7 +125,8 @@ def mod_folders(top, title_id):
     title ID its path names (luma/titles/<id>/, <id>/), or None"""
     found = []
     for d in [top, *[p for p in top.rglob("*") if p.is_dir()]]:
-        if child(d, "romfs").is_dir() or child(d, "code.ips").is_file() or child(child(d, "exefs"), "code.ips").is_file():
+        if child(d, "romfs").is_dir() or child(d, "code.ips").is_file() or child(child(d, "exefs"), "code.ips").is_file() \
+                or (child(d, "gamefs").is_dir() and child(d, "resources").is_dir()):  # a pack laid out as CTGP-7's
             named = next((p.name.upper() for p in [d, *d.parents] if re.fullmatch(r"[0-9A-Fa-f]{16}", p.name)), None)
             found.append((d, named))
     # the folder for this game first (a mod for several regions has one each)
@@ -210,6 +211,12 @@ def installe(title_id, mod_id):
             shutil.rmtree(target)  # the same mod again: its new version in place of the old
         target.mkdir(parents=True)
         romfs = child(source, "romfs")
+        if not romfs.is_dir() and child(source, "gamefs").is_dir():  # CTGP-7's layout (Mario Kart Wii 3DS): gamefs is its RomFS
+            romfs = child(source, "gamefs")
+            plugins = list(child(source, "resources").glob("*.3gx"))
+            if plugins:
+                print("[mods] " + tr("son plugin 3GX ({name}) n'est pas chargé : seuls ses fichiers du jeu sont installés",
+                                     name=plugins[0].name), flush=True)
         if romfs.is_dir():
             # a PC program shipped with it (a patcher to run by hand) is not the game's data: left out, never run
             pc = [p for p in romfs.rglob("*") if p.is_file() and p.suffix.lower() in PC_FILES]
