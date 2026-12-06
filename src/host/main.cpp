@@ -392,8 +392,7 @@ static void look_for_update() {
   PROCESS_INFORMATION process{};
   if (CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process))
     CloseHandle(process.hProcess), CloseHandle(process.hThread);
-  std::printf("[maj] version %s, a newer release looked for in the background (maj.log)
-", CTRN_VERSION);
+  std::printf("[maj] version %s, a newer release looked for in the background (maj.log)\n", CTRN_VERSION);
 }
 #endif
 

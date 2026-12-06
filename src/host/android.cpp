@@ -105,8 +105,7 @@ static void look_for_update() {
                               activity, env->NewStringUTF(CTRN_VERSION));
   const bool failed = env->ExceptionCheck();
   if (failed) env->ExceptionDescribe(), env->ExceptionClear();
-  std::printf("[maj] version %s, %s
-", CTRN_VERSION, failed ? "no Maj class: no update" : "a newer release looked for");
+  std::printf("[maj] version %s, %s\n", CTRN_VERSION, failed ? "no Maj class: no update" : "a newer release looked for");
   env->DeleteLocalRef(activity);
 }
 #endif
@@ -194,8 +193,7 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int, char**) {
     if (!fs::exists(to) || fs::file_size(to) != fs::file_size(from) || fs::last_write_time(from) > fs::last_write_time(to))
       fs::copy_file(from, to, fs::copy_options::overwrite_existing, error);
     if (!error) setenv("CTRN_MODULE_FILE", to.c_str(), 1);
-    std::printf("[android] module %s%s
-", from.c_str(), error ? (": not copied, " + error.message()).c_str() : ", copied in");
+    std::printf("[android] module %s%s\n", from.c_str(), error ? (": not copied, " + error.message()).c_str() : ", copied in");
   }
   char* argv[] = {name.data(), module.data(), code.data(), exheader.data(), nullptr};
   return host_main(4, argv);
