@@ -149,10 +149,15 @@ static uint32_t g_pkx_top, g_pkx_bot; /* the pictures the last list run sends to
 /* The fades' colour over the screens: 0x00166C38(r0, screen, &colour, r3) draws it, called by the faders only (from
  * 0x0011C5FC, not run for an image between steps: below). Each call of the game's last image is kept here and made
  * again in the images between it and the next step's: the fade as at the last step, as the console shows it (without
- * it those images had no fade at all, the screen going light and dark at each step of a fade). */
+ * it those images had no fade at all, the screen going light and dark at each step of a fade). A fade darkening (its
+ * alpha up: 28820 steps in, 0.125 a step) is carried on from the last two steps' at the image's time (the faders go
+ * on by the same amount each step), within 0..1, one begun from its colour without alpha. One lightening is left at
+ * the step's colour: shown at once on the field (the room waking, 30320) but a step late on the name screen (27320),
+ * so carried on it would go back and forth there, and placed between the two steps' it would lag on the field. */
 enum { PKX_FADES = 8 };
-static struct { uint32_t r0, screen, r3, colour[4]; } g_pkx_fade[PKX_FADES];
-static uint32_t g_pkx_fades;
+typedef struct { uint32_t r0, screen, r3, colour[4]; } PkxFade;
+static PkxFade g_pkx_fade[PKX_FADES], g_pkx_fade_before[PKX_FADES];
+static uint32_t g_pkx_fades, g_pkx_fades_before;
 
 RECOMP_OVERRIDE(0x00166C38) {
     if (!g_pkx_between && g_pkx_fades < PKX_FADES) {
@@ -164,14 +169,41 @@ RECOMP_OVERRIDE(0x00166C38) {
     CALL(RECOMP_ORIGINAL(0x00166C38));
 }
 
-static int pkx_fades_again(Context *ctx) {
+/* one fade drawn, its colour (floats, alpha last) carried on past to as it went from from, by alpha */
+static int pkx_fade_draw(Context *ctx, const PkxFade *f, const uint32_t from[4], const uint32_t to[4], float alpha) {
+    const uint32_t sp = ctx->r[13], colour = sp - 0x10u;
+    float x[4], y[4];
+    memcpy(x, from, 16), memcpy(y, to, 16);
+    int floats = 1;
+    for (uint32_t i = 0; i < 4u; ++i) floats &= x[i] >= 0.f && x[i] <= 1.f && y[i] >= 0.f && y[i] <= 1.f;
+    for (uint32_t i = 0; i < 4u; ++i) {
+        float z = floats ? y[i] + (y[i] - x[i]) * alpha : y[i];
+        z = z < 0.f ? 0.f : z > 1.f ? 1.f : z;
+        uint32_t w;
+        memcpy(&w, &z, 4);
+        mem_write32(ctx, colour + 4u * i, floats ? w : to[i]);
+    }
+    ctx->r[13] = colour, ctx->r[2] = colour, ctx->r[3] = f->r3;
+    const int ok = pkx_call(ctx, 0x00166C38u, f->r0, f->screen);
+    ctx->r[13] = sp;
+    return ok;
+}
+
+/* the fades of the step's image and of the step's before, matched by fader and screen */
+static int pkx_fades_again(Context *ctx, uint32_t alpha_bits) {
     int ok = 1;
+    float alpha;
+    memcpy(&alpha, &alpha_bits, 4);
+    const int timed = alpha > 0.f && alpha < 1.f; /* else the step's own colour, as before */
     for (uint32_t f = 0; ok && f < g_pkx_fades; ++f) {
-        const uint32_t sp = ctx->r[13], colour = sp - 0x10u;
-        for (uint32_t i = 0; i < 4u; ++i) mem_write32(ctx, colour + 4u * i, g_pkx_fade[f].colour[i]);
-        ctx->r[13] = colour, ctx->r[2] = colour, ctx->r[3] = g_pkx_fade[f].r3;
-        ok = pkx_call(ctx, 0x00166C38u, g_pkx_fade[f].r0, g_pkx_fade[f].screen);
-        ctx->r[13] = sp;
+        const PkxFade *c = &g_pkx_fade[f], *b = 0;
+        for (uint32_t k = 0; k < g_pkx_fades_before && !b; ++k)
+            if (g_pkx_fade_before[k].r0 == c->r0 && g_pkx_fade_before[k].screen == c->screen) b = &g_pkx_fade_before[k];
+        uint32_t clear[4] = {c->colour[0], c->colour[1], c->colour[2], 0u}; /* 0.0f */
+        const uint32_t *from = b ? b->colour : clear;
+        float af, ac;
+        memcpy(&af, &from[3], 4), memcpy(&ac, &c->colour[3], 4);
+        ok = pkx_fade_draw(ctx, c, from, c->colour, timed && ac > af ? alpha : 0.f);
     }
     return ok;
 }
@@ -180,6 +212,7 @@ static int pkx_fades_again(Context *ctx) {
 static int pkx_image_between(Context *ctx, uint32_t self, uint32_t sub, uint32_t count) {
     ctx->r[0] = sub, ctx->r[1] = count;
     if (!pkx_native(ctx, 52u)) return 0;
+    const uint32_t alpha_bits = ctx->r[0]; /* the image's time in the step */
     const uint32_t g = mem_read32(ctx, PKX_GFX), procs = mem_read32(ctx, self + 0x14u);
     g_pkx_draw = 1u, g_pkx_between = 1u, g_pkx_inside = 1u;
     int ok = pkx_call(ctx, 0x001116B0u, g, 7u);
@@ -189,7 +222,7 @@ static int pkx_image_between(Context *ctx, uint32_t self, uint32_t sub, uint32_t
        when done; run between the steps, the fades went 4 times as fast, the field's opening scene went another way
        (its music not started again) and the sound thread's stream ended up adding a buffer still queued (a list closed
        on itself, 0x0018F634: a frozen game); only their colour drawn again, as the last step drew it */
-    if (ok) ok = pkx_fades_again(ctx);
+    if (ok) ok = pkx_fades_again(ctx, alpha_bits);
     if (ok) ok = pkx_call(ctx, 0x0012215Cu, 0u, 0u);
     if (ok) ok = pkx_call(ctx, 0x00121DECu, ctx->r[0], 0u);
     if (ok) ok = pkx_call(ctx, 0x0012215Cu, 0u, 0u);
@@ -253,6 +286,8 @@ RECOMP_OVERRIDE(0x001116B0) {
         SVC(0x001116B0u, 0xF0u);
         g_pkx_draw = 1u, g_pkx_last = 1u;
     }
+    memcpy(g_pkx_fade_before, g_pkx_fade, sizeof g_pkx_fade); /* the step before's, the fades placed from it */
+    g_pkx_fades_before = g_pkx_fades;
     g_pkx_fades = 0u; /* the fades this image draws, kept for the next step's images between */
     ctx->r[0] = a0, ctx->r[1] = a1, ctx->r[14] = lr, ctx->r[13] = sp;
     CALL(RECOMP_ORIGINAL(0x001116B0));
