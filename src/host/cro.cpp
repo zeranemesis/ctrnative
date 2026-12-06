@@ -364,7 +364,10 @@ void Cro::import_named(uint32_t base) {
     if (!batch || batch_resolved(batch)) continue;
     const std::string name = string_at(memory_.read32(entry));
     uint32_t address;
-    if (lookup(name, address)) relocate_batch(base, batch, address, true);
+    // as ldr:ro: a module's __aeabi_atexit is the static module's nnroAeabiAtexit_, which keeps that module's destructors
+    // for its unloading (the plain one keeps them for the program's end: Inazuma Eleven 3's loader thread outlived its module)
+    if ((name == "__aeabi_atexit" && lookup("nnroAeabiAtexit_", address)) || lookup(name, address))
+      relocate_batch(base, batch, address, true);
     else if (unresolved_.size() < 64) unresolved_.push_back(name);
   }
 }

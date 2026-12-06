@@ -1166,7 +1166,10 @@ bool Services::ldr_ro(Kernel& kernel, uint32_t* c) {
   }
   case 0x0005: { // UnloadCRO(address, 0, buffer, <process>)
     const uint32_t base = c[1];
-    if (const Cro::Module* gone = cro_->module_at(base); gone && module) module->place(gone->name, 0);
+    if (const Cro::Module* gone = cro_->module_at(base); gone && module) {
+      if (std::getenv("CTRN_LOG_CRO")) std::printf("[host] ldr:ro: module %s unloaded from %08x\n", gone->name.c_str(), base);
+      module->place(gone->name, 0);
+    }
     cro_->unload(base);
     if (auto found = cro_copies_.find(base); found != cro_copies_.end()) {
       // back into the buffer, what fixing left of it, as ldr:ro left it; its memory goes
