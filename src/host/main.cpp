@@ -513,6 +513,15 @@ int main(int argc, char** argv) {
     // Fixed step waits for the pipelines it actually draws with.
     if (!std::getenv("CTRN_FIXED_STEP")) pn_warm_some(engine, 10000000);
   }
+  // CTRN_WARM_ONLY=1 (tools/ctrn.py, once the game is built): the pipelines made, kept in the GPU's disk cache, and
+  // nothing run. The game's first launch then finds them there instead of compiling them (minutes for the games of
+  // 500 programs) before its first picture
+  if (std::getenv("CTRN_WARM_ONLY")) {
+    while (pn_warm_some(engine, 1000000) > 0) std::this_thread::sleep_for(std::chrono::milliseconds(1)); // the earlier runs' too
+    std::printf("[host] GPU pipelines made ahead and kept, the game not run (CTRN_WARM_ONLY)\n");
+    std::fflush(stdout);
+    return 0;
+  }
   // the internal resolution: CTRN_SCALE times the console's (1 by default, the console's pixels: an improvement is an option)
   const char* scale_env = std::getenv("CTRN_SCALE");
   // CTRN_SSAA=2: drawn at twice that, shown at that (the window's filter averages each 2x2): 3D edges smoothed

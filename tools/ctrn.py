@@ -1222,6 +1222,23 @@ def main():
                                  or translated.stat().st_mtime < translator.stat().st_mtime
                                  or engine and version not in engine.read_bytes()):
         subprocess.run([str(translator), str(translated), str(shaders)], check=True)
+    # the GPU pipelines of the game's programs compiled now, into the GPU's disk cache, rather than at its first
+    # launch (minutes of a black screen for the games of 500 programs): again when the programs or the engine change
+    warmed = game / "shaders.warmed"
+    stamp = f"{translated.stat().st_mtime_ns if translated.is_file() else 0} {engine.stat().st_mtime_ns if engine else 0}"
+    if args.host.is_file() and translated.is_file() and (not warmed.is_file() or warmed.read_text() != stamp):
+        start = time.monotonic()
+        print("[ctrn] GPU pipelines compiled ahead (once per game and machine)...", flush=True)
+        warm_env = dict(os.environ, CTRN_WARM_ONLY="1", CTRN_HEADLESS="1")
+        warm_env.pop("CTRN_FIXED_STEP", None)  # the warm-up waits for every pipeline only when they compile apart
+        # several hosts, each its share of the programs (PN_WARM_PART): Dawn compiles one pipeline at a time in a
+        # process; they share the disk cache (its file locked while each adds to it)
+        parts = max(1, min(4, (os.cpu_count() or 4) // 4))  # each compiles on several threads: 4 filled 16 cores
+        hosts = [subprocess.Popen([str(args.host), str(module), str(rom)], stdout=subprocess.DEVNULL,
+                                  env=dict(warm_env, PN_WARM_PART=f"{i}/{parts}")) for i in range(parts)]
+        if all([h.wait() == 0 for h in hosts]):  # each waited for, even after one failed
+            warmed.write_text(stamp)
+            print(f"[ctrn] GPU pipelines compiled in {time.monotonic() - start:.0f} s", flush=True)
     if args.build_only:
         print(module)
         return
