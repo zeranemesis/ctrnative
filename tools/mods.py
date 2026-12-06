@@ -135,6 +135,19 @@ def mod_folders(top, title_id):
 
 
 PICTURES = (".webp", ".jpg", ".jpeg", ".png", ".gif")
+DOCS = (".txt", ".md", ".pdf", ".url", ".html", ".rtf")
+
+
+def loose_romfs(top):
+    """the shallowest folder laid out as the RomFS itself, without romfs/ above it (« StageData/… » at the archive's
+    top): one of its subfolders holds game files (no pictures, documents or PC programs), else None"""
+    # shortcut: a game file next to those subfolders (« Mod/x.szs » beside « Mod/StageData/ ») puts the folder one level
+    # too high; the game's own RomFS list would settle it, once the installer is given the ROM
+    data = lambda p: p.is_file() and p.suffix.lower() not in PC_FILES + PICTURES + DOCS
+    for d in sorted([top, *[p for p in top.rglob("*") if p.is_dir()]], key=lambda p: len(p.parts)):
+        if any(s.is_dir() and any(map(data, s.iterdir())) for s in d.iterdir()):
+            return d
+    return None
 
 
 def plain(html_text):
@@ -201,16 +214,20 @@ def installe(title_id, mod_id):
         if not folders and any((temp / "x").rglob("*.chpack")):
             print("[mods] " + tr("refusé : c'est un pack de personnage de CTGP-7 (.chpack), qui ne marche qu'avec CTGP-7"), flush=True)
             return 1
-        if not folders:
+        if not folders and any(re.fullmatch(r"tex1_\d+x\d+_[0-9a-f]{16}_\d+\.png", p.name.lower()) for p in (temp / "x").rglob("*.png")):
+            print("[mods] " + tr("refusé : c'est un pack de textures pour l'émulateur Citra (tex1_….png), pas un mod du jeu"), flush=True)
+            return 1
+        loose = None if folders else loose_romfs(temp / "x")
+        if not folders and not loose:
             print("[mods] " + tr("refusé : rien dans l'archive n'est rangé comme un mod 3DS (romfs/ ou code.ips)"), flush=True)
             return 1
-        source, named = folders[0]
+        source, named = folders[0] if folders else (loose, None)
         name = re.sub(r'[<>:"/\\|?*]', "", info.get("_sName", str(mod_id))).strip()[:60]
         target = mods_root() / title_id / f"{mod_id} {name}"
         if target.exists():
             shutil.rmtree(target)  # the same mod again: its new version in place of the old
         target.mkdir(parents=True)
-        romfs = child(source, "romfs")
+        romfs = loose or child(source, "romfs")
         if not romfs.is_dir() and child(source, "gamefs").is_dir():  # CTGP-7's layout (Mario Kart Wii 3DS): gamefs is its RomFS
             romfs = child(source, "gamefs")
             plugins = list(child(source, "resources").glob("*.3gx"))

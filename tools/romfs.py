@@ -68,15 +68,17 @@ def read_tree(path, at):
 def overlay(root, folder):
     """the files of a folder over the tree: in place of the game's at the same path, or added. Returns how many."""
     count = 0
+    # Luma3DS reads a mod from the SD card, whose names ignore case: « FirstStageMap1.Szs » stands for the game's .szs
+    same = lambda names, n: next((k for k in names if k.lower() == n.lower()), n)
     for top, _, names in os.walk(folder):
         node = root
         for part in os.path.relpath(top, folder).split(os.sep):
             if part in (".", ""):
                 continue
-            node = node.dirs.setdefault(part, Dir(part))
+            node = node.dirs.setdefault(same(node.dirs, part), Dir(part))
         for n in names:
             p = os.path.join(top, n)
-            node.files[n] = (p, 0, os.path.getsize(p))
+            node.files[same(node.files, n)] = (p, 0, os.path.getsize(p))
             count += 1
     return count
 
