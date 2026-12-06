@@ -89,7 +89,10 @@ public final class Maj {
     HttpURLConnection connection = ouvrir(url);
     try (InputStream in = connection.getInputStream(); OutputStream out = new FileOutputStream(file)) {
       byte[] buffer = new byte[65536];
-      for (int n; (n = in.read(buffer)) > 0;) out.write(buffer, 0, n), sha.update(buffer, 0, n);
+      for (int n; (n = in.read(buffer)) > 0;) {
+        out.write(buffer, 0, n);
+        sha.update(buffer, 0, n);
+      }
     } finally {
       connection.disconnect();
     }
