@@ -961,6 +961,42 @@ ENGINE_PROFILES = {
 }
 
 
+def warm_progress(hosts):
+    """the warm-up hosts' progress summed, printed for the menu's bar: [ctrn] GPU pipelines P% (done/total)"""
+    import threading
+    lock = threading.Lock()
+    # generic made, generic total, earlier ones at first, earlier ones left, its total heard (or the host ended)
+    each = [[0, 0, None, 0, False] for _ in hosts]
+    shown = [-1]
+
+    def follow(host, mine):
+        for line in host.stdout:
+            text = line.decode("utf-8", "replace")
+            with lock:
+                if m := re.search(r"generic pipelines (\d+)/(\d+)", text):
+                    mine[0], mine[1], mine[4] = int(m[1]), int(m[2]), True
+                elif m := re.search(r"earlier pipelines left (\d+)", text):
+                    mine[3] = int(m[1])
+                    mine[2] = mine[3] if mine[2] is None else mine[2]
+                else:
+                    continue
+                if not all(e[4] for e in each):  # every host's share counted first: else the bar runs ahead
+                    continue
+                done = sum(e[0] + (e[2] or 0) - e[3] for e in each)
+                total = sum(e[1] + (e[2] or 0) for e in each)
+                share = max(shown[0], 100 * done // total if total else 0)  # an earlier list found late: never back
+                if share != shown[0]:
+                    shown[0] = share
+                    print(f"[ctrn] GPU pipelines {share}% ({done}/{total})", flush=True)
+        with lock:
+            mine[4] = True
+    threads = [threading.Thread(target=follow, args=(h, e), daemon=True) for h, e in zip(hosts, each)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+
 def default_cache():
     base = os.environ.get("LOCALAPPDATA")
     return Path(base) / "ctrnative" if base else Path.home() / ".cache" / "ctrnative"
@@ -971,6 +1007,9 @@ def default_recomp():
         return env
     if found := shutil.which("3dsrecomp"):
         return found
+    beside = HERE.parent / ("3dsrecomp.exe" if os.name == "nt" else "3dsrecomp")  # the release's zip
+    if beside.is_file():
+        return str(beside)
     local = HERE.parent.parent / "3dsrecomp" / "target" / "release" / ("3dsrecomp.exe" if os.name == "nt" else "3dsrecomp")
     return str(local) if local.is_file() else "3dsrecomp"
 
@@ -1234,8 +1273,10 @@ def main():
         # several hosts, each its share of the programs (PN_WARM_PART): Dawn compiles one pipeline at a time in a
         # process; they share the disk cache (its file locked while each adds to it)
         parts = max(1, min(4, (os.cpu_count() or 4) // 4))  # each compiles on several threads: 4 filled 16 cores
-        hosts = [subprocess.Popen([str(args.host), str(module), str(rom)], stdout=subprocess.DEVNULL,
-                                  env=dict(warm_env, PN_WARM_PART=f"{i}/{parts}")) for i in range(parts)]
+        hosts = [subprocess.Popen([str(args.host), str(module), str(rom)], stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, env=dict(warm_env, PN_WARM_PART=f"{i}/{parts}"))
+                 for i in range(parts)]
+        warm_progress(hosts)
         if all([h.wait() == 0 for h in hosts]):  # each waited for, even after one failed
             warmed.write_text(stamp)
             print(f"[ctrn] GPU pipelines compiled in {time.monotonic() - start:.0f} s", flush=True)

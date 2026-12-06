@@ -13,6 +13,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <tlhelp32.h>
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 #else
@@ -37,6 +38,7 @@ bool ctrn_lower_touch(float& u, float& v, unsigned& presses, float& press_u, flo
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -94,6 +96,8 @@ struct Game {
   std::wstring title, description, publisher;
   std::vector<uint32_t> icon; // 48x48 ARGB, empty when the ROM has none (or is encrypted)
   bool encrypted = false, ready = false;
+  bool warm = true;   // PC: its GPU pipelines compiled ahead for this host (ctrn.py's shaders.warmed)
+  bool tried = false; // PC: prepared in the background once since the menu opened (a failure is not tried again)
   SDL_Texture* texture = nullptr;
 };
 
@@ -161,13 +165,27 @@ static bool load_game(const fs::path& rom, Game& g) {
 
 #if defined(_WIN32)
 // shortcut: "ready" = a module was built for this title ID (any version of the ROM), not ctrn.py's digest
-static bool is_ready(uint64_t title_id) {
+// the folder of the title's newest module (empty: none built)
+static fs::path game_dir(uint64_t title_id) {
   wchar_t prefix[24];
   swprintf(prefix, 24, L"%016llX-", static_cast<unsigned long long>(title_id));
   std::error_code e;
+  fs::path newest;
+  fs::file_time_type at{};
   for (const auto& d : fs::directory_iterator(cache_dir() / "games", e))
-    if (d.path().filename().wstring().starts_with(prefix) && fs::is_regular_file(d.path() / "module.dll", e)) return true;
-  return false;
+    if (d.path().filename().wstring().starts_with(prefix) && fs::is_regular_file(d.path() / "module.dll", e))
+      if (const auto t = fs::last_write_time(d.path() / "module.dll", e); newest.empty() || t > at) newest = d.path(), at = t;
+  return newest;
+}
+static bool is_ready(uint64_t title_id) { return !game_dir(title_id).empty(); }
+// its pipelines compiled ahead since its shaders and this host's engine last changed (what ctrn.py's stamp says)
+static bool is_warm(uint64_t title_id) {
+  const fs::path game = game_dir(title_id), engine = fs::path(SDL_GetBasePath()) / "picanative_engine.dll";
+  std::error_code e;
+  if (game.empty() || !fs::is_regular_file(game / "shaders.pnvs", e)) return true; // nothing to compile
+  const auto warmed = fs::last_write_time(game / "shaders.warmed", e);
+  if (e) return false;
+  return warmed >= fs::last_write_time(game / "shaders.pnvs", e) && (!fs::is_regular_file(engine, e) || warmed >= fs::last_write_time(engine, e));
 }
 
 static std::vector<Game> find_games(const std::wstring& folders) {
@@ -182,7 +200,7 @@ static std::vector<Game> find_games(const std::wstring& folders) {
       if ((ext != L".3ds" && ext != L".cci") || !load_game(entry.path(), g)) continue;
       // the same game in two folders: the first one found
       if (std::any_of(games.begin(), games.end(), [&](const Game& o) { return o.title_id == g.title_id; })) continue;
-      g.ready = is_ready(g.title_id);
+      g.ready = is_ready(g.title_id), g.warm = g.ready && is_warm(g.title_id);
       games.push_back(std::move(g));
     }
   }
@@ -575,8 +593,10 @@ struct Run {
   std::vector<std::wstring> recent; // the output's last lines
   std::string partial;              // a line not ended yet
   // the preparation's progress, from ctrn.py's and build_module.py's lines
-  enum Phase { STARTING, TRANSLATING, COMPILING, LINKING, SHADERS, PLAYING } phase = STARTING;
+  enum Phase { STARTING, TRANSLATING, COMPILING, LINKING, SHADERS, WARMING, PLAYING } phase = STARTING;
   int to_compile = 0, compiled = 0;
+  int warm_share = 0, warm_done = 0, warm_total = 0; // the GPU pipelines compiled ahead: percent, how many of how many
+  bool then_play = false; // a background preparation the player chose the game of: the game launched once it ends
   uint64_t phase_start = 0;
   bool built = false; // a translation happened in this run
   bool finished = false, window_seen = false, cancelled = false;
@@ -586,11 +606,16 @@ struct Run {
   void line(std::string text) { // under the lock
     if (!text.empty() && text.back() == '\r') text.pop_back();
     const auto set = [&](Phase p) { phase = p, phase_start = SDL_GetTicks(); };
-    int kept = 0, todo = 0;
+    int kept = 0, todo = 0, share = 0, done = 0, total = 0;
     if (text.find("translating the code") != std::string::npos) set(TRANSLATING), built = true;
     else if (std::sscanf(text.c_str(), "%d objects kept, %d to compile", &kept, &todo) == 2) set(COMPILING), to_compile = todo, compiled = 0;
     else if (text.starts_with("compiled ") && ++compiled >= to_compile && phase == COMPILING) set(LINKING);
     else if (text.find("[ctrn] compiled in") != std::string::npos || text.find("shader binaries") != std::string::npos) set(SHADERS);
+    else if (text.find("GPU pipelines compiled ahead") != std::string::npos) set(WARMING), built = true;
+    else if (std::sscanf(text.c_str(), "[ctrn] GPU pipelines %d%% (%d/%d)", &share, &done, &total) == 3) {
+      if (phase != WARMING) set(WARMING), built = true;
+      warm_share = share, warm_done = done, warm_total = total;
+    }
     else if (text.starts_with("[host]") && phase != PLAYING) set(PLAYING);
     // the compiled files, one line each, would push everything else out
     if (text.starts_with("compiled ") && !recent.empty() && recent.back().starts_with(L"compiled ")) recent.pop_back();
@@ -598,7 +623,8 @@ struct Run {
     if (recent.size() > 200) recent.erase(recent.begin(), recent.begin() + 100);
   }
 
-  bool begin(std::wstring command, const fs::path& folder) {
+  // low: below normal priority, its compilers too (a preparation in the background)
+  bool begin(std::wstring command, const fs::path& folder, bool low = false) {
     SECURITY_ATTRIBUTES inherit{sizeof inherit, nullptr, TRUE};
     HANDLE read = nullptr, write = nullptr;
     if (!CreatePipe(&read, &write, &inherit, 0)) return false;
@@ -616,7 +642,8 @@ struct Run {
     if (!started) return CloseHandle(read), false;
     job = CreateJobObjectW(nullptr, nullptr);
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | (low ? JOB_OBJECT_LIMIT_PRIORITY_CLASS : 0);
+    limits.BasicLimitInformation.PriorityClass = BELOW_NORMAL_PRIORITY_CLASS;
     SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof limits);
     AssignProcessToJobObject(job, pi.hProcess);
     ResumeThread(pi.hThread);
@@ -673,6 +700,32 @@ struct Run {
       // the files' rate so far; the first ones say little
       if (compiled >= 3) left = int(elapsed / compiled * (to_compile - compiled)) + 1;
     } else if (phase == LINKING) share = 1;
+    else if (phase == WARMING && warm_total > 0) {
+      share = warm_share / 100.f;
+      if (warm_share >= 3) left = int(elapsed / share * (1 - share)) + 1;
+    }
+  }
+  // the player waits for it now: back to normal priority, its compilers too
+  void hurry() {
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE; // the limit lifted
+    if (!job) return;
+    SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof limits);
+    // then python and all it started at normal priority: the Store's python puts its children in a job of its own,
+    // inside this one, which neither the limit nor the job's list reaches
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) return;
+    std::vector<std::pair<DWORD, DWORD>> parents; // pid, its parent's
+    PROCESSENTRY32W entry{sizeof entry};
+    for (BOOL more = Process32FirstW(snapshot, &entry); more; more = Process32NextW(snapshot, &entry))
+      parents.emplace_back(entry.th32ProcessID, entry.th32ParentProcessID);
+    CloseHandle(snapshot);
+    std::vector<DWORD> tree{GetProcessId(process)};
+    for (size_t i = 0; i < tree.size(); ++i)
+      for (const auto& [pid, parent] : parents)
+        if (parent == tree[i] && std::find(tree.begin(), tree.end(), pid) == tree.end()) tree.push_back(pid);
+    for (const DWORD pid : tree)
+      if (HANDLE h = OpenProcess(PROCESS_SET_INFORMATION, FALSE, pid)) SetPriorityClass(h, NORMAL_PRIORITY_CLASS), CloseHandle(h);
   }
   ~Run() {
     if (job) TerminateJobObject(job, 1);
@@ -863,8 +916,14 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
     }
 
 #if defined(_WIN32)
-  const fs::path root = CTRN_ROOT, here = SDL_GetBasePath();
+  const fs::path here = SDL_GetBasePath();
+  // the release's zip: tools/ beside the menu; else the repository it was built from
+  const fs::path root = fs::is_regular_file(here / "tools" / "ctrn.py") ? here : fs::path(CTRN_ROOT);
   std::unique_ptr<Run> run;
+  std::unique_ptr<Run> prep; // a game prepared in the background: ctrn.py --build-only
+  uint64_t prep_tid = 0, last_scan = 0;
+  std::map<fs::path, uintmax_t> sizes; // the ROM files' sizes at the last look: a file still being copied waits
+  std::set<fs::path> unreadable;       // not a game, or a second copy of one
 #endif
   Page page = first_page == "settings" ? Page::Settings : first_page == "layout" ? Page::Layout : Page::Home;
   int drawn = 0;
@@ -884,10 +943,9 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
     const int row = selected / kColumns;
     top_row = std::clamp(top_row, std::max(0, row - kRows + 1), row);
   };
-  auto launch = [&](int i) {
-    const Game& g = games[i];
-    if (g.encrypted) return;
 #if defined(_WIN32)
+  // ctrn.py's command for a game, and what it needs from the environment
+  auto ctrn_command = [&](const Game& g) {
     fs::path host = here / "ctrnative.exe";
     std::wstring command = L"python -u \"" + (root / "tools" / "ctrn.py").wstring() + L"\" \"" + g.rom.wstring() + L"\"";
     if (fs::is_regular_file(host)) command += L" --host \"" + host.wstring() + L"\"";
@@ -899,6 +957,33 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
           recomp = root.parent_path() / guess / "target" / "release" / "3dsrecomp.exe";
       if (!recomp.empty()) command += L" --3dsrecomp \"" + recomp.wstring() + L"\"";
     }
+    SetEnvironmentVariableW(L"PYTHONIOENCODING", L"utf-8");
+    if (fs::is_directory(L"C:\\Program Files\\LLVM\\bin")) { // clang, for the module's compilation
+      std::wstring path(32767, L'\0');
+      path.resize(GetEnvironmentVariableW(L"PATH", path.data(), DWORD(path.size())));
+      if (path.find(L"LLVM\\bin") == std::wstring::npos) SetEnvironmentVariableW(L"PATH", (L"C:\\Program Files\\LLVM\\bin;" + path).c_str());
+    }
+    return command;
+  };
+#endif
+  auto launch = [&](int i) {
+    const Game& g = games[i];
+    if (g.encrypted) return;
+#if defined(_WIN32)
+    if (prep && prep_tid == g.title_id && !prep->finished) { // its preparation goes on in front, its bar shown, the game after
+      run = std::move(prep);
+      run->hurry();
+      run->then_play = run->built = true;
+      running = i;
+      page = Page::Launch;
+      error.clear();
+      return;
+    }
+    if (prep) { // the game's compilers alone: the one in the background stops, to go on after the game
+      for (Game& o : games) if (o.title_id == prep_tid) o.tried = false;
+      prep.reset();
+    }
+    const std::wstring command = ctrn_command(g);
 #else
     if (!g.ready) return; // its module is not in the app
 #endif
@@ -936,14 +1021,8 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
     std::snprintf(id, sizeof id, "%016llX", static_cast<unsigned long long>(g.title_id));
     pass(L"PN_TEXTURE_PACK", c[PACK] ? narrow((cache_dir() / "textures" / id).wstring()) : "");
 #if defined(_WIN32)
-    SetEnvironmentVariableW(L"PYTHONIOENCODING", L"utf-8");
-    if (fs::is_directory(L"C:\\Program Files\\LLVM\\bin")) { // clang, for the module's compilation
-      std::wstring path(32767, L'\0');
-      path.resize(GetEnvironmentVariableW(L"PATH", path.data(), DWORD(path.size())));
-      if (path.find(L"LLVM\\bin") == std::wstring::npos) SetEnvironmentVariableW(L"PATH", (L"C:\\Program Files\\LLVM\\bin;" + path).c_str());
-    }
     run = std::make_unique<Run>();
-    run->built = !g.ready; // the preparation's screen at once
+    run->built = !g.ready || !g.warm; // the preparation's screen at once
     running = i;
     page = Page::Launch;
     error.clear();
@@ -956,10 +1035,68 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
 #if defined(_WIN32)
   auto back_home = [&] {
     take_chosen_layout(settings); // what the player chose in the game's window, shown here now
-    if (running >= 0) games[running].ready = is_ready(games[running].title_id);
+    if (running >= 0) games[running].ready = is_ready(games[running].title_id), games[running].warm = games[running].ready && is_warm(games[running].title_id);
     run.reset();
     running = -1;
     page = Page::Home;
+  };
+#endif
+
+#if defined(_WIN32)
+  // a ROM put in a folder since: shown, and prepared like the others (once its size has stopped changing)
+  auto look_for_new_games = [&] {
+    std::map<fs::path, uintmax_t> now;
+    std::wstringstream list(settings.roms);
+    for (std::wstring folder; std::getline(list, folder, L';');) {
+      std::error_code e;
+      for (const auto& entry : fs::directory_iterator(folder, e)) {
+        std::wstring ext = entry.path().extension().wstring();
+        for (auto& c : ext) c = towlower(c);
+        if (ext == L".3ds" || ext == L".cci") now[entry.path()] = entry.file_size(e);
+      }
+    }
+    const uint64_t chosen = games_count ? games[selected].title_id : 0;
+    bool added = false;
+    for (const auto& [path, size] : now) {
+      if (unreadable.count(path) || std::any_of(games.begin(), games.end(), [&](const Game& o) { return o.rom == path; })) continue;
+      if (const auto was = sizes.find(path); was == sizes.end() || was->second != size) continue; // still being copied
+      Game g;
+      if (!load_game(path, g) || std::any_of(games.begin(), games.end(), [&](const Game& o) { return o.title_id == g.title_id; })) {
+        unreadable.insert(path);
+        continue;
+      }
+      g.ready = is_ready(g.title_id), g.warm = g.ready && is_warm(g.title_id);
+      if (!g.icon.empty()) {
+        g.texture = SDL_CreateTexture(g_renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC, 48, 48);
+        SDL_UpdateTexture(g.texture, nullptr, g.icon.data(), 48 * 4);
+      }
+      games.push_back(std::move(g));
+      added = true;
+    }
+    sizes = std::move(now);
+    if (!added) return;
+    std::sort(games.begin(), games.end(), [](const Game& a, const Game& b) { return _wcsicmp(a.title.c_str(), b.title.c_str()) < 0; });
+    games_count = int(games.size());
+    for (int i = 0; i < games_count; ++i) if (games[i].title_id == chosen) selected = i;
+    keep_visible();
+  };
+  // where the background preparation is, for the home page
+  auto prep_status = [&]() -> std::wstring {
+    float share = -1;
+    int left = -1;
+    prep->progress(share, left);
+    Run::Phase phase;
+    {
+      std::lock_guard<std::mutex> hold(prep->lock);
+      phase = prep->phase;
+    }
+    wchar_t what[64];
+    if (phase == Run::COMPILING && share >= 0) swprintf(what, 64, L"compilation du code, %d %%", int(share * 100));
+    else if (phase == Run::WARMING && share >= 0) swprintf(what, 64, L"compilation des shaders, %d %%", int(share * 100));
+    else swprintf(what, 64, L"%ls", phase == Run::TRANSLATING ? L"traduction du code" : phase == Run::LINKING ? L"assemblage du module"
+                                     : phase == Run::SHADERS ? L"traduction des shaders" : phase == Run::WARMING ? L"compilation des shaders"
+                                     : L"démarrage");
+    return what;
   };
 #endif
 
@@ -1182,8 +1319,27 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
         SDL_RaiseWindow(window);
         deaf_until = SDL_GetTicks() + 400; // the key that closed the game
       }
-      if (run->finished && (run->cancelled || (run->window_seen && run->code == 0))) back_home();
+      if (run->finished && run->then_play && !run->cancelled && run->code == 0) {
+        games[running].ready = is_ready(games[running].title_id), games[running].warm = games[running].ready && is_warm(games[running].title_id);
+        launch(running); // prepared: the game itself now
+      } else if (run->finished && (run->cancelled || (run->window_seen && run->code == 0))) back_home();
     }
+    // the games not ready yet, prepared one at a time while the menu waits: the module built and the GPU pipelines
+    // compiled, as at a first launch, so that the game starts at once when chosen. Stopped while a game runs.
+    if (prep && prep->poll()) {
+      for (Game& g : games)
+        if (g.title_id == prep_tid) g.ready = is_ready(g.title_id), g.warm = g.ready && is_warm(g.title_id);
+      prep.reset();
+    }
+    if (!run && SDL_GetTicks() - last_scan > 3000) last_scan = SDL_GetTicks(), look_for_new_games();
+    if (!run && !prep)
+      for (Game& g : games)
+        if (!g.encrypted && !g.tried && (!g.ready || !g.warm)) {
+          g.tried = true, prep_tid = g.title_id;
+          prep = std::make_unique<Run>();
+          if (!prep->begin(ctrn_command(g) + L" --build-only", root, true)) prep.reset();
+          break;
+        }
 #endif
     if (SDL_GetWindowFlags(window) & SDL_WINDOW_HIDDEN) continue;
 
@@ -1223,13 +1379,22 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
         const Game& g = games[selected];
         game_card(g, 34);
         if (g.encrypted) chip(180, 0xD32F2F, L"ROM chiffrée : déchiffrez-la d'abord pour la jouer.");
-        else if (g.ready) chip(180, 0x2E9D4A, L"Prêt à jouer");
 #if defined(_WIN32)
-        else chip(180, 0xEF8A17, L"Premier lancement : traduction et compilation, quelques minutes.");
+        else if (prep && prep_tid == g.title_id) chip(180, 0x1E88E5, L"Préparation en arrière-plan : " + prep_status());
+        else if (g.ready && g.warm) chip(180, 0x2E9D4A, L"Prêt à jouer");
+        else if (g.tried) chip(180, 0xD32F2F, L"La préparation a échoué : lancez-le pour en voir la raison.");
+        else if (g.ready) chip(180, 0xEF8A17, L"Shaders à compiler : préparation en arrière-plan bientôt.");
+        else chip(180, 0xEF8A17, L"Pas encore préparé : traduction et compilation en arrière-plan bientôt.");
 #else
+        else if (g.ready) chip(180, 0x2E9D4A, L"Prêt à jouer");
         else chip(180, 0xD32F2F, L"Le module de ce jeu n'est pas dans l'application.");
 #endif
         text(TOP, 26, 200, g.rom.filename().wstring(), {10, kMuted}, 356);
+#if defined(_WIN32)
+        if (prep && prep_tid != g.title_id)
+          for (const Game& o : games)
+            if (o.title_id == prep_tid) text(TOP, 26, 216, L"En arrière-plan : " + o.title + L", " + prep_status(), {10, kMuted}, 356);
+#endif
       }
       wchar_t heading[64];
       swprintf(heading, 64, L"Jeux (%d)", games_count);
@@ -1366,7 +1531,8 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
       } else if (built && phase != Run::PLAYING) {
         // the preparation (a first launch, or a module out of date): its step, a bar, the time left
         static const wchar_t* steps[] = {L"Lecture du code du jeu", L"Traduction du code du jeu en C (1/3)", L"Compilation du jeu (2/3)",
-                                         L"Édition des liens (2/3)", L"Traduction des shaders (3/3)"};
+                                         L"Édition des liens (2/3)", L"Traduction des shaders (3/3)",
+                                         L"Compilation des shaders pour la carte graphique (3/3)"};
         chip(170, 0xEF8A17, steps[phase]);
         swprintf(t, 200, L"%llu:%02llu", s / 60, s % 60);
         text(TOP, 374, 170, t, {12, kMuted, false, false, false, RIGHT});
@@ -1386,7 +1552,19 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
             swprintf(t, 200, left >= 60 ? L"  ·  reste environ %d min %02d s" : L"  ·  reste environ %d s", left >= 60 ? left / 60 : left, left % 60);
             detail += t;
           } else detail += L"  ·  estimation du temps restant…";
-        } else if (phase == Run::LINKING) detail = L"Presque fini : assemblage du module.";
+        } else if (phase == Run::WARMING && share >= 0) {
+          int done = 0, total = 0;
+          {
+            std::lock_guard<std::mutex> hold(run->lock);
+            done = run->warm_done, total = run->warm_total;
+          }
+          swprintf(t, 200, L"%d %%  ·  %d / %d pipelines", int(share * 100), done, total), detail = t;
+          if (left >= 0) {
+            swprintf(t, 200, left >= 60 ? L"  ·  reste environ %d min %02d s" : L"  ·  reste environ %d s", left >= 60 ? left / 60 : left, left % 60);
+            detail += t;
+          } else detail += L"  ·  estimation du temps restant…";
+        } else if (phase == Run::WARMING) detail = L"Une fois par jeu : les lancements suivants sont immédiats.";
+        else if (phase == Run::LINKING) detail = L"Presque fini : assemblage du module.";
         else if (phase == Run::TRANSLATING) detail = L"En général moins d'une minute ; la compilation suit (quelques minutes).";
         else detail = L"Quelques minutes la première fois ; les lancements suivants sont immédiats.";
         text(TOP, 26, 205, detail, {11, kMuted}, 348);

@@ -517,7 +517,12 @@ int main(int argc, char** argv) {
   // nothing run. The game's first launch then finds them there instead of compiling them (minutes for the games of
   // 500 programs) before its first picture
   if (std::getenv("CTRN_WARM_ONLY")) {
-    while (pn_warm_some(engine, 1000000) > 0) std::this_thread::sleep_for(std::chrono::milliseconds(1)); // the earlier runs' too
+    // the earlier runs' too; how many are left, for the menu's bar (tools/ctrn.py sums the hosts')
+    for (uint32_t left = pn_warm_some(engine, 1000000), told = ~0u; left > 0; left = pn_warm_some(engine, 1000000)) {
+      if (left != told) std::fprintf(stderr, "[host] earlier pipelines left %u\n", told = left);
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    std::fprintf(stderr, "[host] earlier pipelines left 0\n");
     std::printf("[host] GPU pipelines made ahead and kept, the game not run (CTRN_WARM_ONLY)\n");
     std::fflush(stdout);
     return 0;
