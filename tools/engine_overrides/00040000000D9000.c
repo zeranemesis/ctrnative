@@ -62,6 +62,7 @@ static uint32_t g_mldt_battle_flags = 0u; /* the last battle show's flags | 0x10
 static uint32_t g_mldt_part = 0u; /* the field's step function is to return before it writes the scene */
 static uint32_t g_mldt_draw = 0u; /* the override's own draw is under way: the matrices sent are the host's to place */
 static uint32_t g_mldt_world = 0u; /* where the world matrix last set was read from, 0 when from the stack */
+static void mldt_battle_names_step(void); /* a step's names of the world matrices begun (below) */
 static uint32_t g_mldt_ran = 0u;  /* the list the last step ran itself (nngx's object), 0 none */
 static uint32_t g_mldt_stop = 0u; /* mldt_call_arm also stops when the code reaches it (0: only at the sentinel) */
 
@@ -454,6 +455,7 @@ static void mldt_step(Context *ctx) {
     const uint32_t sub_count = ctx->r[0] ? ctx->r[0] : 1u;
     ctx->r[12] = 75u; /* the bottom screen shown is the last one made */
     SVC(0x001F31ECu, 0xF0u);
+    mldt_battle_names_step();
 
     for (uint32_t sub = 0; sub < sub_count; ++sub) {
         ctx->r[0] = sub;
@@ -534,13 +536,11 @@ RECOMP_OVERRIDE(0x00142824) {
  * when it changed): it is followed by the name of where f_004A230C below read it from (native 77). Those places are
  * the entries of a draw list (0x8C bytes each, set at 0x0032F4C8), and the game gives an entry another object's path
  * now and then (the castle's confetti: every 7 steps each entry takes over another's place and keeps its own
- * colour): a place more than 32 units from the entry's last one is a jump, not a move, and the entry's name changes
- * with it (its low bit), so nothing is drawn between the two places. */
-/* In battle the draw list's entries change objects from one step to the next (most of them, every other step or
- * so): there each world matrix takes the name of the step before's nearest one (32 units at most), its own entry's
- * first, each name once a step, else a new name. */
+ * colour), in battle and in the field's flights (the clouds of the flight 17720 steps in) every other step or so:
+ * each world matrix takes the name of the step before's nearest one (32 units at most in battle; 80 in the field: the flight's puffs rise 35 to 80 a step), its own entry's first, each
+ * name once a step, else a new name (a jump, not a move: nothing drawn between the two places). */
 static uint32_t g_mldt_battle; /* the battle course is drawing */
-enum { MLDT_BW = 128 };
+enum { MLDT_BW = 512 };
 static struct { uint32_t from, name; float at[3]; } g_mldt_bw[2][MLDT_BW];
 static uint32_t g_mldt_bw_n[2], g_mldt_bw_cur, g_mldt_bw_next;
 
@@ -554,14 +554,15 @@ static uint32_t mldt_battle_name(uint32_t from, const float at[3]) {
     for (uint32_t i = 0; i < g_mldt_bw_n[c]; ++i) /* sent again at another image of the step */
         if (g_mldt_bw[c][i].from == from && !memcmp(g_mldt_bw[c][i].at, at, sizeof(float) * 3u)) return g_mldt_bw[c][i].name;
     uint32_t best = 0u;
-    float best_d = 32.f;
+    const float most = g_mldt_battle ? 32.f : 80.f; /* in battle, the auras' wisps: 80 paired some with their neighbours */
+    float best_d = most;
     for (uint32_t i = 0; i < g_mldt_bw_n[p]; ++i) {
         float d = 0.f;
         for (uint32_t k = 0; k < 3u; ++k) {
             const float e = at[k] - g_mldt_bw[p][i].at[k];
             d = e > d ? e : -e > d ? -e : d;
         }
-        if (!(d < 32.f)) continue;
+        if (!(d < most)) continue;
         uint32_t taken = 0u;
         for (uint32_t j = 0; j < g_mldt_bw_n[c] && !taken; ++j) taken = g_mldt_bw[c][j].name == g_mldt_bw[p][i].name;
         if (taken) continue;
@@ -569,7 +570,7 @@ static uint32_t mldt_battle_name(uint32_t from, const float at[3]) {
         if (d < best_d) best_d = d, best = g_mldt_bw[p][i].name;
     }
     if (!best) best = 0xF0000003u + 4u * (g_mldt_bw_next++ & 0x3FFFFFFu);
-    if (g_mldt_bw_n[c] < MLDT_BW) { /* shortcut: 128 objects a step at most, then the rest are not followed */
+    if (g_mldt_bw_n[c] < MLDT_BW) { /* shortcut: 512 objects a step at most, then the rest are not followed */
         uint32_t n = g_mldt_bw_n[c]++;
         g_mldt_bw[c][n].from = from, g_mldt_bw[c][n].name = best;
         memcpy(g_mldt_bw[c][n].at, at, sizeof(float) * 3u);
@@ -578,8 +579,6 @@ static uint32_t mldt_battle_name(uint32_t from, const float at[3]) {
 }
 
 static uint32_t mldt_world_name(Context *ctx, uint32_t src) {
-    enum { NAMES = 512 };
-    static struct { uint32_t from; float at[3]; } seen[NAMES];
     const uint32_t from = g_mldt_world & ~1u;
     if (!from) return 0u;
     float at[3];
@@ -587,20 +586,7 @@ static uint32_t mldt_world_name(Context *ctx, uint32_t src) {
         const uint32_t bits = mem_read32(ctx, src + 12u + 16u * i);
         memcpy(&at[i], &bits, 4);
     }
-    if (g_mldt_battle) return mldt_battle_name(from, at);
-    uint32_t i = (from >> 2) % NAMES, tries = 0u;
-    while (seen[i].from && (seen[i].from & ~1u) != from && ++tries < 16u) i = (i + 1u) % NAMES;
-    if ((seen[i].from & ~1u) != from) seen[i].from = from; /* a new one (or the 16 places after its own all taken) */
-    else
-        for (uint32_t k = 0; k < 3u; ++k) {
-            const float d = at[k] - seen[i].at[k];
-            if (!(d < 32.f && d > -32.f)) {
-                seen[i].from ^= 1u;
-                break;
-            }
-        }
-    memcpy(seen[i].at, at, sizeof at);
-    return seen[i].from | 2u; /* never 0 */
+    return mldt_battle_name(from, at);
 }
 
 /* In battle the shadows (and the menu's icons) are sent one after the other from one object's matrix (f_00136978's
@@ -804,6 +790,7 @@ static void mldt_fade_images(Context *ctx, uint32_t fw, int *res) {
     const uint32_t sub_count = ctx->r[0] ? ctx->r[0] : 1u;
     ctx->r[12] = 75u;
     SVC(0x001EEC64u, 0xF0u);
+    mldt_battle_names_step();
     g_mldt_multi = 1u;
     for (uint32_t sub = 0; sub < sub_count; ++sub) {
         ctx->r[0] = sub;
