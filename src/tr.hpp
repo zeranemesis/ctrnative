@@ -56,14 +56,17 @@ inline int& tr_lang() {
   return lang;
 }
 
+// each language's number for the console (CFG) and in a game's icon (SMDH): 0 ja 1 en 2 fr 3 de 4 it 5 es 6 zh 7 ko
+// 8 nl 9 pt 10 ru 11 zh-tw
+inline const uint8_t kCfgLanguage[kLangs] = {2, 1, 5, 3, 4, 0, 6, 11, 7, 8, 9, 10};
+
 // the console's language (CFG), for the game: the player's, if a console of the game's region has it (an American
 // one: English, French, Spanish, Portuguese; a Japanese one: Japanese), else English, else the region's own.
 // regions: the icon's region lockout (bit 0 Japan, 1 the Americas, 2 Europe, 3 Australia, 4 China, 5 Korea,
 // 6 Taiwan), 0 unknown
 inline uint8_t console_language(uint32_t regions) {
-  static const uint8_t kCfg[kLangs] = {2, 1, 5, 3, 4, 0, 6, 11, 7, 8, 9, 10}; // CFG: 0 ja 1 en 2 fr 3 de 4 it 5 es 6 zh 7 ko 8 nl 9 pt 10 ru 11 zh-tw
   static const uint16_t kHas[7] = {0x001, 0x226, 0x73E, 0x73E, 0x040, 0x080, 0x800}; // bit n: CFG language n
-  const uint8_t l = kCfg[tr_lang()];
+  const uint8_t l = kCfgLanguage[tr_lang()];
   uint16_t has = 0;
   for (int r = 0; r < 7; ++r)
     if (regions >> r & 1) has |= kHas[r];

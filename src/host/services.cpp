@@ -688,6 +688,7 @@ bool Services::handle(Kernel& kernel, Thread& thread, const std::string& service
       reply(c, command);
       return true;
     }
+    case 0x0830: // CreateExtSaveData before 4.x (media, id low, id high, icon size, directories, files, <icon>)
     case 0x0851: { // CreateExtSaveData(media, id low, id high, _, directories, files, size x2, icon size, <icon>)
       const std::filesystem::path root = extdata_root(false, c[2] | uint64_t{c[3]} << 32);
       std::error_code ignored;
@@ -1598,8 +1599,9 @@ bool Services::section_in_rom(uint32_t kind, const char* name, HostFile& out) {
     std::memcpy(&v, h + at, 4);
     return v;
   };
-  if (!in.read(reinterpret_cast<char*>(h), 0x200) || std::memcmp(h + 0x100, "NCSD", 4)) return false;
-  const uint64_t ncch = uint64_t{u32(0x120)} * 0x200;
+  if (!in.read(reinterpret_cast<char*>(h), 0x200)) return false;
+  // a cartridge (NCSD: the game in its partition 0), or the game's NCCH alone (an eShop title's dump, as rom.cpp reads)
+  const uint64_t ncch = std::memcmp(h + 0x100, "NCSD", 4) == 0 ? uint64_t{u32(0x120)} * 0x200 : 0;
   // an encrypted ROM fails below (no readable ExeFS name, no IVFC): the NoCrypto flag is not asked for, as some
   // tools decrypt and leave it unset (NSMB2 and OoT 3D, « Decrypted » dumps)
   if (!in.seekg(static_cast<std::streamoff>(ncch)).read(reinterpret_cast<char*>(h), 0x200) || std::memcmp(h + 0x100, "NCCH", 4))

@@ -1789,6 +1789,8 @@ void Kernel::svc(Thread& self, uint32_t number) {
     c.exit = EXIT_UNWIND;
     return;
   }
+  case 0x3D: // OutputDebugString(text, length): nothing on a retail console (no debugger to read it)
+    break;
   case 0xFF: // not a console svc: the bridge's time slice ran out inside decompiled code
     give_way(self, lock);
     // a new slice, as the run loop gives one: an override's nested call into the game goes on with it. With a fixed

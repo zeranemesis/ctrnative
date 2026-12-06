@@ -71,6 +71,9 @@ def read_code(rom):
 def decompress(data):
     """the ExeFS code's backwards LZ (as the host's rom.cpp): the footer gives where it starts and ends"""
     bounds, extra = struct.unpack_from("<II", data, len(data) - 8)
+    if extra > 1 << 26 or bounds >> 24 > len(data) or bounds & 0xFFFFFF > len(data):  # its footer reads as noise
+        sys.exit("the ExeFS code is still encrypted (a dump decrypted only in part: its header and icon, not its code, "
+                 "which uses the NCCH's second key): decrypt the ROM again")
     out = bytearray(data) + bytearray(extra)
     source, stop, target = len(data) - (bounds >> 24), len(data) - (bounds & 0xFFFFFF), len(out)
     while source > stop:

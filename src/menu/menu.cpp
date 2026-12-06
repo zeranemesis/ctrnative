@@ -99,7 +99,7 @@ struct Game {
   std::string name; // Android: its folder in the app's own, and its module's name (lib<name>_aot.so)
   uint64_t title_id = 0;
   std::wstring title, description, publisher;
-  std::wstring title_en; // the SMDH's English title: the name GameBanana knows it by (the mods)
+  std::wstring title_en; // the SMDH's long English title: the name GameBanana knows it by (the mods)
   std::vector<uint32_t> icon; // 48x48 ARGB, empty when the ROM has none (or is encrypted)
   bool encrypted = false, ready = false;
   bool warm = true;   // PC: its GPU pipelines compiled ahead for this host (ctrn.py's shaders.warmed)
@@ -156,14 +156,17 @@ static bool load_game(const fs::path& rom, Game& g) {
           !read_at(f, exefs + 0x200 + le32(table + i * 16 + 8), smdh.data(), smdh.size()) ||
           std::memcmp(smdh.data(), "SMDH", 4))
         continue;
-      // titles by language (0 Japanese, 1 English, 2 French...): French, else English, else the first given
-      for (int lang : {2, 1, 0, 3, 4, 5, 6, 7, 8, 9, 10, 11}) {
+      // titles by language (0 Japanese, 1 English, 2 French...): the menu's, else English, else the first given
+      for (int lang : {int(kCfgLanguage[tr_lang()]), 1, 0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}) {
         const uint8_t* t = smdh.data() + 8 + lang * 0x200;
         if (utf16(t, 0x40).empty()) continue;
         g.title = utf16(t, 0x40), g.description = utf16(t + 0x80, 0x80), g.publisher = utf16(t + 0x180, 0x40);
         break;
       }
-      g.title_en = utf16(smdh.data() + 8 + 0x200, 0x40);
+      // the long English title (« Paper Mario: Sticker Star », where the short one says « PAPER MARIO »), on one line
+      g.title_en = utf16(smdh.data() + 8 + 0x200 + 0x80, 0x80);
+      std::replace(g.title_en.begin(), g.title_en.end(), L'\n', L' ');
+      if (g.title_en.empty()) g.title_en = utf16(smdh.data() + 8 + 0x200, 0x40);
       g.icon = untile(smdh.data() + 0x24C0);
     }
   std::fclose(f);

@@ -15,7 +15,9 @@ from tr import tr  # the words in the player's language (CTRN_LANG)
 API = "https://gamebanana.com/apiv11"
 ARCHIVES = (".zip", ".7z", ".rar")
 # the games GameBanana names apart from their 3DS title (simple() of the SMDH's English title: its page's ID)
-NAMED = {"marioluigibowsersinsidestorybowserjrsjourney": 8683}  # « Mario & Luigi: Bowser's Inside Story DX »
+# names GameBanana writes otherwise: « Mario & Luigi: Bowser's Inside Story DX », the European « M & S » of Mario & Sonic
+NAMED = {"marioluigibowsersinsidestorybowserjrsjourney": 8683, "msatthelondon2012olympicgames": 6977,
+         "msattherio2016olympicgames": 6975}
 
 
 def mods_root():
@@ -41,11 +43,13 @@ def simple_words(name):  # lower case without accents, words kept apart
 
 
 def game_id(title_id, title):
-    """the game's page on GameBanana: found once by its name, kept in <mods>/gamebanana.json"""
+    """the game's page on GameBanana: found once by its name, kept in <mods>/gamebanana.json by title ID and name (a
+    page found from another name, the short title the menu gave before, is looked for again)"""
     known_file = mods_root() / "gamebanana.json"
     known = json.loads(known_file.read_text(encoding="utf-8")) if known_file.is_file() else {}
-    if title_id in known:
-        return known[title_id]
+    key = f"{title_id} {title}"
+    if key in known:
+        return known[key]
     if simple(title) in NAMED:
         found = NAMED[simple(title)]
     else:
@@ -58,13 +62,17 @@ def game_id(title_id, title):
         words = lambda name: set(re.findall(r"[a-z0-9]+", simple_words(name)))
         exact = [r for r in records if simple(r["_sName"]) == simple(title)]
         holding = [r for r in records if words(title) <= words(r["_sName"])]
-        if not exact and not holding:
+        # else the longest one (three words at least) it starts with: « Mario & Luigi Dream Team » for the European
+        # « Mario & Luigi Dream Team Bros. » (not « Family Tennis 3D » for « Family Table Tennis 3D »)
+        held = sorted((r for r in records if len(words(r["_sName"])) >= 3 and simple(title).startswith(simple(r["_sName"]))),
+                      key=lambda r: -len(simple(r["_sName"])))
+        if not exact and not holding and not held:
             return None  # shortcut: a name GameBanana writes otherwise is not found; then NAMED gets it
-        found = (exact or holding)[0]["_idRow"]
-    known[title_id] = found
+        found = (exact or holding or held)[0]["_idRow"]
+    known[key] = found
     known_file.parent.mkdir(parents=True, exist_ok=True)
-    known_file.write_text(json.dumps(known, indent=1), encoding="utf-8")
-    return known[title_id]
+    known_file.write_text(json.dumps(known, indent=1, ensure_ascii=False), encoding="utf-8")
+    return found
 
 
 def liste(title_id, title, page=1):

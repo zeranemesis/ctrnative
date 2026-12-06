@@ -184,6 +184,7 @@ def main():
     args = parser.parse_args()
     roms = [Path(l.strip()) for l in args.list.read_text(encoding="utf-8").splitlines()
             if l.strip() and not l.lstrip().startswith("#")]
+    args.out = args.out.resolve()  # the host runs in ctrnative/: a relative folder would put its captures there
     args.out.mkdir(parents=True, exist_ok=True)
     order = [short_name(r) for r in roms]
     saved = args.out / "resultats.json"
