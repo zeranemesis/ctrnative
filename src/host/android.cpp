@@ -87,6 +87,30 @@ static void start_again() {
   std::fflush(stdout);
 }
 
+#if defined(CTRN_VERSION)
+// a published build: tools/release/Maj.java, in the APK, looks for a newer release on GitHub in the background and has
+// Android install it (the player confirms). Looked for from the menu only: each game runs in a process of its own
+static void look_for_update() {
+  JNIEnv* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
+  jobject activity = static_cast<jobject>(SDL_GetAndroidActivity());
+  if (!env || !activity) return;
+  // the app's own class loader: FindClass from this thread sees the system's classes only
+  jobject loader = env->CallObjectMethod(activity, env->GetMethodID(env->FindClass("java/lang/Class"), "getClassLoader",
+                                         "()Ljava/lang/ClassLoader;"), env->GetObjectClass(activity));
+  jstring name = env->NewStringUTF("fr.portnatif.ctrnative.Maj");
+  jclass maj = loader ? static_cast<jclass>(env->CallObjectMethod(loader, env->GetMethodID(env->FindClass("java/lang/ClassLoader"),
+                                            "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;"), name)) : nullptr;
+  if (maj && !env->ExceptionCheck())
+    env->CallStaticVoidMethod(maj, env->GetStaticMethodID(maj, "chercher", "(Landroid/app/Activity;Ljava/lang/String;)V"),
+                              activity, env->NewStringUTF(CTRN_VERSION));
+  const bool failed = env->ExceptionCheck();
+  if (failed) env->ExceptionDescribe(), env->ExceptionClear();
+  std::printf("[maj] version %s, %s
+", CTRN_VERSION, failed ? "no Maj class: no update" : "a newer release looked for");
+  env->DeleteLocalRef(activity);
+}
+#endif
+
 // the game was chosen in the menu: when it stops (host_main ends the process just after), the menu again
 static bool g_from_menu = false;
 void ctrn_android_game_over() {
@@ -130,6 +154,9 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int, char**) {
       g_from_menu = true;
     } else {
       // no jeu.txt (it is the test scripts'): the menu, as the PC's (src/menu), where the player picks the game
+#if defined(CTRN_VERSION)
+      look_for_update();
+#endif
       name = ctrn_menu(base, menu_settings);
       if (name.empty()) return 0; // left without a game
       {
@@ -158,6 +185,18 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int, char**) {
   if (chdir(game.c_str()) != 0) std::printf("[android] %s: no such folder, shaders and pipelines not kept\n", game.c_str());
   std::printf("[android] game %s, its files in %s\n", name.c_str(), game.c_str());
   std::string module = "lib" + name + "_aot.so", code = game + "/code.bin", exheader = game + "/exh.bin";
+  // the module beside the game's files (the published APK carries none, so an update keeps the games): Android runs no
+  // code from the shared storage, so it is copied to the app's internal folder and loaded from there (module.cpp)
+  if (const char* internal = SDL_GetAndroidInternalStoragePath(); internal && std::filesystem::exists(game + "/" + module)) {
+    namespace fs = std::filesystem;
+    const fs::path from = game + "/" + module, to = fs::path(internal) / module;
+    std::error_code error;
+    if (!fs::exists(to) || fs::file_size(to) != fs::file_size(from) || fs::last_write_time(from) > fs::last_write_time(to))
+      fs::copy_file(from, to, fs::copy_options::overwrite_existing, error);
+    if (!error) setenv("CTRN_MODULE_FILE", to.c_str(), 1);
+    std::printf("[android] module %s%s
+", from.c_str(), error ? (": not copied, " + error.message()).c_str() : ", copied in");
+  }
   char* argv[] = {name.data(), module.data(), code.data(), exheader.data(), nullptr};
   return host_main(4, argv);
 }

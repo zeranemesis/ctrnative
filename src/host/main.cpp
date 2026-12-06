@@ -373,9 +373,36 @@ LONG WINAPI watch_writes(EXCEPTION_POINTERS* e) {
 void ctrn_android_game_over(); // android.cpp
 #endif
 
+#if defined(_WIN32) && defined(CTRN_VERSION)
+#define CTRN_WIDE_(text) L##text
+#define CTRN_WIDE(text) CTRN_WIDE_(text)
+// a published build: maj.ps1, beside the host, looks for a newer release on GitHub in the background and puts it in
+// place once this host has stopped (the next launch runs it). CTRN_NO_UPDATE=1: no look
+static void look_for_update() {
+  if (const char* no = std::getenv("CTRN_NO_UPDATE"); no && *no && *no != '0') return;
+  wchar_t exe[MAX_PATH];
+  const DWORD length = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+  if (!length || length == MAX_PATH) return;
+  const auto script = std::filesystem::path(exe).parent_path() / "maj.ps1";
+  if (!std::filesystem::exists(script)) return;
+  std::wstring command = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" +
+                         script.wstring() + L"\" -Version " CTRN_WIDE(CTRN_VERSION) L" -Attendre " +
+                         std::to_wstring(GetCurrentProcessId());
+  STARTUPINFOW startup{sizeof startup};
+  PROCESS_INFORMATION process{};
+  if (CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process))
+    CloseHandle(process.hProcess), CloseHandle(process.hThread);
+  std::printf("[maj] version %s, a newer release looked for in the background (maj.log)
+", CTRN_VERSION);
+}
+#endif
+
 int main(int argc, char** argv) {
 #if defined(_WIN32)
   SetUnhandledExceptionFilter(report_crash);
+#endif
+#if defined(_WIN32) && defined(CTRN_VERSION)
+  look_for_update();
 #endif
   const auto started = std::chrono::steady_clock::now();
   if (argc != 3 && argc != 4) {

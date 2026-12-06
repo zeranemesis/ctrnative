@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -34,7 +35,9 @@ bool Module::load(const std::string& path, const uint8_t* code, uint32_t base, u
   }
   auto symbol = [&](const char* name) { return reinterpret_cast<const void*>(GetProcAddress(library, name)); };
 #else
-  void* library = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+  // CTRN_MODULE_FILE (android.cpp): the module copied out of the game's folder, loaded in place of path
+  const char* file = std::getenv("CTRN_MODULE_FILE");
+  void* library = dlopen(file && *file ? file : path.c_str(), RTLD_NOW | RTLD_LOCAL);
   if (!library) {
     error = "cannot load " + path + ": " + dlerror();
     return false;

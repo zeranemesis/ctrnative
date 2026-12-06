@@ -40,6 +40,12 @@ else ()
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${PICANATIVE_DIR}/build/Release/pn_shaders.exe" "$<TARGET_FILE_DIR:ctrnative>")
 endif ()
 target_include_directories(ctrnative PRIVATE "${RECOMP_DIR}" "${PICANATIVE_DIR}/include")
+# CTRN_VERSION: the release's tag (v2026.12.06), given only for a published build (tools/release): it then updates
+# itself from GitHub's releases (tools/release/maj.ps1 on PC, Maj.java on Android). Empty: never
+set(CTRN_VERSION "" CACHE STRING "the release's tag, for a published build that updates itself")
+if (CTRN_VERSION)
+  target_compile_definitions(ctrnative PRIVATE CTRN_VERSION="${CTRN_VERSION}")
+endif ()
 if (MSVC)
   target_compile_options(ctrnative PRIVATE /W4 /permissive- /utf-8)
   # symbols beside the optimized host (.pdb): CTRN_PROFILE's report and crash reports name the functions
