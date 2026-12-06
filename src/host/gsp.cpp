@@ -1,4 +1,5 @@
 #include "gsp.hpp"
+#include "profiler.hpp"
 #include "trace.hpp"
 
 #include <algorithm>
@@ -194,17 +195,33 @@ void Gsp::post(Interrupt id) {
 }
 
 void Gsp::deliver() {
-  if (!has_ended_.exchange(false)) return; // every pass asks
+  if (!has_ended_.load(std::memory_order_relaxed)) return; // every pass asks
   std::vector<Interrupt> ended;
   {
     std::lock_guard<std::mutex> hold(jobs_mutex_);
+    if (working_ || !jobs_.empty()) return;
+    has_ended_.store(false, std::memory_order_relaxed);
     ended.swap(ended_);
   }
   for (Interrupt id : ended) interrupt(id);
 }
 
+// CTRN_TEST_GPU_DEFER=1, a test (fixed step, no worker): with CTRN_ENGINE_AHEAD an image's requests are kept until
+// the game goes to wait for them, the latest the worker could run them: it has drawn its whole next image meanwhile
+static bool deferring(const EngineInterp* interp) {
+  static const bool asked = std::getenv("CTRN_TEST_GPU_DEFER") != nullptr;
+  return asked && interp && interp->list_flying();
+}
+
 void Gsp::drain() {
-  if (!threaded_) return;
+  if (!threaded_) {
+    while (!jobs_.empty()) {
+      const Job job = jobs_.front();
+      jobs_.pop_front(), --pending_;
+      execute(job);
+    }
+    return;
+  }
   {
     std::unique_lock<std::mutex> hold(jobs_mutex_);
     jobs_idle_.wait(hold, [&] { return jobs_.empty() && !working_; });
@@ -213,6 +230,7 @@ void Gsp::drain() {
 }
 
 void Gsp::work() {
+  profiler::enroll("gpu"); // CTRN_PROFILE: the worker's own share (the command lists, picanative, the driver)
 #if defined(__ANDROID__)
   // Android's performance hints (Android 12+, found by name: the APK starts on 9): this thread's work an image told to
   // the system against a target it does not meet, so the scheduler gives it a fast core at a high frequency. Measured
@@ -258,6 +276,9 @@ void Gsp::work() {
 #if defined(__ANDROID__)
     const auto hint_from = std::chrono::steady_clock::now();
 #endif
+    // CTRN_TEST_LIST_DELAY_US=n, a test: each list read n microseconds late (the game has gone on writing meanwhile)
+    static const int delay_us = std::getenv("CTRN_TEST_LIST_DELAY_US") ? std::atoi(std::getenv("CTRN_TEST_LIST_DELAY_US")) : 0;
+    if (delay_us > 0 && job.id == 0x01) std::this_thread::sleep_for(std::chrono::microseconds(delay_us));
     const auto began = log ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     static double waited = 0; // for the engine's lock (a game thread showing a picture holds it)
     if (log) {
@@ -282,15 +303,19 @@ void Gsp::work() {
         busy = 0, waited = 0, lists = 0, since = ended;
       }
     }
+    bool idle = false;
     {
       std::lock_guard<std::mutex> hold(jobs_mutex_);
       working_ = false;
+      idle = jobs_.empty();
     }
-    jobs_idle_.notify_all();
-    // its interrupts go out at the kernel's next pass (on_pass), which wake() asks for. Trying for the kernel's lock
-    // from here did not do: measured on the Thor, this thread spent 84 % of its time trying, the game waiting
-    if (auto lock = kernel_.try_lock()) kernel_.nudge();
-    else kernel_.wake();
+    if (idle) {
+      jobs_idle_.notify_all();
+      // its interrupts go out at the kernel's next pass (on_pass), which wake() asks for. Trying for the kernel's lock
+      // from here did not do: measured on the Thor, this thread spent 84 % of its time trying, the game waiting
+      if (auto lock = kernel_.try_lock()) kernel_.nudge();
+      else kernel_.wake();
+    }
   }
 }
 
@@ -399,7 +424,9 @@ void Gsp::execute(const Job& job) {
 void Gsp::run_ring() {
   const uint32_t base = shared();
   if (!base) return;
-  static const bool asked = std::getenv("CTRN_GPU_THREAD") != nullptr && std::getenv("CTRN_FIXED_STEP") == nullptr;
+  // CTRN_TEST_GPU_THREAD_FIXED=1, a test: the worker in fixed step too (a game that says when it waits for a list, native 79)
+  static const bool asked = std::getenv("CTRN_GPU_THREAD") != nullptr &&
+                            (std::getenv("CTRN_FIXED_STEP") == nullptr || std::getenv("CTRN_TEST_GPU_THREAD_FIXED") != nullptr);
   if (asked && !threaded_) {
     threaded_ = true;
     kernel_.on_pass = [this] { deliver(); };
@@ -417,7 +444,7 @@ void Gsp::run_ring() {
     m.read(entry + 4, d, sizeof job.d);
     m.write32(ring, (index + 1) % 15 | (count - 1) << 8); // taken before it runs
     TimedEngine each{*this, 0x100 | job.id}; // PN_LOG_SLOW: the queue's command (0 DMA, 1 list, 2 fill, 3 transfer, 4 copy)
-    bool patched = false, at_once = !threaded_;
+    bool patched = false, at_once = !threaded_ && !deferring(engine_interp_);
     switch (job.id) {
     case 0x00: { // RequestDma(source, destination, size)
       drain();
@@ -548,7 +575,7 @@ bool Gsp::handle(Thread& thread, uint32_t* c) {
     reply();
     return true;
   case 0x0008: // FlushDataCache(address, size): the CPU wrote what the GPU will read
-    if (threaded_) { // in its place among the lists: asked for here, it waited for the list the worker was running
+    if (threaded_ || deferring(engine_interp_)) { // in its place among the lists: asked for here, it waited for the list the worker was running
       Job job{};
       job.id = 0x108, job.d[0] = physical(c[1]), job.d[1] = c[2];
       { std::lock_guard<std::mutex> hold(jobs_mutex_); jobs_.push_back(job), ++pending_; }

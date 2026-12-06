@@ -7,6 +7,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#if defined(__ANDROID__)
+#include <dlfcn.h>
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
 
 namespace host {
 
@@ -275,7 +280,7 @@ void EngineInterp::restore_ram() {
 
 uint32_t EngineInterp::tick_start(bool cmdlist_mode) {
   if (!enabled()) return 1;
-  if (!work_from_set_) work_from_ = Clock::now();
+  if (!work_from_set_) work_from_ = Clock::now(), mark(1); // a game without kEngineCalc: its step starts here (CTRN_ENGINE_TIMES)
   work_from_set_ = false;
   step_from_ns_.store(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count(), std::memory_order_relaxed);
   step_busy_.store(true, std::memory_order_relaxed);
@@ -493,7 +498,11 @@ double EngineInterp::real_tick_hz() const {
 double EngineInterp::pace_hz() const {
   const double hz = target_hz();
   if (exact_ && hz > 0.0) return real_display_hz();
-  return std::max({hz, native_tick_hz_ * static_cast<double>(std::max(1u, subframes())), 60.0});
+  // Match the real host refresh / game production rate (e.g. 29.658 * 4 = 118.632 Hz on AYN Thor's 118.632 Hz
+  // panel instead of nominal 120.0 Hz, which drained the queue faster than the game produced frames every 0.73 s!).
+  const double real_prod = real_tick_hz() * static_cast<double>(std::max(1u, subframes()));
+  if (hz > 0.0 && real_prod > 0.0 && std::abs(real_prod - hz) < hz * 0.05) return real_prod;
+  return std::max({hz, real_prod, 60.0});
 }
 
 uint32_t EngineInterp::plan_tick(bool single) {
@@ -573,6 +582,7 @@ void EngineInterp::calc_replay(uint32_t cursor_addr) {
 
 void EngineInterp::subframe_begin(uint32_t sub, uint32_t count) {
   mark(3);
+  drawn_ = false;
   image_tick_ = tick_time_;
   sub_start_ = Clock::now();
   cur_sub_idx_ = sub;
@@ -581,6 +591,7 @@ void EngineInterp::subframe_begin(uint32_t sub, uint32_t count) {
   is_last_ = (sub + 1 >= count);
   alpha_ = count == tick_alphas_.size() ? tick_alphas_[sub] : is_last_ ? 1.0f : static_cast<float>(sub + 1) / static_cast<float>(count);
   light_seq_ = 0;
+  mtx34_uses_.clear();
   cmdlist_pass_idx_ = 0;
   saved_cmdlist_spans_.clear();
   saved_cmdlist_blob_.clear();
@@ -588,16 +599,26 @@ void EngineInterp::subframe_begin(uint32_t sub, uint32_t count) {
   cl_seq_.clear();
   // On sub >= 1 in pure GPU replay mode, game logic & CPU rendering are completely frozen since sub == 0!
   // CPU RenderFrame overrides (OoT3D, MM3D, etc.) can still update dynamic FCRAM textures during sub >= 1.
-  if (on_subframe_mode_) on_subframe_mode_(pure_replay_ && sub > 0);
+  set_subframe_mode(pure_replay_ && sub > 0);
   saved_vsh_.clear();
   saved_ram_.clear();
-  mtx34_uses_.clear();
   saved_lyt_.clear();
   patched_mtx34_.clear();
   patched_mtx44_.clear();
   saved_emitters_.clear();
   has_saved_ptcl_time_ = false;
   saved_light_addr_ = 0;
+
+  // CPU particles (sead::Ptcl): the game writes their commands once a step, in a buffer of their own that the image's
+  // list jumps to when it runs. This image's place between the two steps is left there until the next image's (put
+  // back after the draw, as the rest, the list read the step's own values on every image); the last image's is the
+  // step's own, as the game wrote it
+  for (const auto& p : active_ptcl_patches_) {
+    float out[6];
+    for (int k = 0; k < 6; ++k) out[k] = is_last_ ? p.curr[k] : p.prev[k] + (p.curr[k] - p.prev[k]) * alpha_;
+    memory_.write(p.cmd_addr, out, sizeof out);
+    cpu_ptcl_hits_ += !is_last_;
+  }
 
   if (!is_last_) {
     // Pre-patch single-pass Cameras in guest RAM; multi-pass cameras (e.g. World Map) are matched & patched per-pass in note_camera()!
@@ -630,14 +651,6 @@ void EngineInterp::subframe_begin(uint32_t sub, uint32_t count) {
           }
         if (ok) patch_ram(proj_addr, out, sizeof out);
       }
-    }
-
-    // Patch pre-baked CPU particles (sead::Ptcl) directly in their command buffer RAM!
-    for (const auto& p : active_ptcl_patches_) {
-      float out[6];
-      for (int k = 0; k < 6; ++k) out[k] = p.prev[k] + (p.curr[k] - p.prev[k]) * alpha_;
-      patch_ram(p.cmd_addr, out, sizeof out);
-      ++cpu_ptcl_hits_;
     }
 
     // Patch pre-baked PICA VSH uniform matrices/palettes directly inside command buffer RAM (Grezzo OoT3D / MM3D)!
@@ -706,6 +719,7 @@ void EngineInterp::subframe_begin(uint32_t sub, uint32_t count) {
 
 void EngineInterp::subframe_end() {
   mark(4);
+  drawn_ = true;
   while (!saved_vsh_.empty()) vsh_uniform_end();
   lyt_layout_end();
   if (has_saved_ptcl_time_) {
@@ -718,12 +732,60 @@ void EngineInterp::subframe_end() {
   restore_ram();
   if (is_last_) {
     in_frame_ = false;
-    if (on_subframe_mode_) on_subframe_mode_(false);
+    set_subframe_mode(false);
   }
 }
 
 void EngineInterp::subframe_present(int mode) {
   mark(5);
+#if defined(__ANDROID__)
+  // Android ADPF Performance Hint for the main game thread (running procCalc_ + procDraw_):
+  // Without this, Snapdragon EAS drops the game thread's cores to ~1.65 GHz during svcSleepThread waits,
+  // causing 34-68 ms late-frame spikes on heavy 3D levels even at ~45% CPU load.
+  {
+    using Report = int (*)(void*, int64_t);
+    static bool hint_init = false;
+    static void* hint_session = nullptr;
+    static Report hint_report = nullptr;
+    static int32_t hint_tid = 0;
+    const int32_t cur_tid = static_cast<int32_t>(gettid());
+    if (!hint_init || cur_tid != hint_tid) {
+      hint_init = true;
+      hint_tid = cur_tid;
+      setpriority(PRIO_PROCESS, 0, -8);
+      if (void* lib = dlopen("libandroid.so", RTLD_NOW)) {
+        const auto manager = reinterpret_cast<void* (*)()>(dlsym(lib, "APerformanceHint_getManager"));
+        const auto create = reinterpret_cast<void* (*)(void*, const int32_t*, size_t, int64_t)>(
+            dlsym(lib, "APerformanceHint_createSession"));
+        hint_report = reinterpret_cast<Report>(dlsym(lib, "APerformanceHint_reportActualWorkDuration"));
+        if (manager && create && hint_report) {
+          if (void* m = manager()) hint_session = create(m, &hint_tid, 1, 1500000);
+        }
+        std::fprintf(stderr, "[game-thread] performance hints: %s (tid %d)\n",
+                     hint_session ? "on" : "not there", hint_tid);
+      }
+    }
+    if (hint_session && hint_report) {
+      const auto now = Clock::now();
+      const auto from = (cur_sub_idx_ == 0u && work_from_set_) ? work_from_ : sub_start_;
+      int64_t work_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now - from).count();
+      if (work_ns < 500000) work_ns = 500000;
+      if (work_ns > 30000000) work_ns = 30000000;
+      hint_report(hint_session, work_ns);
+    }
+  }
+#endif
+  ahead_ = mode == 6;
+  waiting_list = false;
+  if (mode == 6) { // the image before the one just drawn (drawn while that one's list ran): shown as 5
+    const uint32_t before = cur_sub_idx_ ? cur_sub_idx_ - 1 : 0;
+    shown_tick_ = image_tick_;
+    ++subframes_drawn_;
+    if (on_present_) on_present_(before < tick_alphas_.size() ? tick_alphas_[before] : alpha_, false, 5);
+    if (before < 12) image_shown_[before] = std::chrono::duration<float, std::milli>(Clock::now() - tick_time_).count();
+    mark(6);
+    return;
+  }
   shown_tick_ = mode > 0 && mode != 3 ? image_tick_ : prev_image_tick_;
   ++subframes_drawn_;
   if (mode == 2) pure_replay_ = true;
@@ -745,9 +807,35 @@ void EngineInterp::subframe_present(int mode) {
   mark(is_last_ ? 0 : 6);
 }
 
+uint64_t EngineInterp::native_frame_pace() {
+  ++ticks_;
+  ++subframes_drawn_;
+  in_frame_ = false;
+  cmdlist_mode_ = false;
+  pure_replay_ = false;
+  if (on_present_) on_present_(1.0f, true, 1);
+  if (fixed_step_) return 0;
+  const double hz = target_hz_.load(std::memory_order_relaxed);
+  if (hz <= 0.0) return 0;
+  const auto period = std::chrono::nanoseconds(static_cast<int64_t>(1e9 / hz));
+  const auto now = Clock::now();
+  if (!native_pace_init_ || now - native_next_frame_ > std::chrono::milliseconds(50)) {
+    native_next_frame_ = now + period;
+    native_pace_init_ = true;
+    return 0;
+  }
+  const auto target = native_next_frame_;
+  native_next_frame_ += period;
+  if (target <= now) return 0;
+  return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(target - now).count());
+}
+
 uint64_t EngineInterp::subframe_pace(bool& skip_to_last, bool by_first_refresh) {
   skip_to_last = false;
-  if (is_last_ || fixed_step_) return 0;
+  // ahead_: the image drawn (cur_sub_idx_) is not started yet, its place in the step is what is waited for: as after
+  // the image before it in the usual order
+  const uint32_t cur_sub_idx_ = this->cur_sub_idx_ - (ahead_ && this->cur_sub_idx_ ? 1 : 0);
+  if ((is_last_ && !ahead_) || fixed_step_) return 0;
   const auto now = Clock::now();
   const double sub_dur = std::chrono::duration<double>(now - sub_start_).count();
   if (sub_dur > 0.0002 && sub_dur < 0.030) ema_sub_s_ = ema_sub_s_ * 0.75 + sub_dur * 0.25;
@@ -814,10 +902,8 @@ uint64_t EngineInterp::subframe_pace(bool& skip_to_last, bool by_first_refresh) 
                          cur_sub_idx_, elapsed_s * 1000, sub_dur * 1000, ema_sub_s_ * 1000, reserve_s * 1000, cur_count_, ends_s * 1000, by_s * 1000, 10);
     return 0;
   }
-  // Pace intermediate sub-frames evenly across the native tick period (e.g. 33.43 ms / 5 = 6.68 ms)
-  const double thz = std::max(1.0, target_hz_.load(std::memory_order_relaxed));
-  const uint32_t subs = std::max(1u, subframes_.load(std::memory_order_relaxed));
-  const double slot_s = std::min(1.0 / thz, tick_period_s_ / static_cast<double>(subs));
+  // Pace intermediate sub-frames evenly across the real tick period (e.g. 33.72 ms / 4 = 8.43 ms on AYN Thor)
+  const double slot_s = 1.0 / std::max(1.0, pace_hz());
   const auto step = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(slot_s));
   next_present_ += step;
   if (next_present_ <= now) {

@@ -43,6 +43,7 @@
 #else
 #include <csignal>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #endif
 
 namespace {
@@ -232,7 +233,12 @@ bool guard_hit(uintptr_t at) {
   // (Mario Kart 7 reuses a picture's memory: narrowed to the bytes written, its heap was wiped again on 3 courses)
   const uint32_t at_phys = host::Memory::kFcram + static_cast<uint32_t>(at - linear);
   const uint32_t page_phys = host::Memory::kFcram + (page << 12);
-  bool past = true;
+  // CTRN_GUARD_PAST=1 only (Dream Team's launcher): the page's guard is lifted with the picture still pending, and a later
+  // write into the picture's own bytes there goes unseen; the picture, written back after it, wiped the game's data
+  // (Super Mario 3D Land reuses that memory: PyramidSpikeStage, JumpFlipGeneratorStage and BattleShipRollerStage stopped
+  // on a wild pointer, 2026-12-03)
+  static const bool past_allowed = std::getenv("CTRN_GUARD_PAST") != nullptr;
+  bool past = past_allowed;
   for (const auto& [a, n] : g_guard.ranges)
     if (a < page_phys + 0x1000 && page_phys < a + n) past = past && a < page_phys && a + n <= at_phys;
   if (!past) pn_cpu_wrote(g_guard.engine, page_phys, 0x1000);
@@ -655,6 +661,7 @@ int main(int argc, char** argv) {
   std::thread engine_pacer;
   std::mutex engine_pacer_mu;
   std::condition_variable engine_pacer_cv;
+  uint64_t engine_queued = 0; // images put in the queue so far (under engine_pacer_mu)
   const auto stop_engine_pacer = [&] {
     if (engine_pacer.joinable()) {
       engine_pacer_stop.store(true, std::memory_order_relaxed);
@@ -668,6 +675,9 @@ int main(int argc, char** argv) {
     if (engine_pacer.joinable() || !window || fixed_step) return;
     engine_pacer_stop.store(false, std::memory_order_relaxed);
     engine_pacer = std::thread([&] {
+#if defined(__ANDROID__)
+      setpriority(PRIO_PROCESS, 0, -10);
+#endif
       auto next_at = std::chrono::steady_clock::now();
       while (!engine_pacer_stop.load(std::memory_order_relaxed)) {
         bool display_paced = false;
@@ -694,6 +704,12 @@ int main(int argc, char** argv) {
           }
         }
         const auto present_from = std::chrono::steady_clock::now();
+        double waited_ms = -1.0; // this image in the queue (CTRN_ENGINE_PRESENT_LOG)
+        uint64_t queued_before;
+        {
+          std::lock_guard lk(engine_pacer_mu);
+          queued_before = engine_queued;
+        }
         const int rem = pn_window_present_queued(window);
         if (std::getenv("CTRN_ENGINE_PRESENT_LOG")) {
           const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - present_from).count();
@@ -704,10 +720,22 @@ int main(int argc, char** argv) {
             std::lock_guard<std::mutex> lk(age_mu);
             made_at.clear();
           }
+          // No image at its time: awaited CTRN_PRESENT_GRACE_US (2000 by default) past it and shown as it comes, still
+          // in its refresh of the display; the clock is kept. Not there by then, its refresh is lost and it is shown
+          // at the next time. Waited for 8 ms whatever came and the clock started again from there, an image a
+          // fraction of a millisecond late lost its refresh, and the ones after it were shown at any place in theirs
+          // until the clock was back at its own (Super Mario 3D Land on the AYN Thor: a refresh lost every 0.85 s).
+          static const auto grace = std::chrono::microseconds(std::getenv("CTRN_PRESENT_GRACE_US") ? std::atoll(std::getenv("CTRN_PRESENT_GRACE_US")) : 2000);
+          const auto now = std::chrono::steady_clock::now();
+          if (next_at < now - std::chrono::milliseconds(50)) next_at = now; // none for a while (a loading): from here
           std::unique_lock lk(engine_pacer_mu);
-          engine_pacer_cv.wait_for(lk, std::chrono::milliseconds(8),
-                                   [&] { return engine_pacer_stop.load(std::memory_order_relaxed); });
-          next_at = std::chrono::steady_clock::now();
+          const bool came = engine_pacer_cv.wait_until(lk, next_at + grace, [&] {
+            return engine_queued != queued_before || engine_pacer_stop.load(std::memory_order_relaxed);
+          });
+          lk.unlock();
+          if (came) continue;
+          next_at += std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(1.0 / std::max(1.0, engine_interp.pace_hz())));
+          std::this_thread::sleep_until(next_at);
           continue;
         }
         {
@@ -716,7 +744,8 @@ int main(int argc, char** argv) {
           {
             std::lock_guard<std::mutex> lk(age_mu);
             if (!made_at.empty()) {
-              least_wait = std::min(least_wait, std::chrono::duration<double, std::milli>(present_from - made_at.front()).count());
+              waited_ms = std::chrono::duration<double, std::milli>(present_from - made_at.front()).count();
+              least_wait = std::min(least_wait, waited_ms);
               made_at.pop_front();
             }
           }
@@ -739,7 +768,13 @@ int main(int argc, char** argv) {
             std::lock_guard<std::mutex> lk(age_mu);
             if (!age_ticks.empty()) age = std::chrono::duration<double, std::milli>(at - age_ticks.front()).count(), age_ticks.pop_front();
           }
-          std::fprintf(stderr, "[engine-shown] %.2f ms, %d waiting, age %.2f ms%c", std::chrono::duration<double, std::milli>(at - shown).count(), rem, age, 10);
+          double place = -1.0; // where in the display's refresh the present was asked (ms after its start)
+          if (int64_t d_at = 0, d_lasts = 0; pn_display_refresh(&d_at, &d_lasts) && d_lasts > 0) {
+            int64_t off = (std::chrono::duration_cast<std::chrono::nanoseconds>(present_from.time_since_epoch()).count() - d_at) % d_lasts;
+            if (off < 0) off += d_lasts;
+            place = static_cast<double>(off) / 1e6;
+          }
+          std::fprintf(stderr, "[engine-shown] %.2f ms, %d waiting, age %.2f ms, in the queue %.2f ms, at %.2f ms of the refresh%c", std::chrono::duration<double, std::milli>(at - shown).count(), rem, age, waited_ms, place, 10);
           shown = at;
         }
         {
@@ -1010,19 +1045,44 @@ int main(int argc, char** argv) {
       }
     };
   };
+  // fixed step: the list the game goes to wait for is run to its end first, its interrupt out (the same run each time)
+  engine_interp.on_wait_list = [&] {
+    if (!fixed_step) return;
+    auto lock = kernel.lock();
+    gsp.drain();
+  };
   engine_interp.on_quiet_job = [&](uint32_t id, const uint32_t* d) {
     auto lock = kernel.lock();
     gsp.run_quiet(id, d);
   };
   engine_interp.set_present_callback([&](float alpha, bool is_last, int mode) {
     std::array<pn_screen, 2> screens{};
+    // CTRN_ENGINE_TIMES: of an image's showing, the wait for the kernel's lock and the window's part, every 480
+    static const bool times = std::getenv("CTRN_ENGINE_TIMES") != nullptr;
+    static double kernel_s = 0, window_s = 0;
+    static int timed = 0;
+    const auto show_from = std::chrono::steady_clock::now();
+    struct Shown {
+      std::chrono::steady_clock::time_point from, locked;
+      ~Shown() {
+        if (!times) return;
+        const auto end = std::chrono::steady_clock::now();
+        kernel_s += std::chrono::duration<double>(locked - from).count();
+        window_s += std::chrono::duration<double>(end - locked).count();
+        if (++timed < 480) return;
+        std::fprintf(stderr, "[engine-show] ms an image: the kernel's lock and the screens %.2f, the window %.2f%c", kernel_s * 1000 / timed, window_s * 1000 / timed, 10);
+        kernel_s = window_s = 0, timed = 0;
+      }
+    } shown{show_from, show_from};
     {
       auto lock = kernel.lock();
+      if (mode != 4) gsp.drain();
       gsp.apply_framebuffer_updates();
       screens = gsp.screens();
       if (engine_interp.bottom_kept()) gsp.last_bottom(screens);
       if (engine_interp.top_made()) gsp.last_top(screens);
     }
+    shown.locked = std::chrono::steady_clock::now();
     engine_presented.store(true, std::memory_order_relaxed);
     // CTRN_ENGINE_PRESENT_LOG=1: when each image of the engine mode is shown (ms since the one before) and its place
     static const bool present_log = std::getenv("CTRN_ENGINE_PRESENT_LOG") != nullptr;
@@ -1061,6 +1121,10 @@ int main(int argc, char** argv) {
         }
         pn_window_enqueue_frame(window, screens.data());
         ensure_engine_pacer();
+        {
+          std::lock_guard lk(engine_pacer_mu);
+          ++engine_queued;
+        }
         engine_pacer_cv.notify_one();
       } else {
         // CTRN_TEST_PRESENT_DELAY_US=n, a test: the hand-over n microseconds later (where in the display's refresh it falls)
@@ -1144,7 +1208,7 @@ int main(int argc, char** argv) {
         }
     }
     // F1: the settings over the game, the game paused (its threads wait for the kernel's lock, the sound too)
-    if (window && host::overlay_asked()) {
+    if (window && host::overlay_asked(input.buttons)) {
       stop_presenter();
       bool open = true;
       {
@@ -1158,13 +1222,44 @@ int main(int argc, char** argv) {
           const float slider = l.stereo ? 1.0f : 0.0f;
           memory.write_any(0x1FF81080, &slider, 4);
         };
-        host::overlay_run(settings_look, apply_in_game, [&](unsigned& buttons) {
+#if defined(__ANDROID__)
+        // the menu's picture in the bottom screen's framebuffer (stored a column at a time from the bottom, as
+        // save_screen reads it), the game's own bytes kept and put back at the end
+        std::vector<uint8_t> kept;
+        host::overlay_show = [&](const uint8_t* rgba) {
+          static const uint32_t bpp[] = {4, 3, 2, 2, 2, 2, 2, 2};
+          const pn_screen& s = screens[1];
+          const uint32_t f = s.format & 7, px = bpp[f], stride = s.stride ? s.stride : 240 * px, size = stride * 320;
+          if (!s.address) return;
+          if (kept.empty()) pn_sync_for_cpu(engine, s.address, size), pn_sync_for_cpu(engine, s.address, size);
+          uint8_t* fb = memory.physical(s.address, size);
+          if (!fb) return;
+          if (kept.empty()) kept.assign(fb, fb + size);
+          pn_cpu_wrote(engine, s.address, size); // before the write: what the GPU still owes memory there comes first
+          if (!rgba) std::memcpy(fb, kept.data(), size);
+          else
+            for (uint32_t x = 0; x < 320; ++x)
+              for (uint32_t y = 0; y < 240; ++y) {
+                const uint8_t* c = rgba + (y * 320 + x) * 4;
+                uint8_t* p = fb + x * stride + (239 - y) * px;
+                const uint16_t v = f == 2 ? uint16_t((c[0] >> 3) << 11 | (c[1] >> 2) << 5 | c[2] >> 3)
+                                 : f == 3 ? uint16_t((c[0] >> 3) << 11 | (c[1] >> 3) << 6 | (c[2] >> 3) << 1 | 1)
+                                          : uint16_t((c[0] >> 4) << 12 | (c[1] >> 4) << 8 | (c[2] >> 4) << 4 | 15);
+                if (f == 0) p[0] = 0xFF, p[1] = c[2], p[2] = c[1], p[3] = c[0];
+                else if (f == 1) p[0] = c[2], p[1] = c[1], p[2] = c[0];
+                else p[0] = uint8_t(v), p[1] = uint8_t(v >> 8);
+              }
+          pn_cpu_flushed(engine, s.address, size); // the screen's picture made from these bytes is forgotten: made again
+        };
+#endif
+        const bool stay = host::overlay_run(settings_look, apply_in_game, [&](unsigned& buttons) {
           pn_input now{};
           open = pn_window_poll(window, &now) != 0;
           buttons = now.buttons;
           if (open) pn_window_present(window, screens.data());
           return open;
         });
+        open = open && stay; // its last row on Android: the game left as when its window is closed
       }
       if (active_present_hz.load(std::memory_order_relaxed) > 0.0 && !presenter.joinable()) start_presenter();
       next = std::chrono::steady_clock::now();
@@ -1252,6 +1347,31 @@ int main(int argc, char** argv) {
               }
             std::fclose(f);
           }
+      // CTRN_TRACE=first:last:address:bytes:file: that range of guest memory appended at every frame in [first, last]
+      // (to follow one object's fields frame by frame)
+      if (const char* e = std::getenv("CTRN_TRACE")) {
+        static unsigned long long first = 0, last = 0, address = 0, bytes = 0;
+        static std::FILE* f = nullptr;
+        static bool parsed = false;
+        if (!parsed) {
+          parsed = true;
+          char path[512] = {};
+          if (std::sscanf(e, "%llu:%llu:%llx:%llx:%511[^\n]", &first, &last, &address, &bytes, path) == 5)
+            f = std::fopen(path, "wb");
+        }
+        if (f && frames >= first && frames <= last) {
+          const unsigned long long n = frames;
+          std::fwrite(&n, 8, 1, f);
+          for (unsigned long long a = address; a < address + bytes; a += 4) {
+            const uint8_t* p = memory.host(static_cast<uint32_t>(a & ~0xFFFull));
+            uint32_t w = 0;
+            if (p) std::memcpy(&w, p + (a & 0xFFF), 4);
+            std::fwrite(&w, 4, 1, f);
+          }
+          if (frames == last) std::fclose(f), f = nullptr;
+        }
+      }
+      if (fixed_step) gsp.drain(); // CTRN_TEST_GPU_THREAD_FIXED: the screens read below are whole
       gsp.vblank();
       engine_interp.note_refresh();
       services.vblank(kernel, frame_input);
@@ -1388,8 +1508,7 @@ int main(int argc, char** argv) {
       while (!kernel.stopped() && audio_at + audio_ns <= frame_at) {
         {
           auto lock = kernel.lock();
-          kernel.advance_to(audio_at + audio_ns, lock);
-        }
+          kernel.advance_to(audio_at + audio_ns, lock);        }
         audio_at += audio_ns;
         audio_block();
       }

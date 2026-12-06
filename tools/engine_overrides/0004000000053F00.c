@@ -89,6 +89,16 @@ RECOMP_OVERRIDE(0x001CEB18) {
     SVC(0x001CEB18u, 0xF0u);
     const uint32_t sub_count = ctx->r[0] ? ctx->r[0] : 1u;
 
+    /* CTRN_ENGINE_AHEAD (native 79, off by default; of use with CTRN_GPU_THREAD): an image's list runs on the host's
+     * rendering thread while the game draws the next image, as on the console (the game's own order: draw, wait for
+     * the list before, start this one). The image drawn ahead is started at its own place in the step, so each is
+     * shown no later than without. Not across steps: a step's last image is waited for and shown before the next. */
+    ctx->r[0] = 0u;
+    ctx->r[12] = 79u;
+    SVC(0x001CEB18u, 0xF0u);
+    const uint32_t ahead = ctx->r[12] ? ctx->r[0] : 0u;
+    uint32_t flying = 0u; /* the image before's list is running, not waited for yet */
+
     /* 2. Render K sub-frames (alpha = 1/K .. 1.0) using SM3DL's real procDraw_()! */
     for (uint32_t sub = 0; sub < sub_count; ++sub) {
         if (sub > 0) {
@@ -123,6 +133,38 @@ RECOMP_OVERRIDE(0x001CEB18) {
         ctx->r[12] = 53u;
         SVC(0x001CEB18u, 0xF0u);
 
+        if (flying) { /* the image before: its list done, shown, then this one's place in the step waited for */
+            flying = 0u;
+            ctx->r[0] = 1u;
+            ctx->r[12] = 79u; /* about to wait for the list */
+            SVC(0x001CEB18u, 0xF0u);
+            {
+                const uint32_t vt = mem_read32_in(FASTMEM(ctx), fw);
+                ctx->r[0] = fw;
+                if (!sm3dl_call_arm(ctx, mem_read32_in(FASTMEM(ctx), vt + 0x78u))) return; /* waitDrawDone_ */
+            }
+            ctx->r[0] = 0x00000402u;
+            if (!sm3dl_call_arm(ctx, 0x0024A6FCu)) return; /* nngxSwapbuffers(DISPLAY_BOTH) */
+            ctx->r[0] = mem_read32_in(FASTMEM(ctx), gfx_lock_ptr);
+            if (!sm3dl_call_arm(ctx, 0x0028ECACu)) return; /* unlockGfx */
+            ctx->r[0] = 6u; /* 6: as 5, the image shown being the one before the one just drawn */
+            ctx->r[12] = 54u;
+            SVC(0x001CEB18u, 0xF0u);
+            ctx->r[12] = 63u;
+            SVC(0x001CEB18u, 0xF0u);
+            const uint32_t sleep_lo = ctx->r[0], sleep_hi = ctx->r[1];
+            /* the images between given up: this one, drawn already, is started at once and the step's last comes next */
+            if (ctx->r[2] && sub + 1u < sub_count - 1u) {
+                sub = sub_count - 2u;
+            } else if (sleep_lo || sleep_hi) {
+                ctx->r[0] = sleep_lo;
+                ctx->r[1] = sleep_hi;
+                SVC(0x001CEB18u, 0x0Au);
+            }
+            ctx->r[0] = mem_read32_in(FASTMEM(ctx), gfx_lock_ptr);
+            if (!sm3dl_call_arm(ctx, 0x0028EED4u)) return; /* lockGfx */
+        }
+
         /* The image just drawn is shown, not the one before it: its list is started first, then waitDrawDone_()
          * waits for THAT list (cur flipped: 1-cur is it) and binds the display buffer it was transferred to
          * ((fb+2)%3 with fb moved on: the same), and it is swapped and presented. One image less between the
@@ -142,6 +184,17 @@ RECOMP_OVERRIDE(0x001CEB18) {
         if (!sm3dl_call_arm(ctx, 0x0028F6F0u)) return;
         const uint32_t fb = (mem_read32_in(FASTMEM(ctx), fw + 0xE0u) + 1u) % 3u;
         mem_write32_in(FASTMEM(ctx), fw + 0xE0u, fb);
+        if (ahead && !is_last) { /* its list runs while the next image is drawn */
+            flying = 1u;
+            ctx->r[0] = mem_read32_in(FASTMEM(ctx), gfx_lock_ptr);
+            if (!sm3dl_call_arm(ctx, 0x0028ECACu)) return; /* unlockGfx */
+            continue;
+        }
+        if (ahead) {
+            ctx->r[0] = 1u;
+            ctx->r[12] = 79u; /* about to wait for the list */
+            SVC(0x001CEB18u, 0xF0u);
+        }
         {
             const uint32_t vt = mem_read32_in(FASTMEM(ctx), fw);
             const uint32_t wait_draw = mem_read32_in(FASTMEM(ctx), vt + 0x78u);
@@ -152,7 +205,7 @@ RECOMP_OVERRIDE(0x001CEB18) {
         if (!sm3dl_call_arm(ctx, 0x0024A6FCu)) return; /* nngxSwapbuffers(DISPLAY_BOTH) */
         ctx->r[0] = mem_read32_in(FASTMEM(ctx), gfx_lock_ptr);
         if (!sm3dl_call_arm(ctx, 0x0028ECACu)) return; /* unlockGfx */
-        ctx->r[0] = 1u; /* this image's own place and step */
+        ctx->r[0] = 5u; /* 5: into the host's queue, shown from there at the display's own even pace (1, shown from here: a hand-over of 4 to 9 ms at times on the AYN Thor, a refresh missed) */
         ctx->r[12] = 54u;
         SVC(0x001CEB18u, 0xF0u);
 

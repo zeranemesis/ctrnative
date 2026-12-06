@@ -84,8 +84,10 @@ public:
     kEngineBottomKept = 75, // the game draws its bottom screen at a step's last image only: the last one made is shown
     kEngineStepWait = 74,   // the game is about to wait for the refresh that ends its step (EngineInterp::step_waiting)
     kEngineRows3 = 71, // kGfxRows3 for a game where it is right only while the engine mode draws (Mario Kart 7)
+    kEngineNativeFrame = 76, // true native-Hz frame present & metronomic pace (zero interpolation)
     kEngineRows3Keyed = 77, // kEngineRows3 for a matrix sent from a copy on the stack: r3 the name it is followed by
     kEngineRows3DataKeyed = 78, // the same for kGfxRows3Data (no header)
+    kEngineAhead = 79, // r0 0: does the game draw an image while the one before's list runs (CTRN_ENGINE_AHEAD)? 1: it goes to wait for that list
     kEngineQuietJob = 80, // r0: 8 words, a request of the GPU's queue (id, its 7 words), run now without its interrupts (Gsp::run_quiet)
   };
 

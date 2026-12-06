@@ -4,10 +4,13 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#endif
+#if defined(_WIN32) || defined(__ANDROID__)
 #include <algorithm>
 #include <cstring>
 #include <string>
 
+// the menu's rows: the same on Windows and Android
 namespace host {
 namespace {
 
@@ -67,6 +70,14 @@ void set(Look& l, int row, int v) {
   else if (row == 12) l.interp_mode = v;
   else l.scale = v + 1;
 }
+
+} // namespace
+} // namespace host
+#endif
+
+#if defined(_WIN32)
+namespace host {
+namespace {
 
 struct State {
   Look* look = nullptr;
@@ -197,7 +208,7 @@ HWND game_window() {
 
 } // namespace
 
-bool overlay_asked() {
+bool overlay_asked(unsigned) {
   static const HHOOK hook = SetWindowsHookExW(WH_GETMESSAGE, on_message, nullptr, GetCurrentThreadId());
   (void)hook;
   const bool asked = g_f1;
@@ -205,9 +216,9 @@ bool overlay_asked() {
   return asked;
 }
 
-void overlay_run(Look& look, const std::function<void(const Look&)>& apply, const std::function<bool(unsigned&)>& frame) {
+bool overlay_run(Look& look, const std::function<void(const Look&)>& apply, const std::function<bool(unsigned&)>& frame) {
   HWND game = game_window();
-  if (!game) return;
+  if (!game) return true;
   static const bool registered = [] {
     WNDCLASSW c{};
     c.lpfnWndProc = proc;
@@ -216,7 +227,7 @@ void overlay_run(Look& look, const std::function<void(const Look&)>& apply, cons
     c.lpszClassName = L"ctrnative_settings";
     return RegisterClassW(&c) != 0;
   }();
-  if (!registered) return;
+  if (!registered) return true;
   g = State{};
   g.look = &look, g.apply = &apply;
   auto place = [&](RECT& r) {
@@ -227,7 +238,7 @@ void overlay_run(Look& look, const std::function<void(const Look&)>& apply, cons
   place(at);
   HWND w = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW, L"ctrnative_settings", L"Réglages", WS_POPUP, at.left, at.top,
                            at.right - at.left, at.bottom - at.top, game, nullptr, GetModuleHandleW(nullptr), nullptr);
-  if (!w) return;
+  if (!w) return true;
   g_overlay = w;
   SetLayeredWindowAttributes(w, kKey, 240, LWA_COLORKEY | LWA_ALPHA);
   ShowWindow(w, SW_SHOW);
@@ -254,6 +265,7 @@ void overlay_run(Look& look, const std::function<void(const Look&)>& apply, cons
   DestroyWindow(w);
   SetForegroundWindow(game);
   g_overlay = nullptr, g_f1 = false; // the F1 that closed it does not open it again
+  return true;
 }
 
 namespace {
@@ -410,9 +422,150 @@ bool keyboard_run(const KeyboardAsk& ask, std::u16string& text, int& button, con
 } // namespace host
 
 #else
+#if defined(__ANDROID__)
+#include <SDL3/SDL.h>
+#include <android/bitmap.h>
+#include <jni.h>
+#include <vector>
+
 namespace host {
-bool overlay_asked() { return false; }
-void overlay_run(Look&, const std::function<void(const Look&)>&, const std::function<bool(unsigned&)>&) {}
+std::function<void(const uint8_t*)> overlay_show;
+namespace {
+
+// the menu as a picture of the bottom screen (320x240, bytes R G B A), drawn by the system's own text and boxes (a
+// Paint on a Canvas over a Bitmap, through JNI, as the games' menu draws its texts); the row past the last leaves the game
+void paint(const Look& look, int selected, std::vector<uint8_t>& out) {
+  JNIEnv* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
+  if (!env || env->PushLocalFrame(512) != 0) return;
+  const jclass paint_class = env->FindClass("android/graphics/Paint");
+  const jobject paint = env->NewObject(paint_class, env->GetMethodID(paint_class, "<init>", "(I)V"), jint(1)); // ANTI_ALIAS_FLAG
+  const jclass config_class = env->FindClass("android/graphics/Bitmap$Config");
+  const jobject config = env->GetStaticObjectField(config_class, env->GetStaticFieldID(config_class, "ARGB_8888", "Landroid/graphics/Bitmap$Config;"));
+  const jclass bitmap_class = env->FindClass("android/graphics/Bitmap");
+  const jobject bitmap = env->CallStaticObjectMethod(bitmap_class, env->GetStaticMethodID(bitmap_class, "createBitmap", "(IILandroid/graphics/Bitmap$Config;)Landroid/graphics/Bitmap;"), jint(320), jint(240), config);
+  const jclass canvas_class = env->FindClass("android/graphics/Canvas");
+  const jobject canvas = bitmap ? env->NewObject(canvas_class, env->GetMethodID(canvas_class, "<init>", "(Landroid/graphics/Bitmap;)V"), bitmap) : nullptr;
+  if (paint && canvas) {
+    const jmethodID set_color = env->GetMethodID(paint_class, "setColor", "(I)V");
+    const jmethodID set_size = env->GetMethodID(paint_class, "setTextSize", "(F)V");
+    const jmethodID set_bold = env->GetMethodID(paint_class, "setFakeBoldText", "(Z)V");
+    const jmethodID measure = env->GetMethodID(paint_class, "measureText", "(Ljava/lang/String;)F");
+    const jmethodID fit = env->GetMethodID(paint_class, "breakText", "(Ljava/lang/String;ZF[F)I");
+    const jmethodID draw_rect = env->GetMethodID(canvas_class, "drawRect", "(FFFFLandroid/graphics/Paint;)V");
+    const jmethodID draw_text = env->GetMethodID(canvas_class, "drawText", "(Ljava/lang/String;FFLandroid/graphics/Paint;)V");
+    const auto box = [&](int x, int y, int w, int h, uint32_t rgb) {
+      env->CallVoidMethod(paint, set_color, jint(0xFF000000u | rgb));
+      env->CallVoidMethod(canvas, draw_rect, jfloat(x), jfloat(y), jfloat(x + w), jfloat(y + h), paint);
+    };
+    const auto text = [&](const std::u16string& s) { return env->NewString(reinterpret_cast<const jchar*>(s.data()), jsize(s.size())); };
+    // a line at (x, baseline): from x, or centred on it
+    const auto say = [&](const std::wstring& w, float size, bool bold, uint32_t rgb, float x, float y, bool centred) {
+      const jstring j = text(std::u16string(w.begin(), w.end()));
+      env->CallVoidMethod(paint, set_size, jfloat(size));
+      env->CallVoidMethod(paint, set_bold, jboolean(bold));
+      env->CallVoidMethod(paint, set_color, jint(0xFF000000u | rgb));
+      if (centred) x -= env->CallFloatMethod(paint, measure, j) / 2;
+      env->CallVoidMethod(canvas, draw_text, j, jfloat(x), jfloat(y), paint);
+      env->DeleteLocalRef(j);
+    };
+    box(0, 0, 320, 240, 0x1D2228);
+    say(L"Réglages  ·  jeu en pause", 13, true, 0xF0F3F6, 8, 14, false);
+    const float top = 20, row = 12.5f;
+    for (int i = 0; i <= kCount; ++i) {
+      const int y = int(top + i * row);
+      const bool on = i == selected;
+      if (on) box(4, y, 312, int(row) - 1, 0x1E88E5);
+      if (i == kCount) {
+        say(L"Retour au choix des jeux", 10, on, 0xE6EAEE, 8, y + 9.5f, false);
+        break;
+      }
+      const int v = get(look, i);
+      say(kRows[i].label, 10, on, 0xE6EAEE, 8, y + 9.5f, false);
+      say((on ? L"‹  " : L"") + std::wstring(kRows[i].values[v]) + (on ? L"  ›" : L""), 10, on,
+          v ? (on ? 0xFFFFFF : 0x6EB4F5) : 0xAAB4BE, 240, y + 9.5f, true);
+    }
+    // what the row does: wrapped at spaces to the screen's width
+    const std::wstring about_w = selected < kCount ? kRows[selected].about : L"Arrête le jeu et revient à la liste des jeux. La partie non sauvegardée est perdue.";
+    env->CallVoidMethod(paint, set_size, jfloat(9));
+    env->CallVoidMethod(paint, set_bold, jboolean(false));
+    std::u16string rest(about_w.begin(), about_w.end());
+    for (float y = top + (kCount + 1) * row + 11; !rest.empty() && y < 226; y += 10.5f) {
+      const jstring j = text(rest);
+      size_t n = size_t(std::max(1, int(env->CallIntMethod(paint, fit, j, jboolean(true), jfloat(304), nullptr))));
+      env->DeleteLocalRef(j);
+      if (n < rest.size())
+        if (const size_t space = rest.rfind(u' ', n); space != std::u16string::npos && space > 0) n = space;
+      const std::u16string line = rest.substr(0, n);
+      say(std::wstring(line.begin(), line.end()), 9, false, 0xC8CFD6, 8, y, false);
+      rest.erase(0, std::min(rest.size(), n + (n < rest.size() && rest[n] == u' ')));
+    }
+    say(L"↑ ↓ choisir    ← → / A changer    B / Start reprendre", 9, false, 0x8C96A0, 160, 235, true);
+    AndroidBitmapInfo info{};
+    void* bits = nullptr;
+    if (AndroidBitmap_getInfo(env, bitmap, &info) == 0 && AndroidBitmap_lockPixels(env, bitmap, &bits) == 0) {
+      out.resize(320 * 240 * 4);
+      for (int y = 0; y < 240; ++y) std::memcpy(&out[size_t(y) * 320 * 4], static_cast<const uint8_t*>(bits) + size_t(y) * info.stride, 320 * 4);
+      AndroidBitmap_unlockPixels(env, bitmap);
+    }
+  }
+  if (env->ExceptionCheck()) env->ExceptionClear();
+  env->PopLocalFrame(nullptr);
+}
+
+} // namespace
+
+// Start and Select held together, as they come to be: the menu (no F1 on a handheld)
+bool overlay_asked(unsigned buttons) {
+  static bool held = true; // not at the first call: nothing read yet
+  const bool both = (buttons & 0xC) == 0xC; // PN_SELECT | PN_START
+  const bool asked = both && !held;
+  held = both;
+  return asked;
+}
+
+bool overlay_run(Look& look, const std::function<void(const Look&)>& apply, const std::function<bool(unsigned&)>& frame) {
+  if (!overlay_show) return true;
+  int selected = 0;
+  bool leave = false, redraw = true;
+  unsigned before = ~0u; // buttons held when the menu opened do nothing until let go
+  std::vector<uint8_t> picture;
+  for (;;) {
+    if (redraw) {
+      paint(look, selected, picture);
+      if (picture.empty()) return true; // no text from the system: no menu
+      overlay_show(picture.data());
+      redraw = false;
+    }
+    unsigned buttons = 0;
+    if (!frame(buttons)) return true; // the game's window closed: the caller's own business
+    // the console's buttons as picanative reads them (A 0, B 1, Start 3, right 4, left 5, up 6, down 7)
+    const unsigned now = buttons & ~before;
+    before = buttons;
+    const auto change = [&](int step) {
+      const int n = kRows[selected].count;
+      set(look, selected, (get(look, selected) + step + n) % n);
+      apply(look);
+    };
+    if (now & (1u << 6)) selected = (selected + kCount) % (kCount + 1);
+    if (now & (1u << 7)) selected = (selected + 1) % (kCount + 1);
+    if (selected == kCount && now & 1u) leave = true;
+    else if (selected < kCount && now & (1u << 5)) change(-1);
+    else if (selected < kCount && now & (1u << 4 | 1u << 0)) change(1);
+    if (leave || now & (1u << 1 | 1u << 3)) break;
+    redraw = now != 0;
+    SDL_Delay(15);
+  }
+  overlay_show(nullptr);
+  return !leave;
+}
+} // namespace host
+#else
+namespace host {
+bool overlay_asked(unsigned) { return false; }
+bool overlay_run(Look&, const std::function<void(const Look&)>&, const std::function<bool(unsigned&)>&) { return true; }
+} // namespace host
+#endif
+namespace host {
 // shortcut: no keyboard shown on Android yet (the game gets its text back at once), until a touch keyboard is drawn
 bool keyboard_available() { return false; }
 bool keyboard_run(const KeyboardAsk& ask, std::u16string& text, int& button, const std::function<bool(unsigned&)>&) {

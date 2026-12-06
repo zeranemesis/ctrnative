@@ -798,8 +798,25 @@ bool GfxNatives::call(Thread& thread, uint32_t which) {
       engine_interp_->mark_used_by_game();
       if (engine_interp_->enabled()) {
         thread.ctx.r[0] = 1;
+        thread.ctx.r[1] = static_cast<uint32_t>(std::lround(engine_interp_->target_hz()));
         done = true;
       }
+    }
+    break;
+  case kEngineNativeFrame:
+    if (engine_interp_) {
+      const uint64_t sleep_ns = engine_interp_->native_frame_pace();
+      thread.ctx.r[0] = static_cast<uint32_t>(sleep_ns & 0xFFFFFFFFull);
+      thread.ctx.r[1] = static_cast<uint32_t>(sleep_ns >> 32);
+      done = true;
+    }
+    break;
+  case kEngineAhead:
+    if (engine_interp_ && engine_interp_->draw_ahead()) {
+      if (r[0]) engine_interp_->waiting_list = true;
+      if (r[0] && engine_interp_->on_wait_list) engine_interp_->on_wait_list();
+      thread.ctx.r[0] = 1;
+      done = true;
     }
     break;
   case kEngineQuietJob:
@@ -835,7 +852,9 @@ bool GfxNatives::call(Thread& thread, uint32_t which) {
       std::memcpy(&abits, &a, 4);
       thread.ctx.r[0] = abits;
       thread.ctx.r[1] = engine_interp_->is_last() ? 1u : 0u;
-      kernel_.set_time_still(engine_interp_->is_last() ? nullptr : &thread); // an image added between two steps: until its present (54)
+      // drawn ahead in fixed step: the image before, one added between two steps, is still to be waited for and shown (54, 6)
+      if (!(engine_interp_->is_last() && r[0] > 0 && engine_interp_->draw_ahead() && engine_interp_->fixed_step()))
+        kernel_.set_time_still(engine_interp_->is_last() ? nullptr : &thread); // an image added between two steps: until its present (54)
       done = true;
     }
     break;
@@ -853,8 +872,9 @@ bool GfxNatives::call(Thread& thread, uint32_t which) {
       // 7: as 2, the image shown being the top screen's picture the last transfer made (EngineInterp::top_made)
       if (r[0] == 7u) engine_interp_->set_top_made();
       const int mode = r[0] == 7u ? 2 : (r[0] >= 1u && r[0] <= 5u) ? static_cast<int>(r[0]) : 0;
-      engine_interp_->subframe_present(mode);
-      kernel_.set_time_still(nullptr);
+      engine_interp_->subframe_present(r[0] == 6u ? 6 : mode);
+      // 6 in fixed step: the image drawn ahead is still one added between two steps until its own present
+      kernel_.set_time_still(r[0] == 6u && engine_interp_->fixed_step() && !engine_interp_->is_last() ? &thread : nullptr);
       done = true;
     }
     break;

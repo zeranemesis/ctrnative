@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <unordered_map>
 #include <unordered_set>
@@ -130,10 +131,28 @@ public:
   // Called by host main.cpp to present the newly rendered framebuffer immediately after each sub-frame.
   // mode: 0 = double-buffered, 1 = immediate Mailbox, 2 = queued metronomic GPU pacing ring.
   void set_present_callback(std::function<void(float alpha, bool is_last, int mode)> cb) { on_present_ = std::move(cb); }
-  std::function<void(uint32_t, const uint32_t*)> on_quiet_job; // native 80: Gsp::run_quiet
   // Called by host main.cpp to toggle picanative's static-texture fast path during intermediate sub-frames.
   void set_subframe_mode_callback(std::function<void(bool active)> cb) { on_subframe_mode_ = std::move(cb); }
+  // only on a change: the call waits for the renderer, which may be running the list before
+  void set_subframe_mode(bool on) {
+    if (on != subframe_mode_ && on_subframe_mode_) on_subframe_mode_(subframe_mode_ = on);
+  }
+  bool subframe_mode_ = false;
   void set_fixed_step(bool fixed) { fixed_step_ = fixed; }
+  bool fixed_step() const { return fixed_step_; }
+  // CTRN_ENGINE_AHEAD=1 (Super Mario 3D Land's override asks, native 79): the game draws an image while the one
+  // before's list runs on Gsp's worker. The list sent last is then left alone by what this mode patches in memory
+  // around a draw (the particles' places, found in past lists): the worker may be reading it.
+  bool draw_ahead() const {
+    static const bool on = std::getenv("CTRN_ENGINE_AHEAD") != nullptr;
+    return on && enabled();
+  }
+  std::function<void()> on_wait_list; // the game goes to wait for that list (fixed step: it is run to its end first)
+  std::function<void(uint32_t, const uint32_t*)> on_quiet_job; // native 80: Gsp::run_quiet
+  bool waiting_list = false;          // from then to the image's present
+  // an image that is not its step's last is drawn and the game has not said it waits for it: its list is sent in
+  // that time and runs while the next image is drawn (CTRN_TEST_GPU_DEFER keeps it until the wait)
+  bool list_flying() const { return draw_ahead() && in_frame_ && !is_last_ && drawn_ && !waiting_list; }
 
   // Called right after procCalc_() completes a logic tick. Returns number of sub-frames to render for this tick.
   uint32_t tick_start(bool cmdlist_mode = false);
@@ -166,6 +185,10 @@ public:
   // the next 144 Hz slot without double-counting GPU render time, and sets skip_to_last if budget is nearly spent.
   // by_first_refresh: the game's own image must be drawn before the step's first refresh (native 63, r0 'RF1')
   uint64_t subframe_pace(bool& skip_to_last, bool by_first_refresh = false);
+
+  // True native-Hz frame pacing (ZERO interpolation): presents the freshly drawn native frame immediately
+  // and returns exact metronomic sleep_ns to hit target_hz_.
+  uint64_t native_frame_pace();
 
   // Camera registration from nw::gfx setCamera(ctx, camera, force).
   void note_camera(uint32_t camera_ptr);
@@ -246,6 +269,8 @@ private:
   std::atomic<bool> used_by_game_{false};
   std::atomic<bool> reset_requested_{false};
   bool fixed_step_ = false;
+  bool ahead_ = false; // the image shown last was the one before the one drawn (present 6)
+  bool drawn_ = false; // between an image's draw (subframe_end) and the next one's
   bool in_frame_ = false;
   bool is_last_ = true;
   // exact_ (asked by the game's override, Mario Kart 7): the images of a step are one per refresh of the display
@@ -547,7 +572,7 @@ private:
   std::unordered_map<uint32_t, LytPaneState> prev_lyt_, curr_lyt_;
   std::vector<SavedBytes> saved_lyt_;
 
-  // CPU particles (sead::Ptcl) state across 30 Hz ticks and per-tick pre-baked command buffer patches
+  // CPU particles (sead::Ptcl) state across 30 Hz ticks
   std::unordered_map<uint32_t, CpuPtclState> prev_cpu_ptcl_, building_cpu_ptcl_;
   std::vector<CpuPtclPatch> active_ptcl_patches_, building_ptcl_patches_;
   std::vector<PendingCpuPtclCall> pending_cpu_ptcl_;
@@ -566,6 +591,8 @@ private:
   std::unordered_map<uint32_t, uint64_t> stack_callers_;
   std::function<void(float, bool, int)> on_present_;
   std::function<void(bool)> on_subframe_mode_;
+  Clock::time_point native_next_frame_{};
+  bool native_pace_init_ = false;
 };
 
 } // namespace host

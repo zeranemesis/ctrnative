@@ -64,6 +64,7 @@ public:
   // what the window shows (with the kernel's lock)
   std::array<pn_screen, 2> screens() const;
   void apply_framebuffer_updates();
+  void drain(); // with the kernel's lock: every request waiting is done and its interrupts are out
   // with the kernel's lock: a request of the queue (id, its 7 words) run now, none of its interrupts given to the game: an
   // image added between two steps, which the console never drew (native 80). id 0x100: the memory at d[0] (d[1] bytes)
   // kept aside, 0x101: put back, for what the added images draw over and the game's own run still reads
@@ -94,7 +95,6 @@ private:
   void execute(const Job& job);  // a request's work and its interrupts (post)
   void post(Interrupt id);       // at once, or kept for the kernel's lock when on the worker
   void work();                   // the worker
-  void drain();                  // with the kernel's lock: every request waiting is done and its interrupts are out
   void deliver();                // with the kernel's lock: the interrupts the worker kept
   bool threaded_ = false;
   std::thread worker_;
