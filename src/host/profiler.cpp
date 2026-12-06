@@ -44,7 +44,19 @@ struct State {
   std::unordered_map<uint64_t, uint64_t> native;
   std::map<std::string, uint64_t> by_role;
   uint64_t samples = 0;
+  // the last samples, in order, for spike(): when, which thread, where
+  struct Recent {
+    double ms;
+    size_t thread;
+    uint64_t rip;
+  };
+  std::vector<Recent> recent = std::vector<Recent>(1 << 14);
+  size_t recent_next = 0;
 };
+
+double now_ms() {
+  return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 State& state() {
   static State s;
@@ -85,7 +97,9 @@ void sampler() {
         ResumeThread(s.threads[i].thread);
         if (got) taken.emplace_back(context.Rip, i);
       }
+      const double at = now_ms();
       for (const auto& [rip, i] : taken) {
+        s.recent[s.recent_next++ % s.recent.size()] = {at, i, rip};
         ++s.samples;
         ++s.by_role[s.threads[i].role];
         // shortcut: the module's table of functions is read while ldr:ro may add one; a rare wrong name at worst
@@ -219,11 +233,49 @@ void report() {
   std::fflush(stdout);
 }
 
+void spike(double seconds) {
+  if (!on()) return;
+  State& s = state();
+  std::vector<State::Recent> taken;
+  std::vector<std::string> roles;
+  {
+    std::lock_guard lock(s.mutex);
+    const double from = now_ms() - seconds * 1000;
+    const size_t n = std::min(s.recent_next, s.recent.size());
+    for (size_t k = 0; k < n; ++k) {
+      const auto& r = s.recent[(s.recent_next - 1 - k) % s.recent.size()];
+      if (r.ms < from) break;
+      taken.push_back(r);
+    }
+    for (const auto& e : s.threads) roles.push_back(e.role);
+  }
+  // by thread, the places with the most samples (named outside the lock: the game's own, or a native function)
+  std::map<std::pair<std::string, std::string>, unsigned> count;
+  for (const auto& r : taken) {
+    std::string name;
+    const uint32_t g = s.game && module_of(r.rip) == s.game ? s.module->guest_function(reinterpret_cast<const void*>(r.rip)) : 0;
+    if (g) {
+      char b[32];
+      std::snprintf(b, sizeof b, "game %08x", g);
+      name = b;
+    } else name = name_of(r.rip).name;
+    ++count[{roles[r.thread], name}];
+  }
+  std::vector<std::pair<unsigned, std::pair<std::string, std::string>>> order;
+  for (const auto& [k, n] : count) order.emplace_back(n, k);
+  std::sort(order.rbegin(), order.rend());
+  std::fprintf(stderr, "[profile-spike] last %.0f ms, %zu samples:", seconds * 1000, taken.size());
+  for (size_t i = 0; i < order.size() && i < 8; ++i)
+    std::fprintf(stderr, " | %s %u %s", order[i].second.first.c_str(), order[i].first, order[i].second.second.c_str());
+  std::fprintf(stderr, "%c", 10);
+}
+
 #else
 bool on() { return false; }
 void enroll(const char*) {}
 void start(const Module&) {}
 void report() {}
+void spike(double) {}
 #endif
 
 } // namespace host::profiler

@@ -4,17 +4,20 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#endif
+#if defined(_WIN32) || defined(__ANDROID__)
 #include <algorithm>
 #include <cstring>
 #include <string>
 
+// the menu's rows: the same on Windows and Android
 namespace host {
 namespace {
 
 struct Row {
   const wchar_t* label;
   int count;
-  const wchar_t* values[5];
+  const wchar_t* values[8];
   const wchar_t* about;
 };
 const Row kRows[] = {
@@ -30,16 +33,29 @@ const Row kRows[] = {
    L"Moins de scintillement des textures au loin. Appliqué à la reprise : les textures sont rechargées."},
   {L"3D", 3, {L"Désactivé", L"Anaglyphe", L"Côte à côte"},
    L"L'écran du haut en relief, quand le jeu dessine les deux yeux : lunettes rouge et cyan, ou télévision 3D."},
-  {L"Échelle de rendu", 4, {L"1×", L"2×", L"3×", L"4×"},
+  {L"Échelle de rendu", 8, {L"1×", L"2×", L"3×", L"4×", L"5×", L"6×", L"7×", L"8×"},
    L"La résolution interne du rendu (1× : les pixels de la console). Appliquée à la reprise, après un court rechargement."},
+  {L"Agrandir les textures", 3, {L"Désactivé", L"2×", L"4×"},
+   L"Textures et interface agrandies en suivant leurs contours au lieu d'être étirées. Appliqué à la reprise."},
+  {L"Suréchantillonnage", 2, {L"Désactivé", L"2×"},
+   L"Le rendu fait deux fois plus fin puis réduit : bords des objets 3D lissés. Coûteux pour la carte graphique."},
+  {L"Fréquence (FPS)", 5, {L"Original", L"60 FPS", L"90 FPS", L"120 FPS", L"144 FPS"},
+   L"Cadence d'affichage : Original (30/60 Hz natif du jeu) ou rendu fluide à 60, 90, 120 ou 144 FPS."},
+  {L"Fluidité (haut FPS)", 3, {L"Fluide (SLERP)", L"Équilibré", L"Faible latence"},
+   L"Mode des images intermédiaires (jeux sans profil moteur) : Fluide, Équilibré demi-latence, ou Faible latence."},
 };
 constexpr int kCount = sizeof kRows / sizeof kRows[0];
 constexpr int kAniso[5] = {0, 2, 4, 8, 16};
+constexpr int kFps[5] = {0, 60, 90, 120, 144};
 
 int get(const Look& l, int row) {
   if (row == 0) return l.filter;
   if (row <= 4) return l.effects >> (row - 1) & 1; // PN_EFFECT_FXAA, SHARPEN, LCD_COLORS, SCANLINES: bits 0-3
   if (row == 5) return int(std::find(kAniso, kAniso + 5, l.anisotropy) - kAniso) % 5;
+  if (row == 9) return l.upscale >= 4 ? 2 : l.upscale >= 2 ? 1 : 0;
+  if (row == 10) return l.ssaa - 1;
+  if (row == 11) return l.target_fps >= 135 ? 4 : l.target_fps >= 105 ? 3 : l.target_fps >= 75 ? 2 : l.target_fps >= 45 ? 1 : 0;
+  if (row == 12) return std::clamp(l.interp_mode, 0, 2);
   return row == 6 ? l.mipmaps : row == 7 ? l.stereo : l.scale - 1;
 }
 void set(Look& l, int row, int v) {
@@ -48,8 +64,20 @@ void set(Look& l, int row, int v) {
   else if (row == 5) l.anisotropy = kAniso[v];
   else if (row == 6) l.mipmaps = v;
   else if (row == 7) l.stereo = v;
+  else if (row == 9) l.upscale = v == 2 ? 4 : v + 1;
+  else if (row == 10) l.ssaa = v + 1;
+  else if (row == 11) l.target_fps = kFps[std::clamp(v, 0, 4)];
+  else if (row == 12) l.interp_mode = v;
   else l.scale = v + 1;
 }
+
+} // namespace
+} // namespace host
+#endif
+
+#if defined(_WIN32)
+namespace host {
+namespace {
 
 struct State {
   Look* look = nullptr;
@@ -87,7 +115,7 @@ void paint(HWND w, HDC out) {
   DeleteObject(key);
   // the panel over the bottom half (the console's bottom screen, in the default layout): the top screen stays seen
   const float u = std::min(cw / 400.0f, ch / 480.0f);
-  const int px = int(cw / 2 - 170 * u), pw = int(340 * u), py = int(ch / 2 + 4 * u), ph = int(232 * u);
+  const int px = int(cw / 2 - 170 * u), pw = int(340 * u), py = int(ch / 2 + 2 * u), ph = int(236 * u);
   auto box = [&](int x, int y, int bw, int bh, COLORREF c) {
     RECT b{x, y, x + bw, y + bh};
     HBRUSH brush = CreateSolidBrush(c);
@@ -100,7 +128,7 @@ void paint(HWND w, HDC out) {
     return CreateFontW(-int(size * u + 0.5f), 0, 0, 0, bold ? FW_SEMIBOLD : FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
                        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Segoe UI");
   };
-  HFONT title = font(14, true), normal = font(11.5f, false), bold = font(11.5f, true), small = font(10, false);
+  HFONT title = font(14, true), normal = font(11, false), bold = font(11, true), small = font(10, false);
   auto say = [&](HFONT f, COLORREF c, int x, int y, int x2, int y2, const std::wstring& s, UINT flags) {
     SelectObject(dc, f);
     SetTextColor(dc, c);
@@ -108,9 +136,9 @@ void paint(HWND w, HDC out) {
     DrawTextW(dc, s.c_str(), -1, &t, flags | DT_NOPREFIX);
   };
   const int m = int(10 * u);
-  say(title, RGB(240, 243, 246), px + m, py + int(6 * u), px + pw - m, py + int(26 * u), L"Réglages  ·  jeu en pause",
+  say(title, RGB(240, 243, 246), px + m, py + int(4 * u), px + pw - m, py + int(22 * u), L"Réglages  ·  jeu en pause",
       DT_SINGLELINE | DT_VCENTER);
-  g.row_top = py + 30 * u, g.row_h = 17 * u;
+  g.row_top = py + 23 * u, g.row_h = 12.6f * u;
   for (int i = 0; i < kCount; ++i) {
     const int y = int(g.row_top + i * g.row_h), h = int(g.row_h) - 1;
     const bool on = i == g.selected;
@@ -121,7 +149,7 @@ void paint(HWND w, HDC out) {
         px + pw - m, y + h, (on ? L"‹  " : L"") + std::wstring(kRows[i].values[v]) + (on ? L"  ›" : L""),
         DT_SINGLELINE | DT_VCENTER | DT_CENTER);
   }
-  const int about_y = int(g.row_top + kCount * g.row_h + 5 * u);
+  const int about_y = int(g.row_top + kCount * g.row_h + 4 * u);
   say(small, RGB(200, 207, 214), px + m, about_y, px + pw - m, py + ph - int(18 * u), kRows[g.selected].about, DT_WORDBREAK);
   say(small, RGB(140, 150, 160), px + m, py + ph - int(17 * u), px + pw - m, py + ph - int(3 * u),
       L"↑ ↓ choisir    ← → / Entrée changer    F1 / Échap reprendre", DT_SINGLELINE | DT_CENTER | DT_VCENTER);
@@ -180,7 +208,7 @@ HWND game_window() {
 
 } // namespace
 
-bool overlay_asked() {
+bool overlay_asked(unsigned) {
   static const HHOOK hook = SetWindowsHookExW(WH_GETMESSAGE, on_message, nullptr, GetCurrentThreadId());
   (void)hook;
   const bool asked = g_f1;
@@ -188,9 +216,9 @@ bool overlay_asked() {
   return asked;
 }
 
-void overlay_run(Look& look, const std::function<void(const Look&)>& apply, const std::function<bool(unsigned&)>& frame) {
+bool overlay_run(Look& look, const std::function<void(const Look&)>& apply, const std::function<bool(unsigned&)>& frame) {
   HWND game = game_window();
-  if (!game) return;
+  if (!game) return true;
   static const bool registered = [] {
     WNDCLASSW c{};
     c.lpfnWndProc = proc;
@@ -199,7 +227,7 @@ void overlay_run(Look& look, const std::function<void(const Look&)>& apply, cons
     c.lpszClassName = L"ctrnative_settings";
     return RegisterClassW(&c) != 0;
   }();
-  if (!registered) return;
+  if (!registered) return true;
   g = State{};
   g.look = &look, g.apply = &apply;
   auto place = [&](RECT& r) {
@@ -210,7 +238,7 @@ void overlay_run(Look& look, const std::function<void(const Look&)>& apply, cons
   place(at);
   HWND w = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW, L"ctrnative_settings", L"Réglages", WS_POPUP, at.left, at.top,
                            at.right - at.left, at.bottom - at.top, game, nullptr, GetModuleHandleW(nullptr), nullptr);
-  if (!w) return;
+  if (!w) return true;
   g_overlay = w;
   SetLayeredWindowAttributes(w, kKey, 240, LWA_COLORKEY | LWA_ALPHA);
   ShowWindow(w, SW_SHOW);
@@ -237,13 +265,312 @@ void overlay_run(Look& look, const std::function<void(const Look&)>& apply, cons
   DestroyWindow(w);
   SetForegroundWindow(game);
   g_overlay = nullptr, g_f1 = false; // the F1 that closed it does not open it again
+  return true;
+}
+
+namespace {
+// the software keyboard: a panel over the bottom screen, the game paused, an edit box typed on the PC's keyboard
+struct Keyboard {
+  const KeyboardAsk* ask = nullptr;
+  HWND edit = nullptr;
+  int pressed = -1;
+  WNDPROC edit_proc = nullptr;
+  HFONT font = nullptr, title = nullptr;
+} kb;
+
+std::u16string edit_text() {
+  std::wstring s(size_t(GetWindowTextLengthW(kb.edit)) + 1, L'\0');
+  s.resize(size_t(GetWindowTextW(kb.edit, s.data(), int(s.size()))));
+  return std::u16string(s.begin(), s.end());
+}
+// what the right button accepts (SwkbdValidInput); the others take anything
+bool accepted(const std::u16string& t) {
+  const bool blank = std::all_of(t.begin(), t.end(), [](char16_t c) { return c == u' ' || c == 0x3000 || c == u'\n'; });
+  switch (kb.ask->valid) {
+  case 1: return !t.empty();
+  case 2: return !t.empty() && !blank;
+  case 3: return t.empty() || !blank;
+  case 4: return kb.ask->max_length == 0 || t.size() == kb.ask->max_length;
+  default: return true;
+  }
+}
+// shortcut: the check is on the right button only (the console's is per button, button_submits_text): the games
+// seen give it to the confirm button
+void press(int i) {
+  if (i == int(kb.ask->labels.size()) - 1 && !accepted(edit_text())) return MessageBeep(MB_ICONWARNING), void();
+  kb.pressed = i;
+}
+
+LRESULT CALLBACK keyboard_edit(HWND w, UINT message, WPARAM wp, LPARAM lp) {
+  const int last = int(kb.ask->labels.size()) - 1;
+  // Enter confirms; Shift+Enter makes a new line where several are allowed (Zelda A Link Between Worlds asks for
+  // that on a name, its flag at 0x113 set)
+  const bool new_line = kb.ask->multiline && GetKeyState(VK_SHIFT) < 0;
+  if (message == WM_KEYDOWN && wp == VK_RETURN && !new_line) return press(last), 0;
+  if (message == WM_KEYDOWN && wp == VK_ESCAPE && last > 0) return press(0), 0;
+  if (message == WM_CHAR && ((wp == L'\r' && !new_line) || wp == 27)) return 0; // no beep
+  return CallWindowProcW(kb.edit_proc, w, message, wp, lp);
+}
+
+LRESULT CALLBACK keyboard_proc(HWND w, UINT message, WPARAM wp, LPARAM lp) {
+  switch (message) {
+  case WM_COMMAND:
+    if (LOWORD(wp) >= 100 && LOWORD(wp) < 103 && HIWORD(wp) == BN_CLICKED) press(LOWORD(wp) - 100), SetFocus(kb.edit);
+    return 0;
+  case WM_CTLCOLOREDIT:
+    SetTextColor(HDC(wp), RGB(20, 20, 20)), SetBkColor(HDC(wp), RGB(250, 250, 250));
+    return LRESULT(GetStockObject(WHITE_BRUSH));
+  case WM_ERASEBKGND: return 1;
+  case WM_PAINT: {
+    PAINTSTRUCT ps;
+    HDC dc = BeginPaint(w, &ps);
+    RECT r;
+    GetClientRect(w, &r);
+    HBRUSH back = CreateSolidBrush(RGB(29, 34, 40));
+    FillRect(dc, &r, back);
+    DeleteObject(back);
+    SetBkMode(dc, TRANSPARENT);
+    SelectObject(dc, kb.title);
+    SetTextColor(dc, RGB(240, 243, 246));
+    const std::u16string& hint = kb.ask->hint;
+    std::wstring head = hint.empty() ? L"Clavier" : std::wstring(hint.begin(), hint.end());
+    if (kb.ask->max_length) head += L"   (" + std::to_wstring(kb.ask->max_length) + L" caractères au plus)";
+    RECT t{12, 6, r.right - 12, 30};
+    DrawTextW(dc, head.c_str(), -1, &t, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+    EndPaint(w, &ps);
+    return 0;
+  }
+  }
+  return DefWindowProcW(w, message, wp, lp);
+}
+} // namespace
+
+bool keyboard_available() { return game_window() != nullptr; }
+
+bool keyboard_run(const KeyboardAsk& ask, std::u16string& text, int& button, const std::function<bool(unsigned&)>& frame) {
+  text = ask.text, button = int(ask.labels.size()) - 1;
+  HWND game = game_window();
+  static const bool registered = [] {
+    WNDCLASSW c{};
+    c.lpfnWndProc = keyboard_proc;
+    c.hInstance = GetModuleHandleW(nullptr);
+    c.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)) /* IDC_ARROW */;
+    c.lpszClassName = L"ctrnative_keyboard";
+    return RegisterClassW(&c) != 0;
+  }();
+  if (!game || !registered || ask.labels.empty()) return true;
+  kb = Keyboard{};
+  kb.ask = &ask;
+  // over the bottom screen of the default layout, as the console shows its keyboard there
+  RECT at;
+  GetClientRect(game, &at);
+  MapWindowPoints(game, nullptr, reinterpret_cast<POINT*>(&at), 2);
+  const float u = std::max(1.0f, std::min((at.right - at.left) / 400.0f, (at.bottom - at.top) / 480.0f) * 0.75f);
+  const int w = int(300 * u), line = int(18 * u), edit_h = ask.multiline ? line * 4 : line, button_h = int(20 * u);
+  const int h = 34 + edit_h + 14 + button_h + 12;
+  const int x = (at.left + at.right) / 2 - w / 2, y = at.top + (at.bottom - at.top) * 3 / 4 - h / 2;
+  HWND panel = CreateWindowExW(WS_EX_TOOLWINDOW, L"ctrnative_keyboard", L"Clavier", WS_POPUP | WS_BORDER, x, y, w, h, game,
+                               nullptr, GetModuleHandleW(nullptr), nullptr);
+  if (!panel) return true;
+  auto font = [&](float size, bool bold) {
+    return CreateFontW(-int(size * u + 0.5f), 0, 0, 0, bold ? FW_SEMIBOLD : FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
+                       OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+  };
+  kb.font = font(11, false), kb.title = font(11, true);
+  DWORD style = WS_CHILD | WS_VISIBLE | WS_BORDER | (ask.multiline ? ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN : ES_AUTOHSCROLL);
+  if (ask.numbers) style |= ES_NUMBER;
+  if (ask.password) style |= ES_PASSWORD;
+  kb.edit = CreateWindowExW(0, L"EDIT", L"", style, 12, 34, w - 24, edit_h, panel, HMENU(INT_PTR(99)), GetModuleHandleW(nullptr), nullptr);
+  SendMessageW(kb.edit, WM_SETFONT, WPARAM(kb.font), TRUE);
+  if (ask.max_length) SendMessageW(kb.edit, EM_SETLIMITTEXT, ask.max_length, 0);
+  SetWindowTextW(kb.edit, std::wstring(ask.text.begin(), ask.text.end()).c_str());
+  SendMessageW(kb.edit, EM_SETSEL, 0, -1);
+  kb.edit_proc = WNDPROC(SetWindowLongPtrW(kb.edit, GWLP_WNDPROC, LONG_PTR(keyboard_edit)));
+  const int n = int(ask.labels.size()), gap = 8, bw = (w - 24 - gap * (n - 1)) / n;
+  for (int i = 0; i < n; ++i) {
+    HWND b = CreateWindowExW(0, L"BUTTON", std::wstring(ask.labels[i].begin(), ask.labels[i].end()).c_str(),
+                             WS_CHILD | WS_VISIBLE | (i == n - 1 ? BS_DEFPUSHBUTTON : BS_PUSHBUTTON), 12 + i * (bw + gap),
+                             34 + edit_h + 14, bw, button_h, panel, HMENU(INT_PTR(100 + i)), GetModuleHandleW(nullptr), nullptr);
+    SendMessageW(b, WM_SETFONT, WPARAM(kb.font), TRUE);
+  }
+  ShowWindow(panel, SW_SHOW);
+  SetForegroundWindow(panel);
+  SetFocus(kb.edit);
+  bool open = true;
+  unsigned before = ~0u; // buttons held when it opened do nothing until let go
+  while (kb.pressed < 0) {
+    unsigned buttons = 0;
+    if (!(open = frame(buttons))) break; // the game's window closed (its messages and ours are pumped there)
+    const unsigned now = buttons & ~before; // a gamepad: A the right button, B the left one
+    before = buttons;
+    if (now & 1u) press(n - 1);
+    if (now & 2u && n > 1) press(0);
+    if (GetFocus() != kb.edit && GetForegroundWindow() == panel) SetFocus(kb.edit);
+    // the thread's messages, ours with them (the game's window does not hand its pump typed characters): SDL's go to
+    // its own window procedure all the same
+    for (MSG m; PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE);) TranslateMessage(&m), DispatchMessageW(&m);
+    Sleep(15);
+  }
+  if (open) text = edit_text(), button = kb.pressed;
+  DestroyWindow(panel);
+  DeleteObject(kb.font), DeleteObject(kb.title);
+  SetForegroundWindow(game);
+  g_f1 = false;
+  return open;
 }
 
 } // namespace host
 
 #else
+#if defined(__ANDROID__)
+#include <SDL3/SDL.h>
+#include <android/bitmap.h>
+#include <jni.h>
+#include <vector>
+
 namespace host {
-bool overlay_asked() { return false; }
-void overlay_run(Look&, const std::function<void(const Look&)>&, const std::function<bool(unsigned&)>&) {}
+std::function<void(const uint8_t*)> overlay_show;
+namespace {
+
+// the menu as a picture of the bottom screen (320x240, bytes R G B A), drawn by the system's own text and boxes (a
+// Paint on a Canvas over a Bitmap, through JNI, as the games' menu draws its texts); the row past the last leaves the game
+void paint(const Look& look, int selected, std::vector<uint8_t>& out) {
+  JNIEnv* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
+  if (!env || env->PushLocalFrame(512) != 0) return;
+  const jclass paint_class = env->FindClass("android/graphics/Paint");
+  const jobject paint = env->NewObject(paint_class, env->GetMethodID(paint_class, "<init>", "(I)V"), jint(1)); // ANTI_ALIAS_FLAG
+  const jclass config_class = env->FindClass("android/graphics/Bitmap$Config");
+  const jobject config = env->GetStaticObjectField(config_class, env->GetStaticFieldID(config_class, "ARGB_8888", "Landroid/graphics/Bitmap$Config;"));
+  const jclass bitmap_class = env->FindClass("android/graphics/Bitmap");
+  const jobject bitmap = env->CallStaticObjectMethod(bitmap_class, env->GetStaticMethodID(bitmap_class, "createBitmap", "(IILandroid/graphics/Bitmap$Config;)Landroid/graphics/Bitmap;"), jint(320), jint(240), config);
+  const jclass canvas_class = env->FindClass("android/graphics/Canvas");
+  const jobject canvas = bitmap ? env->NewObject(canvas_class, env->GetMethodID(canvas_class, "<init>", "(Landroid/graphics/Bitmap;)V"), bitmap) : nullptr;
+  if (paint && canvas) {
+    const jmethodID set_color = env->GetMethodID(paint_class, "setColor", "(I)V");
+    const jmethodID set_size = env->GetMethodID(paint_class, "setTextSize", "(F)V");
+    const jmethodID set_bold = env->GetMethodID(paint_class, "setFakeBoldText", "(Z)V");
+    const jmethodID measure = env->GetMethodID(paint_class, "measureText", "(Ljava/lang/String;)F");
+    const jmethodID fit = env->GetMethodID(paint_class, "breakText", "(Ljava/lang/String;ZF[F)I");
+    const jmethodID draw_rect = env->GetMethodID(canvas_class, "drawRect", "(FFFFLandroid/graphics/Paint;)V");
+    const jmethodID draw_text = env->GetMethodID(canvas_class, "drawText", "(Ljava/lang/String;FFLandroid/graphics/Paint;)V");
+    const auto box = [&](int x, int y, int w, int h, uint32_t rgb) {
+      env->CallVoidMethod(paint, set_color, jint(0xFF000000u | rgb));
+      env->CallVoidMethod(canvas, draw_rect, jfloat(x), jfloat(y), jfloat(x + w), jfloat(y + h), paint);
+    };
+    const auto text = [&](const std::u16string& s) { return env->NewString(reinterpret_cast<const jchar*>(s.data()), jsize(s.size())); };
+    // a line at (x, baseline): from x, or centred on it
+    const auto say = [&](const std::wstring& w, float size, bool bold, uint32_t rgb, float x, float y, bool centred) {
+      const jstring j = text(std::u16string(w.begin(), w.end()));
+      env->CallVoidMethod(paint, set_size, jfloat(size));
+      env->CallVoidMethod(paint, set_bold, jboolean(bold));
+      env->CallVoidMethod(paint, set_color, jint(0xFF000000u | rgb));
+      if (centred) x -= env->CallFloatMethod(paint, measure, j) / 2;
+      env->CallVoidMethod(canvas, draw_text, j, jfloat(x), jfloat(y), paint);
+      env->DeleteLocalRef(j);
+    };
+    box(0, 0, 320, 240, 0x1D2228);
+    say(L"Réglages  ·  jeu en pause", 13, true, 0xF0F3F6, 8, 14, false);
+    const float top = 20, row = 12.5f;
+    for (int i = 0; i <= kCount; ++i) {
+      const int y = int(top + i * row);
+      const bool on = i == selected;
+      if (on) box(4, y, 312, int(row) - 1, 0x1E88E5);
+      if (i == kCount) {
+        say(L"Retour au choix des jeux", 10, on, 0xE6EAEE, 8, y + 9.5f, false);
+        break;
+      }
+      const int v = get(look, i);
+      say(kRows[i].label, 10, on, 0xE6EAEE, 8, y + 9.5f, false);
+      say((on ? L"‹  " : L"") + std::wstring(kRows[i].values[v]) + (on ? L"  ›" : L""), 10, on,
+          v ? (on ? 0xFFFFFF : 0x6EB4F5) : 0xAAB4BE, 240, y + 9.5f, true);
+    }
+    // what the row does: wrapped at spaces to the screen's width
+    const std::wstring about_w = selected < kCount ? kRows[selected].about : L"Arrête le jeu et revient à la liste des jeux. La partie non sauvegardée est perdue.";
+    env->CallVoidMethod(paint, set_size, jfloat(9));
+    env->CallVoidMethod(paint, set_bold, jboolean(false));
+    std::u16string rest(about_w.begin(), about_w.end());
+    for (float y = top + (kCount + 1) * row + 11; !rest.empty() && y < 226; y += 10.5f) {
+      const jstring j = text(rest);
+      size_t n = size_t(std::max(1, int(env->CallIntMethod(paint, fit, j, jboolean(true), jfloat(304), nullptr))));
+      env->DeleteLocalRef(j);
+      if (n < rest.size())
+        if (const size_t space = rest.rfind(u' ', n); space != std::u16string::npos && space > 0) n = space;
+      const std::u16string line = rest.substr(0, n);
+      say(std::wstring(line.begin(), line.end()), 9, false, 0xC8CFD6, 8, y, false);
+      rest.erase(0, std::min(rest.size(), n + (n < rest.size() && rest[n] == u' ')));
+    }
+    say(L"↑ ↓ choisir    ← → / A changer    B / Start reprendre", 9, false, 0x8C96A0, 160, 235, true);
+    AndroidBitmapInfo info{};
+    void* bits = nullptr;
+    if (AndroidBitmap_getInfo(env, bitmap, &info) == 0 && AndroidBitmap_lockPixels(env, bitmap, &bits) == 0) {
+      out.resize(320 * 240 * 4);
+      for (int y = 0; y < 240; ++y) std::memcpy(&out[size_t(y) * 320 * 4], static_cast<const uint8_t*>(bits) + size_t(y) * info.stride, 320 * 4);
+      AndroidBitmap_unlockPixels(env, bitmap);
+    }
+  }
+  if (env->ExceptionCheck()) env->ExceptionClear();
+  env->PopLocalFrame(nullptr);
+}
+
+} // namespace
+
+// Start and Select held together, as they come to be: the menu (no F1 on a handheld)
+bool overlay_asked(unsigned buttons) {
+  static bool held = true; // not at the first call: nothing read yet
+  const bool both = (buttons & 0xC) == 0xC; // PN_SELECT | PN_START
+  const bool asked = both && !held;
+  held = both;
+  return asked;
+}
+
+bool overlay_run(Look& look, const std::function<void(const Look&)>& apply, const std::function<bool(unsigned&)>& frame) {
+  if (!overlay_show) return true;
+  int selected = 0;
+  bool leave = false, redraw = true;
+  unsigned before = ~0u; // buttons held when the menu opened do nothing until let go
+  std::vector<uint8_t> picture;
+  for (;;) {
+    if (redraw) {
+      paint(look, selected, picture);
+      if (picture.empty()) return true; // no text from the system: no menu
+      overlay_show(picture.data());
+      redraw = false;
+    }
+    unsigned buttons = 0;
+    if (!frame(buttons)) return true; // the game's window closed: the caller's own business
+    // the console's buttons as picanative reads them (A 0, B 1, Start 3, right 4, left 5, up 6, down 7)
+    const unsigned now = buttons & ~before;
+    before = buttons;
+    const auto change = [&](int step) {
+      const int n = kRows[selected].count;
+      set(look, selected, (get(look, selected) + step + n) % n);
+      apply(look);
+    };
+    if (now & (1u << 6)) selected = (selected + kCount) % (kCount + 1);
+    if (now & (1u << 7)) selected = (selected + 1) % (kCount + 1);
+    if (selected == kCount && now & 1u) leave = true;
+    else if (selected < kCount && now & (1u << 5)) change(-1);
+    else if (selected < kCount && now & (1u << 4 | 1u << 0)) change(1);
+    if (leave || now & (1u << 1 | 1u << 3)) break;
+    redraw = now != 0;
+    SDL_Delay(15);
+  }
+  overlay_show(nullptr);
+  return !leave;
+}
+} // namespace host
+#else
+namespace host {
+bool overlay_asked(unsigned) { return false; }
+bool overlay_run(Look&, const std::function<void(const Look&)>&, const std::function<bool(unsigned&)>&) { return true; }
+} // namespace host
+#endif
+namespace host {
+// shortcut: no keyboard shown on Android yet (the game gets its text back at once), until a touch keyboard is drawn
+bool keyboard_available() { return false; }
+bool keyboard_run(const KeyboardAsk& ask, std::u16string& text, int& button, const std::function<bool(unsigned&)>&) {
+  text = ask.text, button = int(ask.labels.size()) - 1;
+  return true;
+}
 } // namespace host
 #endif

@@ -61,7 +61,6 @@ bool Rom::load(const std::string& path, std::string& error) {
     if (!read_at(in, ncch, header, sizeof header)) return error = "truncated ROM", false;
   }
   if (std::memcmp(header + 0x100, "NCCH", 4) != 0) return error = "not a 3DS ROM (no NCSD or NCCH header)", false;
-  if (!(header[0x18F] & 4)) return error = "the ROM is encrypted: decrypt it first (on the console, or with a decryption tool)", false;
   std::memcpy(&title_id, header + 0x108, 8);
 
   exheader.resize(0x800);
@@ -74,6 +73,9 @@ bool Rom::load(const std::string& path, std::string& error) {
   const uint64_t exefs = ncch + uint64_t{u32(header + 0x1A0)} * 0x200;
   uint8_t table[0x200];
   if (!read_at(in, exefs, table, sizeof table)) return error = "truncated ExeFS", false;
+  // decrypted: the NoCrypto flag, or an ExeFS that reads in clear (some tools decrypt and leave the flag)
+  if (!(header[0x18F] & 4) && std::memcmp(table, ".code\0\0\0", 8) != 0)
+    return error = "the ROM is encrypted: decrypt it first (on the console, or with a decryption tool)", false;
   for (int i = 0; i < 10; ++i) {
     const char* name = reinterpret_cast<const char*>(table + i * 16);
     const uint32_t offset = u32(table + i * 16 + 8), size = u32(table + i * 16 + 12);

@@ -1,4 +1,6 @@
 #include "services.hpp"
+#include "pc_camera.hpp"
+#include "pc_mic.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -12,6 +14,49 @@ namespace host {
 
 namespace {
 
+// A save formatted with its data kept twice (12 games of 13 tried) is, on the console, the last one the game
+// committed (ControlArchive): what it writes since is lost if the console stops. Here the game writes a copy of the
+// save (<save>.work) and a commit puts that copy in the save's place, whole: written straight into the save's files,
+// a game closed in the middle of a write left half a save.
+// A commit: the copy copied (<save>.new), the save moved away (<save>.old), the new one named as the save, the old
+// one removed. Stopped anywhere in that, save_recover finds the save whole: the last one, or the new one.
+void save_recover(const std::filesystem::path& root) {
+  std::error_code ignored;
+  const std::filesystem::path fresh = root.string() + ".new", old = root.string() + ".old";
+  if (!std::filesystem::exists(root, ignored) && std::filesystem::is_directory(old, ignored) && std::filesystem::is_directory(fresh, ignored))
+    std::filesystem::rename(fresh, root, ignored); // stopped between the two renames: the new one was whole
+  if (!std::filesystem::exists(root, ignored) && std::filesystem::is_directory(old, ignored)) std::filesystem::rename(old, root, ignored);
+  std::filesystem::remove_all(fresh, ignored);
+  std::filesystem::remove_all(old, ignored);
+}
+
+void save_commit(const std::filesystem::path& work) {
+  std::filesystem::path root = work;
+  root.replace_extension(); // <save>.work: the save
+  const std::filesystem::path fresh = root.string() + ".new", old = root.string() + ".old";
+  std::error_code error, ignored;
+  std::filesystem::remove_all(fresh, ignored);
+  std::filesystem::copy(work, fresh, std::filesystem::copy_options::recursive, error);
+  if (!error) std::filesystem::rename(root, old, error);
+  if (!error) {
+    std::filesystem::rename(fresh, root, error);
+    if (error) std::filesystem::rename(old, root, ignored); // the save back in its place
+  }
+  if (error) {
+    // not swapped (a folder held by another program): the copy's files over the save's, as before the copy was
+    std::printf("[host] fs: the save could not be swapped whole (%s): its files are copied over\n", error.message().c_str());
+    std::filesystem::copy(work, root, std::filesystem::copy_options::recursive | std::filesystem::copy_options::overwrite_existing, ignored);
+  }
+  std::filesystem::remove_all(fresh, ignored);
+  std::filesystem::remove_all(old, ignored);
+}
+
+} // namespace
+
+namespace {
+
+constexpr uint32_t kCameraFrameBytes = 640 * 480 * 2;
+
 uint32_t header(uint32_t command, uint32_t normal, uint32_t translate) {
   return command << 16 | (normal & 0x3F) << 6 | (translate & 0x3F);
 }
@@ -24,6 +69,16 @@ void reply(uint32_t* c, uint32_t command, std::initializer_list<uint32_t> values
 }
 
 std::string read_path(Kernel& kernel, uint32_t type, uint32_t size, uint32_t address);
+
+// The console's time for a file request, which its client waits out while its other threads run: Azahar's
+// measures of an O3DS (its archives' delay generators), an open by archive, a read by length on the game card
+// (RomFS) or the SD card (save data, extra data, SD). A job that reports its progress as it goes is seen going:
+// Super Mario Maker's pigeon eats its beans as the 221 course files go by, and waits for the last ones.
+constexpr uint64_t kOpenRomFsNs = 9438006, kOpenExtDataNs = 3085068, kOpenSdNs = 269082;
+uint64_t read_ns(bool rom, uint32_t size) {
+  return rom ? std::max<uint64_t>(uint64_t{size} * 94 + 582778, 663124)
+             : std::max<uint64_t>(uint64_t{size} * 183 + 524879, 631826);
+}
 
 // A RomFS (level 3) holding files at its root, laid out as Zakuro's builder
 // lays them out (its romfs_build.rs): the root, a nameless content directory,
@@ -116,9 +171,83 @@ void reply_handle(uint32_t* c, uint32_t command, uint32_t handle) {
 
 } // namespace
 
+namespace {
+void static_buffer(Kernel& kernel, Thread& thread, uint32_t id, uint32_t& address, uint32_t& capacity);
+uint32_t static_descriptor(uint32_t size, uint32_t id);
+std::vector<uint8_t> owner_mii();
+
+uint16_t crc16(const uint8_t* bytes, size_t size) { // CCITT (0x1021, from 0), as the Mii data's
+  uint16_t crc = 0;
+  for (size_t i = 0; i < size; ++i) {
+    crc ^= uint16_t(bytes[i] << 8);
+    for (int b = 0; b < 8; ++b) crc = crc & 0x8000 ? uint16_t(crc << 1 ^ 0x1021) : uint16_t(crc << 1);
+  }
+  return crc;
+}
+
+// A save's secure values (anti-rollback, FS's Set/GetSaveDataSecureValue): kept by the console outside the save, here
+// next to it, <save>.secure, records of {slot, 0, value lo, value hi}; a save's working copy (.work) shares its save's
+std::filesystem::path secure_file(std::filesystem::path save) {
+  if (save.extension() == ".work") save.replace_extension();
+  return save.string() + ".secure";
+}
+
+bool secure_get(const std::filesystem::path& save, uint32_t slot, uint64_t& value) {
+  std::ifstream in(secure_file(save), std::ios::binary);
+  for (uint32_t r[4]; in.read(reinterpret_cast<char*>(r), sizeof r);)
+    if (r[0] == slot) return value = r[2] | uint64_t{r[3]} << 32, true;
+  return false;
+}
+
+void secure_set(const std::filesystem::path& save, uint32_t slot, uint64_t value) {
+  std::vector<uint32_t> records;
+  {
+    std::ifstream in(secure_file(save), std::ios::binary);
+    for (uint32_t r[4]; in.read(reinterpret_cast<char*>(r), sizeof r);)
+      if (r[0] != slot) records.insert(records.end(), r, r + 4);
+  }
+  records.insert(records.end(), {slot, 0u, uint32_t(value), uint32_t(value >> 32)});
+  std::ofstream(secure_file(save), std::ios::binary)
+      .write(reinterpret_cast<const char*>(records.data()), std::streamsize(records.size() * 4));
+}
+
+// The console's Mii database (CFL_DB.dat of the shared extra data F000000B), the owner's Mii its first: the games'
+// Mii library reads the "personal Mii" there (Super Mario Maker stops without one). Laid out as that library
+// writes an empty one (compared byte for byte): "CFOG", 100 Miis of 0x5C from 8, "CFHE" and 3000 empty links,
+// a CRC at C81E; "CFRA" and its CRC at E4BE. One the owner already has is kept; an empty first place is filled.
+void ensure_mii_database(const std::filesystem::path& folder) {
+  constexpr size_t kSize = 0x4BD20, kMiis = 8, kLinks = 0x23F8, kCrc = 0xC81E, kSecond = 0xC820, kSecondCrc = 0xE4BE;
+  const std::filesystem::path path = folder / "CFL_DB.dat";
+  std::vector<uint8_t> d;
+  {
+    std::ifstream in(path, std::ios::binary);
+    d.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+  }
+  if (d.size() < kSecond || std::memcmp(d.data(), "CFOG", 4) != 0) {
+    d.assign(kSize, 0);
+    static const uint8_t head[8] = {'C', 'F', 'O', 'G', 0, 1, 0, 0};
+    std::memcpy(d.data(), head, 8);
+    static const uint8_t links[8] = {'C', 'F', 'H', 'E', 0xFF, 0xFF, 0xFF, 0xFF};
+    std::memcpy(d.data() + kLinks, links, 8);
+    for (size_t i = 0; i < 3000; ++i) d[kLinks + 8 + i * 14 + 10] = d[kLinks + 8 + i * 14 + 12] = 0xFF, d[kLinks + 8 + i * 14 + 11] = d[kLinks + 8 + i * 14 + 13] = 0x7F;
+    std::memcpy(d.data() + kSecond, "CFRA", 4);
+    const uint16_t second = crc16(d.data() + kSecond, kSecondCrc - kSecond);
+    d[kSecondCrc] = uint8_t(second >> 8), d[kSecondCrc + 1] = uint8_t(second);
+  } else if (d[kMiis] != 0) {
+    return; // a Mii there already
+  }
+  const std::vector<uint8_t> mii = owner_mii();
+  std::memcpy(d.data() + kMiis, mii.data(), 0x5C);
+  const uint16_t first = crc16(d.data(), kCrc);
+  d[kCrc] = uint8_t(first >> 8), d[kCrc + 1] = uint8_t(first);
+  std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(d.data()), std::streamsize(d.size()));
+}
+} // namespace
+
 bool Services::handle(Kernel& kernel, Thread& thread, const std::string& service, uint32_t* c) {
   const uint32_t command = c[0] >> 16;
   if (service == "ldr:ro") return ldr_ro(kernel, c);
+  if (service == "cam:u") return camera(kernel, c);
   // the infrared port, for the Circle Pad Pro: a console with nothing plugged, which never connects
   if (service == "ir:USER") {
     switch (command) {
@@ -200,16 +329,28 @@ bool Services::handle(Kernel& kernel, Thread& thread, const std::string& service
   if (service == "hid:USER" || service == "hid:SPVR") return hid(kernel, c);
   if (service == "FSDir") {
     auto session = kernel.resolve(thread.ctx.r[0]);
-    return session && fs_directory(kernel, static_cast<Session&>(*session).sub, c);
+    if (!session) return false;
+    const uint32_t asked = c[1];
+    const bool done = fs_directory(kernel, static_cast<Session&>(*session).sub, c);
+    static const bool log = std::getenv("CTRN_FS_LOG") != nullptr;
+    if (log) std::printf("[fs] directory %u command %04x (%08x) -> %08x %08x%c", static_cast<Session&>(*session).sub, command, asked, c[1], c[2], 10);
+    return done;
   }
   if (service == "FSFile") {
     auto session = kernel.resolve(thread.ctx.r[0]);
-    return session && fs_file(kernel, static_cast<Session&>(*session).sub, c);
+    if (!session) return false;
+    const uint32_t asked[4] = {c[1], c[2], c[3], c[4]};
+    const bool done = fs_file(kernel, static_cast<Session&>(*session).sub, c);
+    static const bool log = std::getenv("CTRN_FS_LOG") != nullptr; // what the game did with each file, and the answer
+    if (log) std::printf("[fs] file %u command %04x (%08x %08x %08x %08x) -> %08x %08x%c", static_cast<Session&>(*session).sub, command, asked[0], asked[1], asked[2], asked[3], c[1], c[2], 10);
+    return done;
   }
   // fs: the game's RomFS and ExeFS (in the ROM), its save data and shared extra data (on the host)
   if (service == "fs:USER") {
+    static const bool log = std::getenv("CTRN_FS_LOG") != nullptr;
+    if (log) std::printf("[fs] command %04x (%08x %08x %08x %08x %08x %08x)%c", command, c[1], c[2], c[3], c[4], c[5], c[6], 10);
     switch (command) {
-    case 0x0801: case 0x0861: case 0x0840: case 0x085A: case 0x085D: case 0x086E:
+    case 0x0801: case 0x0861: case 0x0840: case 0x085A: case 0x085D:
       reply(c, command);
       return true;
     case 0x0812: reply(c, command, {512u << 20, 0}); return true;                 // GetFreeBytes
@@ -217,9 +358,31 @@ bool Services::handle(Kernel& kernel, Thread& thread, const std::string& service
     case 0x0814: case 0x0815: case 0x0849: reply(c, command, {0x200, 0x4000, 0x80000, 0x80000}); return true;
     case 0x0817: case 0x0818: case 0x0821: case 0x083D: reply(c, command, {1}); return true;
     case 0x0862: fs_priority_ = c[1], reply(c, command); return true;
-    // GetThisSaveDataSecureValue(slot): the save's anti-rollback value; none was ever set here (a new save):
-    // exists 0, not a game card's, value 0
-    case 0x086F: reply(c, command, {0, 0, 0, 0}); return true;
+    // the save's anti-rollback values (secure_get): SetThisSaveDataSecureValue(slot, value) and Get(slot), the game's own
+    // save; SetSaveDataSecureValue(archive, slot, value, flush) and Get(archive, slot), an open save's. Get answers
+    // exists, not a game card's, the value (0 when never set)
+    case 0x086E: secure_set(save_root(), c[1], c[2] | uint64_t{c[3]} << 32), reply(c, command); return true;
+    case 0x0875: case 0x0876: {
+      const auto found = archives_.find(c[1] | uint64_t{c[2]} << 32);
+      if (found == archives_.end() || found->second == kSelfNcch) {
+        c[0] = header(command, 1, 0), c[1] = 0xC8804465; // an invalid archive handle
+        return true;
+      }
+      if (command == 0x0875) {
+        secure_set(found->second, c[3], c[4] | uint64_t{c[5]} << 32), reply(c, command);
+        return true;
+      }
+      uint64_t value = 0;
+      const bool exists = secure_get(found->second, c[3], value);
+      reply(c, command, {exists, 0, uint32_t(value), uint32_t(value >> 32)});
+      return true;
+    }
+    case 0x086F: {
+      uint64_t value = 0;
+      const bool exists = secure_get(save_root(), c[1], value);
+      reply(c, command, {exists, 0, uint32_t(value), uint32_t(value >> 32)});
+      return true;
+    }
     case 0x080C: { // OpenArchive(archive, path type, path size, <path>)
       uint32_t path[3] = {};
       kernel.memory().read(c[5], path, std::min<uint32_t>(c[3], sizeof path));
@@ -229,15 +392,44 @@ bool Services::handle(Kernel& kernel, Thread& thread, const std::string& service
         c[0] = header(command, 3, 0), c[1] = kOk, c[2] = uint32_t(handle), c[3] = uint32_t(handle >> 32);
         return true;
       }
-      if (c[1] == 4) { // the game's save data: a directory of the host, once formatted
-        const std::filesystem::path root = save_root();
+      // the save data: the game's own (4), or another title's by binary path {media, id}: 0x567890B2 with the
+      // whole title id, 0x567890B4 with its unique id (a title of the 00040000 kind)
+      if (c[1] == 4 || c[1] == 0x567890B2 || c[1] == 0x567890B4) {
+        uint64_t id = program_id;
+        if (c[1] != 4) {
+          std::printf("[host] fs: save data of another title, archive %08x path %08x %08x %08x\n", c[1], path[0], path[1], path[2]);
+          if (c[2] != 2 || c[3] != 12) {
+            c[0] = header(command, 1, 0), c[1] = 0xE0E046BE; // an invalid path
+            return true;
+          }
+          id = c[1] == 0x567890B4 ? 0x0004000000000000ull | uint64_t{path[1]} << 8 : path[1] | uint64_t{path[2]} << 32;
+          if (path[0] != 1 && path[0] != 2) { // neither the SD card nor a game card
+            c[0] = header(command, 1, 0), c[1] = 0xE0C046F8;
+            return true;
+          }
+        }
+        const std::filesystem::path root = save_root(id);
         std::error_code ignored;
+        save_recover(root);
         if (!std::filesystem::is_directory(root, ignored)) {
           c[0] = header(command, 1, 0), c[1] = 0xC8A04554; // not formatted: the game formats it
           return true;
         }
+        // its data kept twice (the format's last byte): the game is given a copy, the save's own at a commit
+        // (save_commit); a copy another archive has open already is that one
+        std::filesystem::path opened = root;
+        uint32_t format_info[4] = {};
+        std::ifstream format(root.string() + ".format", std::ios::binary);
+        if (format.read(reinterpret_cast<char*>(format_info), sizeof format_info) && (format_info[3] & 0xFF)) {
+          opened = root.string() + ".work";
+          if (std::none_of(archives_.begin(), archives_.end(), [&](const auto& a) { return a.second == opened; })) {
+            std::filesystem::remove_all(opened, ignored);
+            std::filesystem::copy(root, opened, std::filesystem::copy_options::recursive, ignored);
+          }
+          if (!std::filesystem::is_directory(opened, ignored)) opened = root; // no copy could be made: the save itself
+        }
         const uint64_t handle = next_archive_++;
-        archives_[handle] = root;
+        archives_[handle] = opened;
         c[0] = header(command, 3, 0), c[1] = kOk, c[2] = uint32_t(handle), c[3] = uint32_t(handle >> 32);
         return true;
       }
@@ -256,8 +448,10 @@ bool Services::handle(Kernel& kernel, Thread& thread, const std::string& service
       const std::filesystem::path root = extdata_root(c[1] == 7, path[1] | uint64_t{path[2]} << 32);
       std::error_code ignored;
       if (!std::filesystem::is_directory(root, ignored)) {
-        if (path[1] != 0xF000000B) { // never created on this console: "not formatted" (as Zakuro)
-          c[0] = header(command, 1, 0), c[1] = 0xC8A04554;
+        // never created on this console: a game's own is "not found" (Mario vs. Donkey Kong took "not formatted" for
+        // corrupted extra data and asked to replace it), shared extra data "not formatted"
+        if (path[1] != 0xF000000B) {
+          c[0] = header(command, 1, 0), c[1] = c[1] == 6 ? 0xC8A04478 : 0xC8A04554;
           return true;
         }
         // the play coins every console has: 42 coins, no steps, as a console that never walked
@@ -266,12 +460,14 @@ bool Services::handle(Kernel& kernel, Thread& thread, const std::string& service
         const uint8_t coins[20] = {0x00, 0x4F, 0, 0, 42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xDE, 0x07, 12, 29};
         std::ofstream(root / "gamecoin.dat", std::ios::binary).write(reinterpret_cast<const char*>(coins), sizeof coins);
       }
+      if (path[1] == 0xF000000B) ensure_mii_database(root);
       const uint64_t handle = next_archive_++;
       archives_[handle] = root;
       c[0] = header(command, 3, 0), c[1] = kOk, c[2] = uint32_t(handle), c[3] = uint32_t(handle >> 32);
       return true;
     }
     case 0x0803: { // OpenFileDirectly(transaction, archive, archive path type, size, file path type, size, flags, attributes, <archive path>, <file path>)
+      kernel.delay_reply(kOpenRomFsNs); // the game's or a system title's NCCH
       uint32_t archive_path[4] = {}, file_path[5] = {};
       kernel.memory().read(c[10], archive_path, std::min<uint32_t>(c[4], sizeof archive_path));
       kernel.memory().read(c[12], file_path, std::min<uint32_t>(c[6], sizeof file_path));
@@ -297,9 +493,8 @@ bool Services::handle(Kernel& kernel, Thread& thread, const std::string& service
         c[0] = header(command, 1, 2), c[1] = kOk, c[2] = 0x10, c[3] = kernel.add_handle(session);
         return true;
       }
-      // the console's system titles (NCCH archive, NAND, a RomFS): the stand-ins Zakuro
-      // gives: the Mii data an empty CFL_Res.dat (titles start, with no Mii to draw);
-      // shortcut: the region manifest and the bad word list come as empty files, build them if a game reads them
+      // the console's system titles (NCCH archive, NAND, a RomFS): from CTRN_SYSDATA below; without it the Mii
+      // data is an empty CFL_Res.dat (titles start, with no Mii to draw) and the others empty files
       // the media type is the low byte (titles leave the rest unset)
       // a title's add-on content (0004008C) not installed: not found, as for a player without the DLC (Smash
       // looks for it at its start and goes on without)
@@ -313,8 +508,23 @@ bool Services::handle(Kernel& kernel, Thread& thread, const std::string& service
                     file_path[2]);
         return false;
       }
+      // the title's RomFS: <title id>.romfs in one of CTRN_SYSDATA's folders (the owner's dump of their console
+      // first, then the open-source stand-ins of sysdata/, as Azahar serves when the console's are missing)
       std::vector<uint8_t> data;
-      if (archive_path[1] == 0x0004009B && archive_path[0] == 0x00010202)
+      if (const char* folders = std::getenv("CTRN_SYSDATA")) {
+        char name[32];
+        std::snprintf(name, sizeof name, "%08X%08X.romfs", archive_path[1], archive_path[0]);
+        std::string list = folders;
+        for (size_t at = 0; data.empty() && at <= list.size();) {
+          const size_t end = std::min(list.find(';', at), list.size());
+          std::ifstream in(std::filesystem::path(list.substr(at, end - at)) / name, std::ios::binary);
+          data.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+          at = end + 1;
+        }
+        static std::set<std::string> told;
+        if (told.insert(name).second) std::printf("[host] system data %s: %zu bytes\n", name, data.size());
+      }
+      if (data.empty() && archive_path[1] == 0x0004009B && archive_path[0] == 0x00010202)
         data = romfs({{"CFL_Res.dat", std::vector<uint8_t>(0x1000)}});
       const uint32_t id = next_file_++;
       memory_files_[id] = std::move(data);
@@ -327,6 +537,9 @@ bool Services::handle(Kernel& kernel, Thread& thread, const std::string& service
       const uint64_t archive = c[2] | uint64_t{c[3]} << 32;
       const auto found = archives_.find(archive);
       if (found == archives_.end()) return false;
+      kernel.delay_reply(found->second == kSelfNcch                                         ? kOpenRomFsNs
+                         : found->second.parent_path().parent_path().filename() == "extdata" ? kOpenExtDataNs
+                                                                                              : kOpenSdNs);
       const uint32_t flags = c[6];
       if (found->second == kSelfNcch) { // a 12-byte binary path, its first word 0: the RomFS, from its level 3
         // a 12-byte binary path: kind 0 the RomFS (from its level 3), kind 2 an ExeFS file by name
@@ -416,7 +629,10 @@ bool Services::handle(Kernel& kernel, Thread& thread, const std::string& service
       reply(c, command);
       return true;
     }
-    case 0x080D: { // ControlArchive: commits, which host files need not
+    case 0x080D: { // ControlArchive(archive, action, sizes, <buffers>): action 0 commits the save
+      if (const auto found = archives_.find(c[1] | uint64_t{c[2]} << 32);
+          found != archives_.end() && c[3] == 0 && found->second.extension() == ".work")
+        save_commit(found->second);
       uint32_t descriptors[4];
       for (int i = 0; i < 4; ++i) descriptors[i] = c[6 + i];
       c[0] = header(command, 1, 4), c[1] = kOk;
@@ -464,6 +680,7 @@ bool Services::handle(Kernel& kernel, Thread& thread, const std::string& service
       const std::filesystem::path root = save_root();
       std::error_code ignored;
       std::filesystem::remove_all(root, ignored);
+      std::filesystem::remove_all(root.string() + ".work", ignored); // the game's copy of the save it had (save_commit)
       std::filesystem::create_directories(root, ignored);
       // as Zakuro keeps it: size in bytes, directories, files, duplicate
       const uint32_t info[4] = {a[0] * 512, a[1], a[2], a[5] & 0xFF};
@@ -500,6 +717,25 @@ bool Services::handle(Kernel& kernel, Thread& thread, const std::string& service
     reply(c, command);
     return true;
   }
+  // ptm: the power and the pedometer of a console on its charger, lid open, that has counted no step. Answered
+  // "neutrally" a battery level of 0 and a closed lid were told, and the step history's buffer was left as it was
+  if (service == "ptm:u" || service == "ptm:sysm" || service == "ptm:gets" || service == "ptm:play") {
+    switch (command) {
+    case 0x0005: reply(c, command, {1}); return true; // GetAdapterState: plugged in
+    case 0x0006: reply(c, command, {1}); return true; // GetShellState: open
+    case 0x0007: reply(c, command, {5}); return true; // GetBatteryLevel: full
+    case 0x0008: reply(c, command, {0}); return true; // GetBatteryChargeState: not charging
+    case 0x0009: reply(c, command, {0}); return true; // GetPedometerState: not counting
+    case 0x000B: { // GetStepHistory(hours, start time; mapped buffer of a u16 an hour)
+      const std::vector<uint8_t> none(std::min<uint32_t>(c[1], 0x1000) * 2, 0);
+      if (!none.empty()) kernel.memory().write(c[5], none.data(), static_cast<uint32_t>(none.size()));
+      reply(c, command);
+      return true;
+    }
+    case 0x000C: reply(c, command, {0}); return true; // GetTotalStepCount
+    default: return false;
+    }
+  }
   if (service == "ndm:u") {
     switch (command) {
     case 0x0001: case 0x0002: case 0x0006: case 0x0007: case 0x0008: case 0x0009: case 0x000A: case 0x000E:
@@ -507,10 +743,98 @@ bool Services::handle(Kernel& kernel, Thread& thread, const std::string& service
     default: return false;
     }
   }
-  if (service == "mic:u") {
+  // frd: the console's friend list, never online: the owner's own data, no friends
+  if (service == "frd:u" || service == "frd:a") {
+    uint32_t address, capacity;
     switch (command) {
-    case 0x0001: case 0x0002: case 0x0003: case 0x0004: case 0x0005: case 0x0008: case 0x0009: case 0x000A:
-    case 0x000D: reply(c, command); return true;
+    case 0x0001: case 0x0002: reply(c, command, {0}); return true;       // HasLoggedIn, IsOnline: no
+    case 0x0005: reply(c, command, {0, 0, 0, 0}); return true;          // GetMyFriendKey: never registered online
+    case 0x0007: reply(c, command, {kRegionEurope | 110u << 8 | uint32_t{kLanguage} << 24, 1}); return true; // GetMyProfile: region, country (UK), area, language; platform
+    case 0x0008: case 0x0011: { // GetMyPresence, GetFriendKeyList(_, count): an empty presence, no friend
+      static_buffer(kernel, thread, 0, address, capacity);
+      const uint32_t size = std::min(command == 0x0008 ? 0x12Cu : c[2] * 16, capacity);
+      if (size) kernel.memory().write(address, std::vector<uint8_t>(size).data(), size);
+      if (command == 0x0008) c[0] = header(command, 1, 2), c[2] = static_descriptor(size, 0), c[3] = address;
+      else c[0] = header(command, 2, 2), c[2] = 0, c[3] = static_descriptor(size, 0), c[4] = address;
+      c[1] = kOk;
+      return true;
+    }
+    case 0x0009: { // GetMyScreenName: the user's name (cfg's), 11 UTF-16 units
+      const char name[] = "Player";
+      c[0] = header(command, 7, 0), c[1] = kOk;
+      for (int i = 2; i < 8; ++i) c[i] = 0;
+      for (size_t i = 0; i + 1 < sizeof name; ++i) c[2 + i / 2] |= uint32_t(uint8_t(name[i])) << (i % 2 * 16);
+      return true;
+    }
+    case 0x000A: { // GetMyMii: the owner's, with its CRC
+      const std::vector<uint8_t> mii = owner_mii();
+      c[0] = header(command, 25, 0), c[1] = kOk;
+      std::memcpy(c + 2, mii.data(), mii.size());
+      return true;
+    }
+    case 0x0020: case 0x0021: case 0x0032: reply(c, command); return true; // AttachToEventNotification, SetNotificationMask, SetClientSdkVersion
+    default: return false;
+    }
+  }
+  // act: the console's accounts, with no Nintendo Network ID: the owner's local one
+  if (service == "act:u" || service == "act:a") {
+    if (command == 0x0006) { // GetAccountDataBlock(slot, size, block, <buffer>): what the block holds, zeros for the rest
+      const uint32_t size = std::min<uint32_t>(c[2], 0x1000), block = c[3], address = c[5];
+      std::vector<uint8_t> out(size, 0);
+      const std::vector<uint8_t> mii = owner_mii();
+      // the owner's Mii (0x07) and its name (0x1B, 11 UTF-16 units): a title that finds no name says there is
+      // no personal Mii (Super Mario Maker stopped there)
+      if (block == 0x07) std::memcpy(out.data(), mii.data(), std::min<size_t>(size, mii.size()));
+      if (block == 0x1B) std::memcpy(out.data(), mii.data() + 0x1A, std::min<size_t>(size, 20));
+      if (size) kernel.memory().write(address, out.data(), size);
+      c[0] = header(command, 1, 2), c[1] = kOk, c[2] = c[4], c[3] = address;
+      return true;
+    }
+  }
+  // am:app: the title's add-on content and updates, none installed on this console
+  if (service == "am:app") {
+    switch (command) {
+    case 0x1001: // GetDLCContentInfoCount(media, title): no such title (its metadata is AM's "not found")
+      c[0] = header(command, 1, 0), c[1] = 0xD8A083FA;
+      return true;
+    case 0x1005: case 0x100D: // GetDLCTitleInfos / GetPatchTitleInfos(media, count, <ids>, <infos>): not found, nothing written
+      c[0] = header(command, 1, 4), c[1] = 0xD8A083FA, c[2] = c[3], c[3] = c[4], c[4] = c[5], c[5] = c[6];
+      return true;
+    case 0x1003: case 0x1007: reply(c, command, {0}); return true; // ListDLCContentInfos, ListDataTitleTicketInfos: none
+    default: return false;
+    }
+  }
+  // mic: the console's microphone, the PC's own while the game samples (mic_on); otherwise silence. The buffer the
+  // game gave fills at the rate it asked for and its event is raised when full.
+  if (service == "mic:u") {
+    if (mic_on && (command == 0x0002 || command == 0x0003 || command == 0x0005)) pc_mic::run(command == 0x0003);
+    switch (command) {
+    case 0x0001: // MapSharedMem(size, handle)
+      mic_.block = nullptr;
+      if (auto o = kernel.resolve(c[3]); o && o->kind == Object::Kind::SharedMemory) mic_.block = std::static_pointer_cast<SharedMemory>(o);
+      reply(c, command);
+      return true;
+    case 0x0002: mic_.block = nullptr, mic_.sampling = false, reply(c, command); return true; // UnmapSharedMem
+    case 0x0003: // StartSampling(encoding, rate, offset, size, loop)
+      mic_.encoding = c[1] & 3, mic_.rate = c[2] & 3, mic_.offset = c[3], mic_.size = c[4], mic_.loop = (c[5] & 0xFF) != 0;
+      mic_.at = 0, mic_.owed = 0, mic_.sampling = true;
+      reply(c, command);
+      return true;
+    case 0x0004: mic_.rate = c[1] & 3, reply(c, command); return true;  // AdjustSampling
+    case 0x0005: mic_.sampling = false, reply(c, command); return true; // StopSampling
+    case 0x0006: reply(c, command, {mic_.sampling ? 1u : 0u}); return true; // IsSampling
+    case 0x0007: // GetEventHandle: raised when the buffer is full
+      if (!mic_.event) mic_.event = std::make_shared<Event>();
+      reply_handle(c, command, kernel.add_handle(mic_.event));
+      return true;
+    case 0x0008: mic_.gain = c[1] & 0xFF, reply(c, command); return true;  // SetGain
+    case 0x0009: reply(c, command, {mic_.gain}); return true;              // GetGain
+    case 0x000A: mic_.power = (c[1] & 0xFF) != 0, reply(c, command); return true; // SetPower
+    case 0x000B: reply(c, command, {mic_.power ? 1u : 0u}); return true;   // GetPower
+    case 0x000C: reply(c, command); return true;                           // SetIirFilterMic
+    case 0x000D: mic_.clamp = (c[1] & 0xFF) != 0, reply(c, command); return true; // SetClamp
+    case 0x000E: reply(c, command, {mic_.clamp ? 1u : 0u}); return true;   // GetClamp
+    case 0x000F: case 0x0010: reply(c, command); return true;              // SetAllowShellClosed, SetClientVersion
     default: return false;
     }
   }
@@ -528,6 +852,8 @@ std::string read_path(Kernel& kernel, uint32_t type, uint32_t size, uint32_t add
     name += static_cast<char>(ch);
   }
   while (!name.empty() && name.front() == '/') name.erase(name.begin());
+  static const bool log = std::getenv("CTRN_FS_LOG") != nullptr; // the files the game names, for diagnosis
+  if (log) std::printf("[fs] path %s%c", name.c_str(), 10);
   return name;
 }
 
@@ -565,9 +891,16 @@ bool Services::apt(Kernel& kernel, Thread& thread, uint32_t* c) {
     if (destination >= 0x400 && destination < 0x500 && signal == 2) {
       uint32_t size = 0;
       if (c[4] >= 4) size = kernel.memory().read32(c[8]);
-      auto block = std::make_shared<SharedMemory>();
-      block->size = std::max<uint32_t>((size + 0xFFF) & ~0xFFFu, 0x1000);
-      block->physical = kernel.allocate(Kernel::kBase, block->size, false);
+      // one block kept from an applet to the next: a new one each time was never given back, and the title's memory
+      // ran out after a dozen (A Link Between Worlds, the keyboard opened again and again from « Renommer »: no
+      // block, its screen captured to address 0 and a crash)
+      const uint32_t wanted = std::max<uint32_t>((size + 0xFFF) & ~0xFFFu, 0x1000);
+      if (!capture_block_ || capture_block_->size < wanted) {
+        capture_block_ = std::make_shared<SharedMemory>();
+        capture_block_->size = wanted;
+        capture_block_->physical = kernel.allocate(Kernel::kBase, wanted, false);
+      }
+      const auto& block = capture_block_;
       if (block->physical) std::memset(kernel.memory().physical(block->physical, block->size), 0, block->size);
       // the Response's buffer is the memory's size: the title maps that much (none: a mapping of 0 bytes fails and
       // Majora's Mask then captured its screen to address 0)
@@ -582,6 +915,13 @@ bool Services::apt(Kernel& kernel, Thread& thread, uint32_t* c) {
     std::vector<uint8_t> config(std::min<uint32_t>(c[2], 0x10000));
     kernel.memory().read(c[6], config.data(), static_cast<uint32_t>(config.size()));
     const uint32_t applet = c[1], memory = c[4];
+    // the keyboard shown to the player: the title waits for its parameter until they confirm (main, keyboard_answer)
+    if (applet == 0x401 && keyboard_on && config.size() >= 0x14C) {
+      std::printf("[apt] the software keyboard opened: shown to the player\n");
+      keyboard_.waiting = true, keyboard_.config = std::move(config), keyboard_.memory = memory;
+      reply(c, command);
+      return true;
+    }
     std::printf("[apt] library applet %03x started (%zu bytes of settings): it answers at once\n", applet, config.size());
     // the applet closes: the title wakes with what it handed back (WakeupByExit)
     post_parameter(kernel, {applet, 0xA, run_applet(kernel, applet, std::move(config), memory), 0});
@@ -648,8 +988,17 @@ bool Services::apt(Kernel& kernel, Thread& thread, uint32_t* c) {
   }
   case 0x0035: case 0x0046: case 0x0047: reply(c, command, {0, 0}); return true;
   case 0x004B: reply(c, command, {0}); return true;                      // AppletUtility
-  case 0x004F: cpu_time_limit_ = c[2], reply(c, command); return true;  // SetAppCpuTimeLimit
-  case 0x0050: reply(c, command, {cpu_time_limit_}); return true;
+  case 0x004F: kernel.core1_limit = c[2], reply(c, command); return true; // SetAppCpuTimeLimit: the system core's share
+  case 0x0050: reply(c, command, {kernel.core1_limit}); return true;
+  case 0x0051: { // GetStartupArgument(size, type): what a title that jumped here left; started from the menu, none
+    uint32_t address, capacity;
+    static_buffer(kernel, thread, 0, address, capacity);
+    // the console hands back the size asked (at most 0x1000), zeros past what was left
+    const uint32_t size = std::min({c[1], 0x1000u, capacity});
+    if (size) kernel.memory().write(address, std::vector<uint8_t>(size).data(), size);
+    c[0] = header(0x0051, 2, 2), c[1] = kOk, c[2] = 0, c[3] = static_descriptor(size, 0), c[4] = address;
+    return true;
+  }
   case 0x0056: reply(c, command, {1}); return true;                      // GetScreenCapPostPermission
   case 0x0058: reply(c, command, {uint32_t(program_id), uint32_t(program_id >> 32)}); return true;
   case 0x0101: case 0x0102: reply(c, command, {0}); return true;         // not a New 3DS
@@ -793,12 +1142,17 @@ bool Services::ldr_ro(Kernel& kernel, uint32_t* c) {
       if (const char* dir = std::getenv("CTRN_MODULES_DIR")) {
         const std::filesystem::path path = std::filesystem::path(dir) / (name + ".cro");
         std::error_code ignored;
-        if (!std::filesystem::exists(path, ignored)) {
+        const bool saved = std::filesystem::exists(path, ignored);
+        if (!saved) {
           std::filesystem::create_directories(dir, ignored);
           std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(original.data()),
                                                       static_cast<std::streamsize>(original.size()));
-          kernel.stop("module " + name + " saved for translation");
         }
+        // saved by an earlier start yet not in the module (one built before it, or with a stale object): built
+        // again, once; the launcher names in CTRN_MODULES_REBUILT those it built again this start
+        const char* rebuilt = std::getenv("CTRN_MODULES_REBUILT");
+        if (!saved || (";" + std::string(rebuilt ? rebuilt : "") + ";").find(";" + name + ";") == std::string::npos)
+          kernel.stop("module " + name + " saved for translation");
       }
     }
     static const bool log = std::getenv("CTRN_LOG_CRO") != nullptr;
@@ -838,9 +1192,10 @@ bool Services::answer_neutrally(const std::string& service, uint32_t* c) {
   for (const char* prefix : core)
     if (service.rfind(prefix, 0) == 0) return false;
   const uint32_t command = c[0] >> 16;
-  static std::set<std::pair<std::string, uint32_t>> said;
-  if (said.insert({service, command}).second)
-    std::printf("[host] %s %04x: not native yet, answered neutrally (success, zeros)\n", service.c_str(), command);
+  // once a command and its third word (what an account's or a profile's data getter asks for)
+  static std::set<std::tuple<std::string, uint32_t, uint32_t>> said;
+  if (said.insert({service, command, c[3]}).second && said.size() < 200)
+    std::printf("[host] %s %04x (%08x %08x %08x %08x %08x): not native yet, answered neutrally (success, zeros)\n", service.c_str(), command, c[0], c[1], c[2], c[3], c[4]);
   c[0] = header(command, 8, 0), c[1] = kOk;
   for (int i = 2; i < 9; ++i) c[i] = 0;
   return true;
@@ -851,6 +1206,47 @@ void Services::post_parameter(Kernel& kernel, Parameter parameter) {
   has_parameter_ = true;
   if (apt_parameter_event_) kernel.signal(*apt_parameter_event_);
 }
+
+namespace {
+// the console owner's Mii, as frd hands it and the Mii selector offers it first: the 0x5C bytes of a Mii (as 3dbrew
+// lays them out), 2 of padding, its CRC
+std::vector<uint8_t> owner_mii() {
+  std::vector<uint8_t> data(0x60);
+  uint8_t* mii = data.data();
+  auto put32 = [&](size_t at, uint32_t v) { std::memcpy(mii + at, &v, 4); };
+  // the Mii a console's own Mii picker returned (system 11.8.0), as Azahar's GetStandardMiiResult holds it,
+  // byte for byte: its words written the other way round (a nose 18, a mouth 40: no such ones) made a Mii the
+  // games' library refused (Super Mario Maker: "no personal Mii")
+  (void)put32;
+  static const uint8_t head[0x1A] = {0x03, 0x00, 0x10, 0x30, 0xD2, 0x85, 0xB6, 0xB3, 0x00, 0xC8, 0x85, 0x0A, 0x98,
+                                     0x39, 0x1E, 0xE4, 0x40, 0xF4, 0x07, 0xB7, 0x37, 0x10, 0x00, 0x00, 0xA6, 0x00};
+  static const uint8_t looks[0x1A] = {0x40, 0x40, 0x00, 0x00, 0x21, 0x01, 0x02, 0x68, 0x44, 0x18, 0x26, 0x34, 0x46,
+                                      0x14, 0x81, 0x12, 0x17, 0x68, 0x0D, 0x00, 0x00, 0x29, 0x00, 0x52, 0x48, 0x50};
+  std::memcpy(mii, head, sizeof head);
+  const char name[] = "Player";
+  for (size_t i = 0; i + 1 < sizeof name; ++i) mii[0x1A + i * 2] = uint8_t(name[i]), mii[0x48 + i * 2] = uint8_t(name[i]);
+  std::memcpy(mii + 0x2E, looks, sizeof looks); // height and build, then face to mole
+  // the one the owner made or brought from their console (tools/mii_setup.py, asked at the first start): those
+  // 0x5C bytes in place of the generic one above
+  if (const char* user = std::getenv("CTRN_USER_DIR")) {
+    std::ifstream own(std::filesystem::path(user) / "mii.bin", std::ios::binary);
+    uint8_t bytes[0x5C];
+    const bool read = own.read(reinterpret_cast<char*>(bytes), sizeof bytes) && bytes[0] == 3;
+    if (read) std::memcpy(mii, bytes, sizeof bytes);
+    static bool told = false;
+    if (!told) {
+      told = true;
+      char shown[11] = {};
+      for (size_t i = 0; i < 10 && mii[0x1A + i * 2]; ++i) shown[i] = mii[0x1B + i * 2] || mii[0x1A + i * 2] > 126 ? '?' : char(mii[0x1A + i * 2]);
+      std::printf("[host] the owner's Mii: %s (%s)\n", shown, read ? "mii.bin" : "the generic one");
+    }
+  }
+  // the CRC of the Mii and the 2 bytes after it, stored big-endian
+  const uint16_t crc = crc16(mii, 0x5E);
+  mii[0x5E] = uint8_t(crc >> 8), mii[0x5F] = uint8_t(crc);
+  return data;
+}
+} // namespace
 
 // the layouts are libctru's (SwkbdState, MiiSelectorReturn, errorConf)
 std::vector<uint8_t> Services::run_applet(Kernel& kernel, uint32_t applet, std::vector<uint8_t> config, uint32_t memory) {
@@ -863,56 +1259,16 @@ std::vector<uint8_t> Services::run_applet(Kernel& kernel, uint32_t applet, std::
     return v;
   };
   switch (applet) {
-  case 0x401: { // the software keyboard: the confirm button, with a name typed into the shared memory
+  case 0x401: { // the software keyboard, no one to show it to: the confirm button, a name typed
     if (config.size() < 0x14C) break;
-    auto block = kernel.resolve(memory);
-    const bool numbers = get32(0) == 1;
-    const uint32_t limit = static_cast<uint16_t>(get32(0x20));
-    std::string text = numbers ? "0" : "Player";
-    if (limit && text.size() > limit) text.resize(limit);
-    if (block && block->kind == Object::Kind::SharedMemory) {
-      auto& shared = static_cast<SharedMemory&>(*block);
-      if (uint8_t* to = kernel.memory().physical(shared.physical, shared.size))
-        for (size_t i = 0; i < text.size() && i * 2 + 2 < shared.size; ++i) to[i * 2] = uint8_t(text[i]), to[i * 2 + 1] = 0;
-    } else {
-      text.clear();
-    }
-    static const uint32_t confirm[] = {0, 2, 5}; // the rightmost button of 1, 2 or 3
-    put32(config, 0x138, confirm[std::min<uint32_t>(get32(4), 2)]);
-    put32(config, 0x144, 0);
-    config[0x148] = uint8_t(text.size()), config[0x149] = 0;
+    keyboard_result(kernel, config, memory, get32(0) == 2 ? u"0" : u"Player", int(std::min<uint32_t>(get32(4), 2)));
     break;
   }
-  case 0x402: { // the Mii selector: a standard Mii chosen ("none chosen" sends titles back to their menu)
+  case 0x402: { // the Mii selector: the console owner's Mii chosen ("none chosen" sends titles back to their menu)
     std::vector<uint8_t> result(0x84);
     put32(result, 8, 0xFFFFFFFF); // not a guest
-    uint8_t* mii = result.data() + 0xC; // the 0x5C bytes of a Mii, as 3dbrew lays them out
-    mii[0x00] = 3;                      // version
-    mii[0x01] = 1;                      // copying allowed
-    mii[0x03] = 3 << 4;                 // made on a 3DS
-    const uint8_t system[8] = {0xD2, 0x85, 0xA3, 0xBE, 0x0A, 0xDB, 0xF8, 0xDA};
-    std::memcpy(mii + 0x04, system, 8);
-    put32(result, 0xC + 0x0C, 0x8A5B2C1Du); // a normal (not special) Mii
-    const uint8_t mac[6] = {0x40, 0xF4, 0x07, 0x00, 0x00, 0x01};
-    std::memcpy(mii + 0x10, mac, 6);
-    const char name[] = "Player";
-    for (size_t i = 0; i + 1 < sizeof name; ++i) mii[0x1A + i * 2] = uint8_t(name[i]), mii[0x48 + i * 2] = uint8_t(name[i]);
-    mii[0x2E] = 0x40, mii[0x2F] = 0x40;    // height, build
-    mii[0x32] = 0x21, mii[0x33] = 0x01;    // hair
-    put32(result, 0xC + 0x34, 0x02684418); // eyes
-    put32(result, 0xC + 0x38, 0x26344614); // eyebrows
-    mii[0x3C] = 0x12, mii[0x3D] = 0x81;    // nose
-    mii[0x3E] = 0x68, mii[0x3F] = 0x17;    // mouth
-    mii[0x40] = 0x00, mii[0x41] = 0x0D;
-    mii[0x42] = 0x29, mii[0x44] = 0x52;    // beard, glasses
-    mii[0x46] = 0x50, mii[0x47] = 0x48;    // mole
-    // CRC-16/CCITT (0x1021, from 0) of the Mii and the 2 bytes after it, stored big-endian
-    uint16_t crc = 0;
-    for (size_t i = 0; i < 0x5E; ++i) {
-      crc ^= uint16_t(mii[i] << 8);
-      for (int b = 0; b < 8; ++b) crc = crc & 0x8000 ? uint16_t(crc << 1 ^ 0x1021) : uint16_t(crc << 1);
-    }
-    result[0x6A] = uint8_t(crc >> 8), result[0x6B] = uint8_t(crc);
+    const std::vector<uint8_t> mii = owner_mii();
+    std::memcpy(result.data() + 0xC, mii.data(), mii.size());
     return result;
   }
   case 0x407: // the error display and the EULA: acknowledged
@@ -921,6 +1277,95 @@ std::vector<uint8_t> Services::run_applet(Kernel& kernel, uint32_t applet, std::
   default: break; // others: their settings back, unchanged
   }
   return config;
+}
+
+// the layout is libctru's SwkbdState: type 0, buttons - 1 at 4, valid input 8, password 0xC, max length 0x20 (16
+// bits), button texts 0x26 (3 x 17 UTF-16), hint 0x90 (65), multiline 0x113, initial text's offset 0x120 (in the
+// shared memory, -1 none), result 0x138, text's offset 0x144, its length 0x148
+void Services::keyboard_result(Kernel& kernel, std::vector<uint8_t>& config, uint32_t memory, std::u16string text, int button) {
+  uint32_t buttons = 0, limit = 0;
+  std::memcpy(&buttons, config.data() + 4, 4);
+  limit = uint32_t(config[0x20]) | uint32_t(config[0x21]) << 8;
+  buttons = std::min<uint32_t>(buttons, 2);
+  if (limit && text.size() > limit) text.resize(limit);
+  auto block = kernel.resolve(memory);
+  if (block && block->kind == Object::Kind::SharedMemory) {
+    auto& shared = static_cast<SharedMemory&>(*block);
+    if (uint8_t* to = kernel.memory().physical(shared.physical, shared.size)) {
+      // the text ends with a 0, as the applet leaves it: titles read up to it (A Link Between Worlds showed
+      // "Playerous n", the rest of what the block held before)
+      if (text.size() * 2 + 2 > shared.size) text.resize(shared.size / 2 - 1);
+      for (size_t i = 0; i <= text.size(); ++i) {
+        const char16_t ch = i < text.size() ? text[i] : 0;
+        to[i * 2] = uint8_t(ch), to[i * 2 + 1] = uint8_t(ch >> 8);
+      }
+    }
+  } else {
+    text.clear();
+  }
+  static const uint32_t first[] = {0, 1, 3}; // SwkbdResult: D0_CLICK; D1_CLICK0, 1; D2_CLICK0, 1, 2
+  const uint32_t result = first[buttons] + uint32_t(std::clamp(button, 0, int(buttons)));
+  std::memcpy(config.data() + 0x138, &result, 4);
+  std::memset(config.data() + 0x144, 0, 4);
+  config[0x148] = uint8_t(text.size()), config[0x149] = uint8_t(text.size() >> 8);
+}
+
+bool Services::keyboard_answer(Kernel& kernel, const std::function<bool(KeyboardAsk&, std::u16string&, int&)>& ui) {
+  if (!keyboard_.waiting) return true;
+  std::vector<uint8_t>& config = keyboard_.config;
+  auto get32 = [&](size_t at) {
+    uint32_t v = 0;
+    std::memcpy(&v, config.data() + at, 4);
+    return v;
+  };
+  auto utf16 = [&](const uint8_t* from, size_t most) {
+    std::u16string s;
+    for (size_t i = 0; i < most; ++i) {
+      const char16_t ch = char16_t(from[i * 2] | from[i * 2 + 1] << 8);
+      if (!ch) break;
+      s += ch;
+    }
+    return s;
+  };
+  KeyboardAsk ask;
+  ask.numbers = get32(0) == 2; // SwkbdType: normal, QWERTY, numpad, western
+  const uint32_t buttons = std::min<uint32_t>(get32(4), 2) + 1;
+  ask.valid = int(get32(8));
+  ask.password = get32(0xC) != 0;
+  ask.max_length = uint32_t(config[0x20]) | uint32_t(config[0x21]) << 8;
+  ask.multiline = config[0x113] != 0;
+  ask.hint = utf16(config.data() + 0x90, 65);
+  static const char16_t* defaults[3][3] = {{u"OK"}, {u"Annuler", u"OK"}, {u"Annuler", u"Je ne sais pas", u"OK"}};
+  for (uint32_t i = 0; i < buttons; ++i) {
+    std::u16string label = utf16(config.data() + 0x26 + i * 34, 17);
+    ask.labels.push_back(label.empty() ? defaults[buttons - 1][i] : label);
+  }
+  auto block = kernel.resolve(keyboard_.memory);
+  const uint32_t initial = get32(0x120);
+  if (block && block->kind == Object::Kind::SharedMemory && initial != 0xFFFFFFFFu) {
+    auto& shared = static_cast<SharedMemory&>(*block);
+    if (const uint8_t* from = kernel.memory().physical(shared.physical, shared.size); from && initial < shared.size)
+      ask.text = utf16(from + initial, (shared.size - initial) / 2);
+  }
+  std::printf("[apt] the keyboard: type %u, %u buttons, valid %d, at most %u, initial %zu characters%c", get32(0), buttons,
+              ask.valid, ask.max_length, ask.text.size(), 10);
+  if (std::getenv("CTRN_KEYBOARD_LOG")) // its settings as the game wrote them
+    for (size_t at = 0; at < 0x150; at += 16) {
+      std::printf("[apt]   %03zx:", at);
+      for (size_t i = at; i < at + 16; ++i) std::printf(" %02x", config[i]);
+      std::printf("%c", 10);
+    }
+  std::fflush(stdout);
+  std::u16string text;
+  int button = 0;
+  if (!ui(ask, text, button)) return false;
+  keyboard_result(kernel, config, keyboard_.memory, text, button);
+  std::printf("[apt] the software keyboard closed: button %d, %zu characters\n", button, text.size());
+  keyboard_.waiting = false;
+  // the applet closes: the title wakes with what it handed back (WakeupByExit)
+  post_parameter(kernel, {0x401, 0xA, std::move(config), 0});
+  keyboard_.config.clear();
+  return true;
 }
 
 // cfg: the console's configuration blocks
@@ -970,6 +1415,14 @@ bool Services::cfg(Kernel& kernel, uint32_t* c) {
   }
 }
 
+namespace {
+// the motion sensors' units in HID's entries. Sure: the gyroscope's, the coefficient a console's hid:USER gives
+// (14.375, the ITG-3270's datasheet sensitivity too). Inferred from Citra (measured by its authors on a console, not
+// here): 512 per G for the accelerometer, and the sample periods, about 104 Hz and 101 Hz
+constexpr float kGyroRawPerDps = 14.375f, kAccelPerG = 512.0f;
+constexpr uint64_t kAccelPeriod = kTicksPerSecond / 104, kGyroPeriod = kTicksPerSecond / 101;
+} // namespace
+
 bool Services::hid(Kernel& kernel, uint32_t* c) {
   const uint32_t command = c[0] >> 16;
   switch (command) {
@@ -987,18 +1440,26 @@ bool Services::hid(Kernel& kernel, uint32_t* c) {
     for (int i = 0; i < 5; ++i) c[4 + i] = kernel.add_handle(hid_events_[i]);
     return true;
   }
-  case 0x0011: ++accelerometer_users_, reply(c, command); return true;
+  // Enable/DisableAccelerometer, Enable/DisableGyroscopeLow: the sensor is sampled from the first user on (vblank)
+  case 0x0011: accel_next_ = accelerometer_users_++ ? accel_next_ : kernel.ticks(), reply(c, command); return true;
   case 0x0012: accelerometer_users_ -= accelerometer_users_ > 0, reply(c, command); return true;
-  case 0x0013: ++gyroscope_users_, reply(c, command); return true;
+  case 0x0013: gyro_next_ = gyroscope_users_++ ? gyro_next_ : kernel.ticks(), reply(c, command); return true;
   case 0x0014: gyroscope_users_ -= gyroscope_users_ > 0, reply(c, command); return true;
-  case 0x0015: { // GetGyroscopeLowRawToDpsCoefficient
-    const float coefficient = 14.375f;
+  case 0x0015: { // GetGyroscopeLowRawToDpsCoefficient: the raw units per degree per second the entries hold
     uint32_t bits;
-    std::memcpy(&bits, &coefficient, 4);
+    std::memcpy(&bits, &kGyroRawPerDps, 4);
     reply(c, command, {bits});
     return true;
   }
-  case 0x0016: reply(c, command, {0, 0, 0, 0, 0}); return true; // GetGyroscopeLowCalibrateParam
+  case 0x0016: { // GetGyroscopeLowCalibrateParam: per axis (s16) zero point, positive and negative unit points
+    // inferred: no drift and +-6700, the values Citra's authors read from a console (their meaning is not documented);
+    // all zeros, as before, is no console's calibration
+    const int16_t param[10] = {0, 6700, -6700, 0, 6700, -6700, 0, 6700, -6700, 0};
+    uint32_t w[5];
+    std::memcpy(w, param, sizeof w);
+    reply(c, command, {w[0], w[1], w[2], w[3], w[4]});
+    return true;
+  }
   case 0x0017: reply(c, command, {0x3F}); return true;          // GetSoundVolume
   default: return false;
   }
@@ -1022,12 +1483,16 @@ bool Services::fs_directory(Kernel& kernel, uint32_t id, uint32_t* c) {
       for (size_t i = 0; i < name.size() && i < 0x105; ++i) std::memcpy(e + 2 * i, &name[i], 2);
       const std::string narrow = entry.path().stem().string(), extension = entry.path().extension().string();
       for (size_t i = 0; i < 8 && i < narrow.size(); ++i) e[0x20C + i] = static_cast<uint8_t>(std::toupper(narrow[i]));
-      for (size_t i = 1; i < 4 && i < extension.size(); ++i) e[0x215 + i - 1] = static_cast<uint8_t>(std::toupper(extension[i]));
-      e[0x219] = 1;
+      // the console's entry: the name (0x20C), the short name (9, at 0x20C) and a byte, the short extension (4, at
+      // 0x216), a 1 (0x21A) and a byte, then is a directory (0x21C), hidden, archive (0x21E), read-only, the size
+      // (0x220). Each of these was a byte early: Mario Kart 7, which looks whether its save's first entry (its
+      // "replay" folder) is a directory, took its save for a corrupted one at every start and reset it.
+      for (size_t i = 1; i < 4 && i < extension.size(); ++i) e[0x216 + i - 1] = static_cast<uint8_t>(std::toupper(extension[i]));
+      e[0x21A] = 1;
       std::error_code ignored;
       const bool folder = entry.is_directory(ignored);
-      e[0x21B] = folder;
-      e[0x21D] = !folder; // the archive attribute, as the console sets it on files
+      e[0x21C] = folder;
+      e[0x21E] = !folder; // the archive attribute, as the console sets it on files
       const uint64_t size = folder ? 0 : entry.file_size(ignored);
       std::memcpy(e + 0x220, &size, 8);
       kernel.memory().write(to + done * 0x228, e, sizeof e);
@@ -1061,6 +1526,7 @@ bool Services::fs_file(Kernel& kernel, uint32_t id, uint32_t* c) {
       const uint32_t size = c[3], to = c[5];
       const uint32_t read = offset < bytes.size() ? static_cast<uint32_t>(std::min<uint64_t>(size, bytes.size() - offset)) : 0;
       if (read) kernel.memory().write(to, bytes.data() + offset, read);
+      kernel.delay_reply(read_ns(true, size));
       c[0] = header(command, 2, 2), c[1] = kOk, c[2] = read, c[3] = size << 4 | 0xC, c[4] = to;
       return true;
     }
@@ -1087,6 +1553,7 @@ bool Services::fs_file(Kernel& kernel, uint32_t id, uint32_t* c) {
     in.read(bytes.data(), wanted);
     const uint32_t read = static_cast<uint32_t>(std::max<std::streamsize>(in.gcount(), 0));
     kernel.memory().write(to, bytes.data(), read);
+    kernel.delay_reply(read_ns(host_file.slice, size));
     c[0] = header(command, 2, 2), c[1] = kOk, c[2] = read, c[3] = size << 4 | 0xC, c[4] = to;
     return true;
   }
@@ -1133,8 +1600,9 @@ bool Services::section_in_rom(uint32_t kind, const char* name, HostFile& out) {
   };
   if (!in.read(reinterpret_cast<char*>(h), 0x200) || std::memcmp(h + 0x100, "NCSD", 4)) return false;
   const uint64_t ncch = uint64_t{u32(0x120)} * 0x200;
-  if (!in.seekg(static_cast<std::streamoff>(ncch)).read(reinterpret_cast<char*>(h), 0x200) || std::memcmp(h + 0x100, "NCCH", 4) ||
-      !(h[0x18F] & 4)) // encrypted: not ours to read
+  // an encrypted ROM fails below (no readable ExeFS name, no IVFC): the NoCrypto flag is not asked for, as some
+  // tools decrypt and leave it unset (NSMB2 and OoT 3D, « Decrypted » dumps)
+  if (!in.seekg(static_cast<std::streamoff>(ncch)).read(reinterpret_cast<char*>(h), 0x200) || std::memcmp(h + 0x100, "NCCH", 4))
     return false;
   if (kind == 2) {
     const uint64_t exefs = ncch + uint64_t{u32(0x1A0)} * 0x200;
@@ -1167,13 +1635,10 @@ bool Services::section_in_rom(uint32_t kind, const char* name, HostFile& out) {
   return true;
 }
 
-// HID's shared memory, as the console's HID module fills it (3dbrew, "HID Shared Memory"):
-// the pad at 0x00 and the touch screen at 0xA8, each a ring of 8 entries the game reads
-// from the latest index; the tick at the head changes each time the index comes back to 0
-std::filesystem::path Services::save_root() const {
+std::filesystem::path Services::save_root(uint64_t id) const {
   const char* user = std::getenv("CTRN_USER_DIR");
   char name[17];
-  std::snprintf(name, sizeof name, "%016llX", static_cast<unsigned long long>(program_id));
+  std::snprintf(name, sizeof name, "%016llX", static_cast<unsigned long long>(id));
   return std::filesystem::path(user ? user : "user") / "savedata" / name;
 }
 
@@ -1184,8 +1649,220 @@ std::filesystem::path Services::extdata_root(bool shared, uint64_t id) const {
   return std::filesystem::path(user ? user : "user") / "extdata" / (shared ? "shared" : "game") / name;
 }
 
+bool Services::camera(Kernel& kernel, uint32_t* c) {
+  const uint32_t command = c[0] >> 16;
+  const uint32_t ports = (command == 7 ? c[2] : c[1]) & 0xFFu;
+  auto reject = [&](uint32_t result) { reply(c, command); c[1] = result; return true; };
+  switch (command) {
+  case 1: case 2: case 9: case 11:
+    if (!ports || ports > 3) return reject(kInvalidEnum);
+    if (command == 9 && uint64_t{c[2] & 0xFFFFu} * (c[3] & 0xFFFFu) * 2 > kCameraFrameBytes)
+      return reject(kMisalignedSize);
+    for (unsigned i = 0; i < 2; ++i) {
+      if (!(ports & (1u << i))) continue;
+      auto& port = camera_ports_[i];
+      if (command == 1 || command == 2) {
+        port.active = command == 1;
+        if (!port.active) port.size = 0;
+        // the PC's camera on while a port captures, as the console's light
+        if (camera_on) pc_camera::run(camera_ports_[0].active || camera_ports_[1].active);
+      } else {
+        const uint32_t unit = c[2] & 0xFFFFu;
+        port.transfer_bytes = command == 9 ? unit * (c[3] & 0xFFFFu) * 2 : unit;
+      }
+    }
+    reply(c, command);
+    return true;
+  case 3: case 5: case 6: case 7: case 8: case 12: {
+    if (ports != 1 && ports != 2) return reject(kInvalidEnum);
+    auto& port = camera_ports_[ports - 1];
+    if (command == 3) { reply(c, command, {port.active}); return true; }
+    if (command == 8) { reply(c, command, {port.size == 0}); return true; }
+    if (command == 12) { reply(c, command, {port.transfer_bytes}); return true; }
+    auto& event = command == 5 ? port.vsync : command == 6 ? port.error : port.complete;
+    if (command == 7) {
+      const uint32_t address = c[1], size = c[3];
+      if (!size || size > kCameraFrameBytes || uint64_t{address} + size > (1ull << 32))
+        return reject(kInvalidAddress);
+      const auto pages = kernel.memory().write_pages();
+      const uint32_t last_page = static_cast<uint32_t>((uint64_t{address} + size - 1) >> 12);
+      for (uint32_t page = address >> 12; page <= last_page; ++page)
+        if (!pages[page]) return reject(kInvalidAddress);
+      port.address = address;
+      port.size = size;
+    }
+    if (!event) event = std::make_shared<Event>();
+    if (command == 7) event->signaled = false;
+    reply_handle(c, command, kernel.add_handle(event));
+    return true;
+  }
+  case 0x0E: case 0x0F: case 0x10: case 0x11: case 0x12: { // trimming: on, is it, its corners, around the centre
+    if (ports != 1 && ports != 2 && command != 0x0E && command != 0x10 && command != 0x12) return reject(kInvalidEnum);
+    for (unsigned i = 0; i < 2; ++i) {
+      if (!(ports & (1u << i))) continue;
+      auto& port = camera_ports_[i];
+      if (command == 0x0E) port.trimming = c[2] & 0xFF;
+      if (command == 0x10)
+        for (unsigned k = 0; k < 4; ++k) port.trim[k] = int16_t(c[2 + k]);
+      if (command == 0x12) {
+        const int16_t tw = int16_t(c[2]), th = int16_t(c[3]), cw = int16_t(c[4]), ch = int16_t(c[5]);
+        port.trim[0] = int16_t((cw - tw) / 2), port.trim[1] = int16_t((ch - th) / 2);
+        port.trim[2] = int16_t(port.trim[0] + tw), port.trim[3] = int16_t(port.trim[1] + th);
+      }
+    }
+    const auto& port = camera_ports_[(ports & 1) ? 0 : 1];
+    if (command == 0x0F) reply(c, command, {port.trimming});
+    else if (command == 0x11) reply(c, command, {uint32_t(port.trim[0]), uint32_t(port.trim[1]), uint32_t(port.trim[2]), uint32_t(port.trim[3])});
+    else reply(c, command);
+    return true;
+  }
+  case 0x13: cameras_active_ = c[1] & 7, reply(c, command); return true; // Activate(select): 0 turns them off
+  case 0x2B: { // GetStereoCameraCalibrationData: a console's factory calibration (as Citra hands it), not zeroes
+    struct {
+      uint8_t valid_rotation_xy = 0, padding[3] = {};
+      float scale = 1.001776f, rotation_z = 0.008322f, translation_x = -87.70484f, translation_y = -7.640977f,
+            rotation_x = 0.0f, rotation_y = 0.0f, view_right = 64.66875f, view_left = 64.76067f, chart = 250.0f,
+            between = 35.0f;
+      int16_t width = 640, height = 480;
+      uint8_t reserved[16] = {};
+    } data;
+    static_assert(sizeof data == 0x40);
+    c[0] = header(0x2B, 17, 0), c[1] = kOk;
+    std::memcpy(c + 2, &data, sizeof data);
+    return true;
+  }
+  case 0x1D: case 0x1F: case 0x25: // SetFlip, SetSize, SetOutputFormat(select, value, context)
+    for (unsigned i = 0; i < 3; ++i)
+      if (c[1] & (1u << i)) (command == 0x1D ? cameras_[i].flip : command == 0x1F ? cameras_[i].size : cameras_[i].format) = c[2] & 0xFF;
+    reply(c, command);
+    return true;
+  case 10: { // GetMaxLines: choose a whole number of aligned lines per transfer.
+    const uint32_t width = c[1] & 0xFFFFu, height = c[2] & 0xFFFFu;
+    uint32_t lines = width ? std::min(height, 2560u / width) : 0;
+    for (; lines && (height % lines || (lines * width * 2) % 256); --lines) {}
+    if (!lines) return reject(kMisalignedSize);
+    reply(c, command, {lines});
+    return true;
+  }
+  default: return false;
+  }
+}
+
 void Services::vblank(Kernel& kernel, const Input& input) {
+  // the microphone's samples of this refresh: silence, written where the game listens (the buffer's last word is
+  // where the next sample goes)
+  if (mic_.sampling && mic_.block && mic_.size) {
+    static const double rates[4] = {32728.498, 16364.479, 10909.499, 8182.1245};
+    const uint32_t width = (mic_.encoding & 1) ? 2 : 1;
+    const uint32_t base = mic_.block->mapped_at ? mic_.block->mapped_at : mic_.block->own_address;
+    mic_.owed += rates[mic_.rate] / 59.834 * width;
+    uint32_t count = static_cast<uint32_t>(mic_.owed) & ~(width - 1);
+    mic_.owed -= count;
+    while (count && mic_.sampling && base) {
+      const uint32_t run = std::min(count, mic_.size - mic_.at);
+      // the PC's sound (or silence), signed 16-bit, in the game's encoding: 0 PCM8 unsigned, 1 PCM16 unsigned, 2
+      // PCM8 signed, 3 PCM16 signed. shortcut: the gain the game set is not applied
+      std::vector<int16_t> heard(run / width);
+      if (mic_on) pc_mic::take(heard.data(), uint32_t(heard.size()), rates[mic_.rate]);
+      static const bool level_log = std::getenv("CTRN_MIC_LOG") != nullptr; // the loudest sample each second, to check
+      if (level_log) {
+        static int loudest = 0, refreshes = 0;
+        for (int16_t s : heard) loudest = std::max(loudest, std::abs(int(s)));
+        if (++refreshes >= 60) std::printf("[mic] loudest %d of 32767%c", loudest, 10), loudest = refreshes = 0;
+      }
+      std::vector<uint8_t> samples(run, 0);
+      for (size_t i = 0; i < heard.size(); ++i) {
+        const int s = heard[i];
+        if (width == 1) samples[i] = uint8_t(mic_.encoding == 0 ? (s >> 8) + 128 : (s >> 8) & 0xFF);
+        else {
+          const uint16_t v = uint16_t(mic_.encoding == 1 ? s + 32768 : s);
+          samples[i * 2] = uint8_t(v), samples[i * 2 + 1] = uint8_t(v >> 8);
+        }
+      }
+      kernel.memory().write(base + mic_.offset + mic_.at, samples.data(), run);
+      mic_.at += run, count -= run;
+      if (mic_.at >= mic_.size) {
+        mic_.at = 0;
+        if (mic_.event) kernel.signal(*mic_.event);
+        if (!mic_.loop) mic_.sampling = false;
+      }
+    }
+    if (base && mic_.block->size >= 4) {
+      const uint32_t next = mic_.offset + mic_.at;
+      kernel.memory().write(base + mic_.block->size - 4, &next, 4);
+    }
+  }
+  for (unsigned i = 0; i < 2; ++i) {
+    auto& port = camera_ports_[i];
+    if (!port.active) continue;
+    if (port.vsync) kernel.signal(*port.vsync);
+    if (!port.size) continue;
+    camera_picture(kernel, i);
+    port.size = 0;
+    kernel.signal(*port.complete);
+  }
+  hid(kernel, input);
+}
+
+// the picture of a camera port: the PC's camera brought to the size the game set (the middle of the PC's picture
+// when their shapes differ), trimmed, flipped, in YUV422 or RGB565; without it, black
+void Services::camera_picture(Kernel& kernel, unsigned index) {
+  auto& port = camera_ports_[index];
+  // port 1 takes the outer right camera or the inner one, port 2 the outer left
+  const CameraSettings& cam = cameras_[index == 1 ? 2 : (cameras_active_ & 2) ? 1 : 0];
+  static const uint16_t sizes[8][2] = {{640, 480}, {320, 240}, {160, 120}, {352, 288}, {176, 144}, {256, 192}, {512, 384}, {400, 240}};
+  const int cw = sizes[cam.size & 7][0], ch = sizes[cam.size & 7][1];
+  int x0 = 0, y0 = 0, w = cw, h = ch;
+  if (port.trimming && port.trim[2] > port.trim[0] && port.trim[3] > port.trim[1])
+    x0 = std::clamp<int>(port.trim[0], 0, cw - 1), y0 = std::clamp<int>(port.trim[1], 0, ch - 1),
+    w = std::min<int>(port.trim[2], cw) - x0, h = std::min<int>(port.trim[3], ch) - y0;
+  static std::vector<uint8_t> rgb, out;
+  int pw = 0, ph = 0;
+  const bool seen = camera_on && pc_camera::latest(rgb, pw, ph);
+  out.assign(size_t(w) * h * 2, 0);
+  // the PC's picture cropped to the camera's shape, then sampled at each of its points
+  double sx = 0, sy = 0, step = 1;
+  if (seen) {
+    step = std::min(double(pw) / cw, double(ph) / ch);
+    sx = (pw - cw * step) / 2, sy = (ph - ch * step) / 2;
+  }
+  for (int y = 0; y < h; ++y)
+    for (int x = 0; x < w; ++x) {
+      int cx = x0 + x, cy = y0 + y;
+      if (cam.flip == 1 || cam.flip == 3) cx = cw - 1 - cx;
+      if (cam.flip == 2 || cam.flip == 3) cy = ch - 1 - cy;
+      int r = 0, g = 0, b = 0;
+      if (seen) {
+        const int px = std::clamp(int(sx + (cx + 0.5) * step), 0, pw - 1), py = std::clamp(int(sy + (cy + 0.5) * step), 0, ph - 1);
+        const uint8_t* p = rgb.data() + (size_t(py) * pw + px) * 3;
+        r = p[0], g = p[1], b = p[2];
+      }
+      uint8_t* o = out.data() + (size_t(y) * w + x) * 2;
+      if (cam.format == 1) { // RGB565, little-endian
+        const uint16_t v = uint16_t((r >> 3) << 11 | (g >> 2) << 5 | (b >> 3));
+        o[0] = uint8_t(v), o[1] = uint8_t(v >> 8);
+      } else { // YUV422 (Y U Y V), BT.601 studio range as the console's camera
+        o[0] = uint8_t(std::clamp(16 + (66 * r + 129 * g + 25 * b + 128) / 256, 16, 235));
+        const int chroma = (x & 1) ? 128 + (112 * r - 94 * g - 18 * b + 128) / 256 : 128 + (-38 * r - 74 * g + 112 * b + 128) / 256;
+        o[1] = uint8_t(std::clamp(chroma, 16, 240));
+      }
+    }
+  const uint32_t size = std::min<uint32_t>(port.size, uint32_t(out.size()));
+  kernel.memory().write(port.address, out.data(), size);
+  if (port.size > size) { // a buffer larger than the picture: the rest left black
+    std::vector<uint8_t> rest(port.size - size, 0);
+    if (cam.format != 1)
+      for (size_t i = 0; i < rest.size(); i += 2) rest[i] = 16, rest[i + 1] = 128;
+    kernel.memory().write(port.address + size, rest.data(), uint32_t(rest.size()));
+  }
+}
+
+void Services::hid(Kernel& kernel, const Input& input) {
+  // HID's shared memory (3dbrew, "HID Shared Memory"): the pad at 0x00 and the
+  // touch screen at 0xA8 each have a ring of 8 entries. The game reads from the
+  // latest index, and the tick at the head changes when the index returns to 0.
   if (!hid_events_[0]) return;
+  bool accel = false, gyro = false; // new samples
   if (uint8_t* m = kernel.memory().physical(hid_physical_, 0x1000)) {
     auto put32 = [&](uint32_t at, uint32_t v) { std::memcpy(m + at, &v, 4); };
     auto put16 = [&](uint32_t at, int32_t v) { const uint16_t w = static_cast<uint16_t>(v); std::memcpy(m + at, &w, 2); };
@@ -1218,20 +1895,342 @@ void Services::vblank(Kernel& kernel, const Input& input) {
       put16(at, input.touching ? input.touch_x : 0), put16(at + 2, input.touching ? input.touch_y : 0);
       put32(at + 4, input.touching ? 1 : 0);
     }
+    // the accelerometer at 0x108, a ring of 8, and the gyroscope at 0x158, a ring of 32 (3dbrew; Citra's layout
+    // agrees): x, y, z s16 entries from 0x20, the latest at the index (0x10), the head's ticks as the pad's. Sampled
+    // at each sensor's own rate up to now, only while a game has it enabled, as the console's HID module does
+    const auto s16 = [](float v) { return static_cast<int32_t>(v > 32767 ? 32767 : v < -32768 ? -32768 : v); };
+    const auto sample = [&](uint32_t base, uint32_t ring, uint64_t period, uint64_t& next, uint32_t& index,
+                            uint64_t& reset, const int32_t (&entry)[3], const int32_t (&raw)[3]) {
+      const uint64_t now = kernel.ticks();
+      if (now > next + ring * period) next = now - (ring - 1) * period; // a long stall: the ring's worth, not more
+      bool any = false;
+      for (; next <= now; next += period, any = true) {
+        index = (index + 1) % ring;
+        if (index == 0) put64(base + 8, reset), put64(base, next), reset = next;
+        for (int i = 0; i < 3; ++i) put16(base + 0x20 + index * 6 + i * 2, entry[i]);
+        put32(base + 0x10, index);
+      }
+      for (int i = 0; i < 3; ++i) put16(base + 0x18 + i * 2, raw[i]);
+      return any;
+    };
+    // inferred from Citra (its authors compared with a console): the raw entries, the sensor's own axes, about
+    // twice the accelerometer's entries and the gyroscope's as they are, both reordered
+    if (accelerometer_users_) {
+      const int32_t a[3] = {s16(input.accel[0] * kAccelPerG), s16(input.accel[1] * kAccelPerG),
+                            s16(input.accel[2] * kAccelPerG)};
+      accel = sample(0x108, 8, kAccelPeriod, accel_next_, accel_index_, accel_reset_tick_, a,
+                     {-2 * a[0], -2 * a[2], 2 * a[1]});
+    }
+    if (gyroscope_users_) {
+      const int32_t g[3] = {s16(input.gyro[0] * kGyroRawPerDps), s16(input.gyro[1] * kGyroRawPerDps),
+                            s16(input.gyro[2] * kGyroRawPerDps)};
+      gyro = sample(0x158, 32, kGyroPeriod, gyro_next_, gyro_index_, gyro_reset_tick_, g, {g[0], g[2], -g[1]});
+    }
   }
   kernel.signal(*hid_events_[0]); // the pad
   kernel.signal(*hid_events_[1]); // the touch screen
-  if (accelerometer_users_) kernel.signal(*hid_events_[2]);
-  if (gyroscope_users_) kernel.signal(*hid_events_[3]);
+  if (accel) kernel.signal(*hid_events_[2]);
+  if (gyro) kernel.signal(*hid_events_[3]);
 }
 
-// cecd, StreetPass: this console never meets another
+namespace cec {
+
+namespace fs = std::filesystem;
+// cecd's result codes: module CEC (66), summary "not found", level "status"; descriptions NoData and NotAuthorized
+constexpr uint32_t kNoData = 0xC8810BEF, kNotAuthorized = 0xC8810BEA;
+// path types (3dbrew, CECD Services): files 1-7 and 100+, folders 10-13
+enum : uint32_t {
+  kMboxList = 1, kMboxInfo = 2, kInboxInfo = 3, kOutboxInfo = 4, kOutboxIndex = 5, kInboxMessage = 6,
+  kOutboxMessage = 7, kRootDir = 10, kMboxDir = 11, kInboxDir = 12, kOutboxDir = 13, kMboxData = 100,
+};
+// the files' headers: box list "hh" (24 names of 16 bytes from 0x0C), box info "bb" (0x20, then the message
+// headers), outbox index "gg" (8, then the message ids); a message starts with its 0x70-byte header, id at 0x20
+constexpr uint32_t kListSize = 0x18C, kListBoxes = 24, kBoxInfoHeader = 0x20, kIndexHeader = 8,
+                   kMessageHeader = 0x70, kMessageId = 0x20;
+
+bool is_dir(uint32_t type) { return type >= kRootDir && type <= kOutboxDir; }
+
+std::string box_name(uint32_t title) {
+  char name[9];
+  std::snprintf(name, sizeof name, "%08x", title);
+  return name;
+}
+
+// a message's file name: "_" and its id in cecd's base64 (6 bits a letter, high bits first)
+std::string message_name(const std::vector<uint8_t>& id) {
+  static const char kLetters[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-";
+  std::string out = "_";
+  uint32_t bits = 0, held = 0;
+  for (uint8_t b : id) {
+    bits = bits << 8 | b, held += 8;
+    for (; held >= 6; held -= 6) out += kLetters[bits >> (held - 6) & 0x3F];
+  }
+  if (held) out += kLetters[bits << (6 - held) & 0x3F];
+  return out;
+}
+
+fs::path path_of(const fs::path& root, uint32_t title, uint32_t type, const std::vector<uint8_t>& id = {}) {
+  const fs::path box = root / "CEC" / box_name(title);
+  switch (type) {
+  case kMboxList: return root / "CEC" / "MBoxList____";
+  case kMboxInfo: return box / "MBoxInfo____";
+  case kInboxInfo: return box / "InBox___" / "BoxInfo_____";
+  case kOutboxInfo: return box / "OutBox__" / "BoxInfo_____";
+  case kOutboxIndex: return box / "OutBox__" / "OBIndex_____";
+  case kInboxMessage: return box / "InBox___" / message_name(id);
+  case kOutboxMessage: return box / "OutBox__" / message_name(id);
+  case kRootDir: return root / "CEC";
+  case kMboxDir: return box;
+  case kInboxDir: return box / "InBox___";
+  case kOutboxDir: return box / "OutBox__";
+  default: {
+    if (type < kMboxData || type > 999) return {};
+    char name[16];
+    std::snprintf(name, sizeof name, "MBoxData.%03u", type - kMboxData);
+    return box / name;
+  }
+  }
+}
+
+std::vector<uint8_t> load(const fs::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  return std::vector<uint8_t>(std::istreambuf_iterator<char>(in), {});
+}
+
+void save(const fs::path& path, const std::vector<uint8_t>& bytes) {
+  std::error_code e;
+  fs::create_directories(path.parent_path(), e);
+  std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+}
+
+uint32_t get32(const std::vector<uint8_t>& b, size_t at) {
+  uint32_t v = 0;
+  if (at + 4 <= b.size()) std::memcpy(&v, b.data() + at, 4);
+  return v;
+}
+void put32(std::vector<uint8_t>& b, size_t at, uint32_t v) {
+  if (b.size() < at + 4) b.resize(at + 4);
+  std::memcpy(b.data() + at, &v, 4);
+}
+void put16(std::vector<uint8_t>& b, size_t at, uint16_t v) {
+  if (b.size() < at + 2) b.resize(at + 2);
+  std::memcpy(b.data() + at, &v, 2);
+}
+
+// the messages waiting in a box's outbox (its files other than BoxInfo and OBIndex), at most 8
+std::vector<std::vector<uint8_t>> outbox_messages(const fs::path& root, uint32_t title) {
+  std::vector<std::vector<uint8_t>> out;
+  std::error_code e;
+  std::vector<fs::path> files;
+  for (const auto& entry : fs::directory_iterator(path_of(root, title, kOutboxDir), e))
+    if (entry.is_regular_file() && entry.path().filename().string().front() == '_') files.push_back(entry.path());
+  std::sort(files.begin(), files.end());
+  for (const auto& f : files)
+    if (out.size() < 8) out.push_back(load(f));
+  return out;
+}
+
+// what cecd makes of a box file a title writes with the "check" flag (and of the outbox index SetData gives):
+// the right magic, the sizes and counts it keeps itself, the box list with the title's box in it
+void check_and_update(const fs::path& root, uint32_t title, uint32_t type, std::vector<uint8_t>& data) {
+  switch (type) {
+  case kMboxList: {
+    if (data.size() < kListSize) data.resize(kListSize);
+    if (get32(data, 0) != 0x6868) std::fill(data.begin(), data.end(), 0), put16(data, 0, 0x6868);
+    put16(data, 4, 1); // version
+    uint16_t boxes = static_cast<uint16_t>(get32(data, 8));
+    std::vector<std::string> names;
+    if (title) {
+      names.push_back(box_name(title));
+    } else { // a list rebuilt from the boxes there are
+      boxes = 0;
+      std::error_code e;
+      for (const auto& entry : fs::directory_iterator(path_of(root, 0, kRootDir), e))
+        if (entry.is_directory()) names.push_back(entry.path().filename().string());
+    }
+    for (const std::string& name : names) {
+      bool there = false;
+      for (uint32_t i = 0; i < boxes && i < kListBoxes; ++i)
+        there |= std::strncmp(reinterpret_cast<const char*>(data.data() + 0x0C + i * 16), name.c_str(), 16) == 0;
+      if (there || boxes >= kListBoxes) continue;
+      std::memset(data.data() + 0x0C + boxes * 16, 0, 16);
+      std::memcpy(data.data() + 0x0C + boxes * 16, name.data(), std::min<size_t>(name.size(), 16));
+      ++boxes;
+    }
+    put16(data, 8, boxes);
+    break;
+  }
+  case kMboxInfo:
+    put16(data, 0, 0x6363);
+    break;
+  case kInboxInfo:
+  case kOutboxInfo: {
+    if (data.size() < kBoxInfoHeader) data.resize(kBoxInfoHeader);
+    put16(data, 0, 0x6262);
+    if (get32(data, 4) != data.size()) {
+      put32(data, 4, kBoxInfoHeader);
+      if (type == kOutboxInfo) put32(data, 0x14, 0);
+    }
+    if (!get32(data, 0x18)) put32(data, 0x18, get32(data, 0x10)); // the batch size: the box's message count
+    if (type == kOutboxInfo) { // the headers of the messages in the outbox, after its own
+      data.resize(kBoxInfoHeader);
+      uint32_t count = 0, box = 0;
+      for (const auto& message : outbox_messages(root, title)) {
+        if (message.size() < kMessageHeader) continue;
+        data.insert(data.end(), message.begin(), message.begin() + kMessageHeader);
+        ++count, box += static_cast<uint32_t>(message.size());
+      }
+      put32(data, 4, static_cast<uint32_t>(data.size())), put32(data, 0x14, count), put32(data, 0x0C, box);
+    }
+    break;
+  }
+  case kOutboxIndex: {
+    data.assign(kIndexHeader, 0);
+    put16(data, 0, 0x6767);
+    uint32_t count = 0;
+    for (const auto& message : outbox_messages(root, title))
+      if (message.size() >= kMessageId + 8) {
+        data.insert(data.end(), message.begin() + kMessageId, message.begin() + kMessageId + 8);
+        ++count;
+      }
+    put32(data, 4, count);
+    break;
+  }
+  default: break;
+  }
+}
+
+} // namespace cec
+
+std::filesystem::path Services::cecd_root() const {
+  const char* user = std::getenv("CTRN_USER_DIR");
+  return std::filesystem::path(user ? user : "user") / "cec";
+}
+
+// cecd, StreetPass: this console never meets another, but the boxes a title makes are kept as the system module
+// keeps them in its save data (3dbrew "CECD Services", "CECD Save"): the box list, each box's info, inbox and
+// outbox with their infos and index, the messages a title leaves to send. A title checks them back (SM3DL turns
+// StreetPass on only if its box is there as cecd would have made it).
 bool Services::cecd(Kernel& kernel, uint32_t* c) {
+  namespace fs = std::filesystem;
   const uint32_t command = c[0] >> 16;
   for (auto& event : cecd_events_)
     if (!event) event = std::make_shared<Event>();
+  const fs::path root = cecd_root();
+  std::error_code e;
+  // the save data as a console has it from the factory: the folder and an empty box list
+  if (const fs::path list = cec::path_of(root, 0, cec::kMboxList); !fs::exists(list, e)) {
+    std::vector<uint8_t> empty(cec::kListSize, 0);
+    cec::put16(empty, 0, 0x6868), cec::put16(empty, 4, 1);
+    cec::save(list, empty);
+  }
+  const auto bytes_at = [&](uint32_t address, uint32_t size) {
+    std::vector<uint8_t> v(size);
+    if (size) kernel.memory().read(address, v.data(), size);
+    return v;
+  };
+  const auto give = [&](const std::vector<uint8_t>& bytes, uint32_t to, uint32_t size) {
+    const uint32_t n = std::min<uint32_t>(size, static_cast<uint32_t>(bytes.size()));
+    if (n) kernel.memory().write(to, bytes.data(), n);
+    return n;
+  };
+  // a request's buffers, told apart by their sizes (descriptor: size << 4 | access bits), from word `from` on
+  const auto buffer_of_size = [&](uint32_t from, uint32_t words, uint32_t size) -> uint32_t {
+    for (uint32_t i = from; i + 1 < from + words; i += 2)
+      if ((c[i] >> 4) == size) return c[i + 1];
+    return 0;
+  };
+  const auto fail = [&](uint32_t code, std::initializer_list<uint32_t> values = {}) {
+    reply(c, command, values);
+    c[1] = code;
+  };
+  // writes what a title gives to the file the last Open named, as cecd does: checked first when asked
+  const auto write_file = [&](std::vector<uint8_t> data, uint32_t flags) {
+    if (cecd_file_.empty() || cec::is_dir(cecd_type_)) return fail(cec::kNotAuthorized);
+    if (flags & 0x10) cec::check_and_update(root, cecd_title_, cecd_type_, data);
+    cec::save(cecd_file_, data);
+    reply(c, command);
+  };
+  const auto open = [&](uint32_t title, uint32_t type, uint32_t flags) {
+    cecd_title_ = title, cecd_type_ = type, cecd_flags_ = flags;
+    cecd_file_ = cec::path_of(root, title, type);
+  };
   switch (command) {
-  case 0x0001: reply(c, command); return true;
+  case 0x0001: { // Open(title, type, flags; pid): the file's size, or a folder's entries
+    open(c[1], c[2], c[3]);
+    if (cecd_file_.empty()) return fail(cec::kNoData, {0}), true;
+    if (cec::is_dir(cecd_type_)) {
+      // flags (3dbrew): 2 read, 4 write, 8 create, 0x10 check
+      if (!fs::is_directory(cecd_file_, e)) {
+        if (!(cecd_flags_ & 8)) return fail(cec::kNoData, {0}), true;
+        fs::create_directories(cecd_file_, e);
+      }
+      uint32_t entries = 0;
+      for (auto it = fs::directory_iterator(cecd_file_, e); it != fs::directory_iterator() && entries < 32; ++it) ++entries;
+      reply(c, command, {entries});
+      return true;
+    }
+    if (!fs::exists(cecd_file_, e)) cec::save(cecd_file_, {}); // a file is made as it is opened
+    if (cecd_type_ == cec::kMboxData + 50) { // the program id: cecd writes the title's own
+      std::vector<uint8_t> id(8, 0);
+      cec::put32(id, 0, program_id), cec::put32(id, 4, static_cast<uint32_t>(program_id >> 32));
+      cec::save(cecd_file_, id);
+    }
+    reply(c, command, {static_cast<uint32_t>(fs::file_size(cecd_file_, e))});
+    return true;
+  }
+  case 0x0002: // Read(size; buffer): the size read
+    if (cecd_file_.empty() || cec::is_dir(cecd_type_)) return fail(cec::kNotAuthorized, {0}), true;
+    reply(c, command, {give(cec::load(cecd_file_), c[3], c[1])});
+    return true;
+  case 0x0003: // ReadMessage(title, outbox, id size, size; id, buffer)
+  case 0x0004: { // ReadMessageWithHMAC(...; id, key, buffer)
+    const std::vector<uint8_t> id = bytes_at(buffer_of_size(5, command == 3 ? 4 : 6, c[3]), c[3]);
+    const fs::path path = cec::path_of(root, c[1], c[2] ? cec::kOutboxMessage : cec::kInboxMessage, id);
+    if (!fs::exists(path, e)) return fail(cec::kNoData, {0}), true;
+    reply(c, command, {give(cec::load(path), buffer_of_size(5, command == 3 ? 4 : 6, c[4]), c[4])});
+    return true;
+  }
+  case 0x0005: write_file(bytes_at(c[3], c[1]), cecd_flags_); return true; // Write(size; buffer)
+  case 0x0006: // WriteMessage(title, outbox, id size, size; buffer, id)
+  case 0x0007: { // WriteMessageWithHMAC(...; buffer, key, id)
+    // shortcut: the HMAC-SHA256 cecd puts after the body is not computed (no SHA-256 here); only another console
+    // checks it, and none is ever met
+    const uint32_t words = command == 6 ? 4 : 6;
+    const std::vector<uint8_t> message = bytes_at(buffer_of_size(5, words, c[4]), c[4]);
+    const std::vector<uint8_t> id = bytes_at(buffer_of_size(5, words, c[3]), c[3]);
+    cec::save(cec::path_of(root, c[1], c[2] ? cec::kOutboxMessage : cec::kInboxMessage, id), message);
+    reply(c, command);
+    return true;
+  }
+  case 0x0008: { // Delete(title, type, outbox, id size; id)
+    const uint32_t type = c[2];
+    fs::path path = cec::path_of(root, c[1], type);
+    if ((type == cec::kInboxMessage || type == cec::kOutboxMessage) && c[4])
+      path = cec::path_of(root, c[1], c[3] ? cec::kOutboxMessage : cec::kInboxMessage, bytes_at(c[6], c[4]));
+    if (path.empty()) return fail(cec::kNoData), true;
+    if (cec::is_dir(type)) fs::remove_all(path, e);
+    else fs::remove(path, e);
+    reply(c, command);
+    return true;
+  }
+  case 0x0009: // SetData(title, size, option; buffer): option 2 is the outbox index
+    if (c[3] == 2 && c[2]) {
+      std::vector<uint8_t> data = bytes_at(c[5], c[2]);
+      cec::check_and_update(root, c[1], cec::kOutboxIndex, data);
+      cec::save(cec::path_of(root, c[1], cec::kOutboxIndex), data);
+    }
+    reply(c, command);
+    return true;
+  case 0x000A: { // ReadData(size, type, ..., out at c[7]): the system's StreetPass settings, as a console sets them
+    // 1: the EULA version (cfg's block 0xD0000), 2: EULA agreed, 3: no parental control. A title reading
+    // "not agreed" refuses to turn StreetPass on
+    const uint32_t size = c[1], type = c[2], out = c[7];
+    const uint8_t data[2] = {static_cast<uint8_t>(type == 1 || type == 2), static_cast<uint8_t>(type == 1)};
+    if (out && size) kernel.memory().write(out, data, size < 2 ? size : 2);
+    reply(c, command);
+    return true;
+  }
   case 0x000B: // Start / Stop: a title waits for the state change
   case 0x000C:
     cecd_state_ = command == 0x000B ? 2 : 1;
@@ -1245,10 +2244,20 @@ bool Services::cecd(Kernel& kernel, uint32_t* c) {
     c[0] = header(command, 1, 2), c[1] = kOk, c[2] = 0, c[3] = handle;
     return true;
   }
-  case 0x0012: reply(c, command, {0}); return true; // OpenAndRead: the inbox reads empty
+  case 0x0011: // OpenAndWrite(size, title, type, flags; pid, buffer)
+    open(c[2], c[3], c[4]);
+    if (!cecd_file_.empty() && !cec::is_dir(cecd_type_)) write_file(bytes_at(c[8], c[1]), c[4]);
+    else fail(cec::kNotAuthorized);
+    return true;
+  case 0x0012: // OpenAndRead(size, title, type, flags; pid, buffer): the size read
+    open(c[2], c[3], c[4]);
+    if (cecd_file_.empty() || cec::is_dir(cecd_type_)) return fail(cec::kNotAuthorized, {0}), true;
+    if (!fs::exists(cecd_file_, e)) return fail(cec::kNoData, {0}), true;
+    reply(c, command, {give(cec::load(cecd_file_), c[8], c[1])});
+    return true;
   default:
-    // the rest of StreetPass (opening boxes, writing messages...) has nothing to
-    // do on a console that meets no other: success, outputs zeroed (as Zakuro)
+    // the rest (the info buffer, the daemon's state for the system) has nothing to give on a console that meets
+    // no other: success, outputs zeroed
     reply(c, command);
     for (int i = 2; i < 8; ++i) c[i] = 0;
     return true;

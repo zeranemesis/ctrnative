@@ -1,6 +1,8 @@
 #include "module.hpp"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -33,7 +35,9 @@ bool Module::load(const std::string& path, const uint8_t* code, uint32_t base, u
   }
   auto symbol = [&](const char* name) { return reinterpret_cast<const void*>(GetProcAddress(library, name)); };
 #else
-  void* library = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+  // CTRN_MODULE_FILE (android.cpp): the module copied out of the game's folder, loaded in place of path
+  const char* file = std::getenv("CTRN_MODULE_FILE");
+  void* library = dlopen(file && *file ? file : path.c_str(), RTLD_NOW | RTLD_LOCAL);
   if (!library) {
     error = "cannot load " + path + ": " + dlerror();
     return false;
@@ -69,6 +73,17 @@ bool Module::load(const std::string& path, const uint8_t* code, uint32_t base, u
       error = "the module's entries are not sorted";
       return false;
     }
+  // every entry by its address, one slot per byte (Thumb entries are odd): an indirect jump of the game found in one
+  // read (the binary search was 6 % of the Thor's time); built once, read by all the game's threads. Not past a
+  // spread of 16 MiB (128 MiB of slots: lookup searches then)
+  const uint32_t first = entries_[0].address, span = entries_[count_ - 1].address - first;
+  if (span < (16u << 20)) {
+    dense_base_ = first;
+    dense_.assign(span + 1, nullptr);
+    for (uint32_t i = 0; i < count_; ++i) dense_[entries_[i].address - first] = entries_[i].code;
+  }
+  std::printf("[host] entries %08x-%08x: %s\n", first, first + span,
+              dense_.empty() ? "searched (too spread)" : "found in one read");
   return true;
 }
 
@@ -91,7 +106,11 @@ Code find(const Entry* entries, uint32_t count, uint32_t address) {
 } // namespace
 
 Code Module::lookup(uint32_t address) const {
-  if (Code code = find(entries_, count_, address)) return code;
+  if (!dense_.empty()) {
+    if (const uint32_t at = address - dense_base_; at < dense_.size() && dense_[at]) return dense_[at];
+  } else if (Code code = find(entries_, count_, address)) {
+    return code;
+  }
   for (const Placed& p : placed_) // a module's entries are offsets from where it was loaded
     if (address - p.base < p.size) return find(p.module->entries, p.module->count, address - p.base);
   return nullptr;

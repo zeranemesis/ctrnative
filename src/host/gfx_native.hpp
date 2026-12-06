@@ -6,6 +6,7 @@
 // of the host's: what it sets in picanative, directly. Its mark (register 0x2F0, which the PICA200 has not) goes where
 // the game writes its commands, so that lists the game records and replays carry it too; picanative runs the
 // operation where the mark is. One not done (yet) runs as the game's own code.
+#include "engine_interp.hpp"
 #include "kernel.hpp"
 
 #include <picanative/api.h>
@@ -56,9 +57,42 @@ public:
     kGameDraw = 29,
     kGameVertexFormat = 30, // after the game's function
     kAroundFirst = 31,      // 31-41: around the game's function (tools/ctrn.py AROUND_NATIVES)
+    // 50-62: engine-level 144 Hz decoupled rendering hooks (sm3dl_144hz.c)
+    kEngineQuery = 50,
+    kEngineTickStart = 51,
+    kEngineSubframeBegin = 52,
+    kEngineSubframeEnd = 53,
+    kEngineSubframePresent = 54,
+    kEngineCamera = 55,
+    kEngineLightMulBegin = 56,
+    kEnginePtclBegin = 57,
+    kEnginePtclKill = 58,
+    kEnginePtclTimeBegin = 59,
+    kEngineLightMulEnd = 60,
+    kEnginePtclEnd = 61,
+    kEnginePtclTimeEnd = 62,
+    kEngineSubframePace = 63,
+    kEngineLytMtxBegin = 64,
+    kEngineLytMtxEnd = 65,
+    kEngineCpuPtclBegin = 66,
+    kEngineCpuPtclEnd = 67,
+    kEngineVshUniformBegin = 68,
+    kEngineVshUniformEnd = 69,
+    kEngineVshRecordBaked = 70,
+    kEngineCalc = 72,       // r0 1: the step begins; 0: it is done, r1..r2 what it wrote into the list
+    kEngineCalcReplay = 73, // r0: the address of the list's cursor; the step's commands written there again
+    kEngineBottomKept = 75, // the game draws its bottom screen at a step's last image only: the last one made is shown
+    kEngineStepWait = 74,   // the game is about to wait for the refresh that ends its step (EngineInterp::step_waiting)
+    kEngineRows3 = 71, // kGfxRows3 for a game where it is right only while the engine mode draws (Mario Kart 7)
+    kEngineNativeFrame = 76, // true native-Hz frame present & metronomic pace (zero interpolation)
+    kEngineRows3Keyed = 77, // kEngineRows3 for a matrix sent from a copy on the stack: r3 the name it is followed by
+    kEngineRows3DataKeyed = 78, // the same for kGfxRows3Data (no header)
+    kEngineAhead = 79, // r0 0: does the game draw an image while the one before's list runs (CTRN_ENGINE_AHEAD)? 1: it goes to wait for that list
+    kEngineQuietJob = 80, // r0: 8 words, a request of the GPU's queue (id, its 7 words), run now without its interrupts (Gsp::run_quiet)
   };
 
   GfxNatives(Kernel& kernel, pn_engine* engine);
+  void set_engine_interp(EngineInterp* interp) { engine_interp_ = interp; }
   // a call handed over: true when done here, false to run the game's own function
   bool call(Thread& thread, uint32_t which);
   // how often each one was called, and how often done here
@@ -112,12 +146,14 @@ private:
 
   Kernel& kernel_;
   pn_engine* engine_;
+  EngineInterp* engine_interp_ = nullptr;
   // operations by number - 1; by what they do, to reuse one
   // shortcut: never forgotten; menus animating make new ones for good, evict the unused if memory grows
   struct Op {
     std::vector<uint32_t> words;
     uint32_t refs = 0, generation = 0; // refs: holders other than frames, and operations that run it
     uint64_t frame = 0;                // the last frame a mark of it was made in (frames hold by this stamp)
+    pn_operation* native = nullptr;    // the words made once into picanative's operation: what runs at its marks
     bool live = false;
   };
   struct WordsHash {
@@ -135,8 +171,18 @@ private:
   std::unordered_map<uint64_t, std::unordered_set<uint32_t>> holders_;
   uint64_t frame_ = 0;
   uint32_t recording_ = 0;     // the list nngx records, or 0
-  std::recursive_mutex mutex_; // game threads call, picanative runs (an operation may run others)
-  static constexpr uint32_t kNatives = 64; // numbers below this
+  std::recursive_mutex mutex_; // game threads call
+  // the operations' table alone: picanative runs them (run, an operation may run others), on Gsp's worker with
+  // CTRN_GPU_THREAD, while a game thread is in call() with mutex_ and may wait for the engine. Never held while
+  // asking for the engine's lock.
+  std::recursive_mutex ops_mutex_;
+  // run()'s own view of the table, read with no lock: each number's operation, or null (none, or beyond the
+  // table: then run() looks under ops_mutex_). An operation freed is destroyed 8 frames later (graveyard_): a
+  // run that read its pointer just before ends long before.
+  static constexpr uint32_t kFast = 1u << 16;
+  std::unique_ptr<std::atomic<pn_operation*>[]> fast_ = std::make_unique<std::atomic<pn_operation*>[]>(kFast);
+  std::vector<std::pair<uint64_t, pn_operation*>> graveyard_;
+  static constexpr uint32_t kNatives = 128; // power of two (call() masks with kNatives - 1)
   std::array<uint64_t, kNatives> calls_{}, done_{};
   uint64_t unknown_marks_ = 0;
   // CTRN_GFX_PROFILE

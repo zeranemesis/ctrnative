@@ -1,14 +1,29 @@
 """Compiles a game's 3dsrecomp output (generate <rom> <dir>) into the module ctrnative loads.
 usage: python tools/build_module.py <recomp dir> <module.dll|.so> [--compiler clang] [--jobs n]
-Objects are kept next to the module and rebuilt only when their C file or the flags change."""
-import argparse, concurrent.futures, hashlib, json, os, subprocess, sys
+Objects are kept next to the module and rebuilt only when their C file, the headers holding code it includes or the
+flags change."""
+import argparse, concurrent.futures, hashlib, json, os, re, subprocess, sys
 from pathlib import Path
 
 FLAGS = ["-O2", "-ffp-contract=off", "-fno-math-errno", "-w"]  # the game's float results, bit for bit
 
 
-def digest(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+def digest(path, include, seen=None):
+    """the file's bytes and those of the generated headers it includes that hold code: overrides.h's originals
+    name the function holding the replaced address, which moves when the analysis does while natives.c stays the
+    same (Mario Sports Superstars' kept natives.o called f_00222970, gone into f_0026AD20). recomp.h is in the
+    flags' key; the prototypes of *functions.h change no object (a call to a function gone changes its file)"""
+    seen = set() if seen is None else seen
+    data = path.read_bytes()
+    h = hashlib.sha256(data)
+    for name in re.findall(rb'^\s*#\s*include\s+"([^"]+)"', data, re.M):
+        header = path.parent / name.decode()
+        header = header if header.is_file() else include / name.decode()  # as -I finds it, for hand/
+        if header.name == "recomp.h" or header.name.endswith("functions.h") or header in seen or not header.is_file():
+            continue
+        seen.add(header)
+        h.update(digest(header, include, seen).encode())
+    return h.hexdigest()
 
 
 def main():
@@ -17,13 +32,15 @@ def main():
     parser.add_argument("module", type=Path)
     parser.add_argument("--compiler", default="clang")
     parser.add_argument("--jobs", type=int, default=os.cpu_count() or 4)
+    parser.add_argument("--flags", default="", help="more compiler flags, e.g. \"-O3 -mcpu=cortex-a710\" for a target")
     args = parser.parse_args()
     recomp, module = args.recomp.resolve(), args.module.resolve()
     if not (recomp / "entries.c").is_file():
         sys.exit(f"{recomp}: no entries.c, run 3dsrecomp generate first")
     objects = module.parent / (module.stem + "-objects")
     objects.mkdir(parents=True, exist_ok=True)
-    key = hashlib.sha256(json.dumps([args.compiler, FLAGS, digest(recomp / "recomp.h")]).encode()).hexdigest()
+    flags = FLAGS + (["-fPIC"] if module.suffix == ".so" else []) + args.flags.split()  # -fPIC: a shared library on Linux and Android
+    key = hashlib.sha256(json.dumps([args.compiler, flags, hashlib.sha256((recomp / "recomp.h").read_bytes()).hexdigest()]).encode()).hexdigest()
     cache_path = objects / "cache.json"
     cache = json.loads(cache_path.read_text()) if cache_path.exists() else {}
     known = cache.get("files", {}) if cache.get("key") == key else {}
@@ -31,7 +48,7 @@ def main():
     sources = sorted(recomp.glob("*.c")) + sorted(recomp.glob("hand/*.c"))
     todo, files = [], {}
     for source in sources:
-        obj, h = objects / (source.stem + ".o"), digest(source)
+        obj, h = objects / (source.stem + ".o"), digest(source, recomp)
         if known.get(source.name) == h and obj.is_file():
             files[source.name] = h
         else:
@@ -42,7 +59,7 @@ def main():
         source, obj, h = item
         log = obj.with_suffix(".log")
         with log.open("w", encoding="utf-8") as out:
-            subprocess.run([args.compiler, *FLAGS, "-I", str(recomp), "-c", str(source), "-o", str(obj)],
+            subprocess.run([args.compiler, *flags, "-I", str(recomp), "-c", str(source), "-o", str(obj)],
                            stdout=out, stderr=subprocess.STDOUT, check=True)
         return source.name, h
 
@@ -61,7 +78,7 @@ def main():
     rsp = objects / "objects.rsp"
     rsp.write_text("\n".join('"' + (objects / (s.stem + ".o")).as_posix() + '"' for s in sources))
     temporary = module.with_name("pending-" + module.name)
-    subprocess.run([args.compiler, *FLAGS, "-shared", "-o", str(temporary), "@" + str(rsp)], check=True)
+    subprocess.run([args.compiler, *flags, "-shared", "-o", str(temporary), "@" + str(rsp)], check=True)
     os.replace(temporary, module)  # a module in use stays whole: the new one only lands complete
     print("built", module)
 

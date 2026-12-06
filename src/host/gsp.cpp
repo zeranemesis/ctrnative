@@ -1,7 +1,15 @@
 #include "gsp.hpp"
+#include "profiler.hpp"
 #include "trace.hpp"
 
+#include <algorithm>
+#if defined(__ANDROID__)
+#include <dlfcn.h>
+#include <unistd.h>
+#endif
+#include <cstdio>
 #include <chrono>
+#include <thread>
 
 #include <cstdlib>
 #include <cstring>
@@ -49,6 +57,19 @@ void Gsp::interrupt(Interrupt id) {
   uint8_t state[2];
   m.read(queue, state, 2);
   const uint32_t index = state[0], count = state[1];
+  // a refresh the title's interrupt thread has not taken yet is not queued twice. On the console that thread (a high
+  // priority) takes each at once, so there is never more than one waiting; here the host can starve it (a busy
+  // machine), and refreshes queued by the dozen filled the queue: a command list's or a transfer's end, dropped,
+  // was never seen (Super Mario 3D Land lost its P3D and PSC1 so under CTRN_TEST_STALL)
+  uint8_t entries[0x34];
+  m.read(queue + 0xC, entries, sizeof entries);
+  if (id == kPdc0 || id == kPdc1)
+    for (uint32_t i = 0; i < count && i < 0x34; ++i)
+      if (entries[(index + i) % 0x34] == id) {
+        ++refreshes_not_queued;
+        if (event_ && event_->kind == Object::Kind::Event) kernel_.signal(static_cast<Event&>(*event_));
+        return;
+      }
   if (count >= 0x34) { // full: the hardware sets the error byte and drops it
     const uint8_t one = 1;
     m.write(queue + 2, &one, 1);
@@ -80,6 +101,23 @@ std::array<pn_screen, 2> Gsp::screens() const {
   return out;
 }
 
+void Gsp::note_top(uint32_t left, uint32_t right) {
+  if (left && std::find(top_left_.begin(), top_left_.end(), left) == top_left_.end()) top_left_.push_back(left);
+  if (right && right != left && std::find(top_right_.begin(), top_right_.end(), right) == top_right_.end())
+    top_right_.push_back(right);
+  if (top_left_.size() > 16 || top_right_.size() > 16) top_left_.clear(), top_right_.clear(); // a game changing them: learnt again
+}
+
+bool Gsp::right_eye(uint32_t output) const {
+  return std::find(top_right_.begin(), top_right_.end(), output) != top_right_.end() &&
+         std::find(top_left_.begin(), top_left_.end(), output) == top_left_.end();
+}
+
+bool Gsp::right_only(uint32_t output) const {
+  static const bool keep = std::getenv("CTRN_KEEP_RIGHT_EYE") != nullptr;
+  return !keep && !stereo_ && right_eye(output);
+}
+
 void Gsp::apply_framebuffer_updates() {
   const uint32_t base = shared();
   if (!base) return;
@@ -90,6 +128,7 @@ void Gsp::apply_framebuffer_updates() {
     if (!((head >> 8) & 0xFF)) continue;
     const uint32_t entry = record + 4 + index * 0x1C;
     const uint32_t left = physical(m.read32(entry + 4)), right = physical(m.read32(entry + 8));
+    if (s == 0) note_top(left, right);
     const uint32_t lcd = kLcd[s];
     registers_[(lcd + (index ? kBLeft : kALeft)) / 4] = left;
     registers_[(lcd + (index ? kBRight : kARight)) / 4] = right;
@@ -107,6 +146,8 @@ void Gsp::apply_framebuffer_updates() {
 // waiting) has its ring held until the next refresh, which paces it as the
 // console's slower GPU would (as Zakuro)
 bool Gsp::outdrawn() {
+  static const bool unlocked_env = std::getenv("CTRN_UNLOCK_FPS") != nullptr;
+  if (unlocked_env || (engine_interp_ && engine_interp_->enabled())) return false;
   const uint32_t base = shared();
   if (!base || held_) return held_;
   Memory& m = kernel_.memory();
@@ -128,73 +169,342 @@ struct Timed {
   std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
   ~Timed() { total += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(); }
 };
+struct TimedEngine {
+  Gsp& gsp;
+  uint32_t id = 0xFFFF; // the request, the screen refresh if none
+  std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+  ~TimedEngine() {
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    if (id & 0x100) goto told; // a command of the queue, within a request: counted with it
+    gsp.engine_seconds += seconds, gsp.engine_longest = std::max(gsp.engine_longest, seconds);
+    gsp.engine_long += seconds > 0.008;
+  told:
+    // PN_LOG_SLOW=1: which request it was (the engine says where a command list's time went)
+    static const bool log = std::getenv("PN_LOG_SLOW") != nullptr;
+    if (log && seconds > 0.008) std::fprintf(stderr, "[host] slow GPU request %04x: %.0f ms\n", id, 1000 * seconds);
+  }
+};
 } // namespace
+
+void Gsp::post(Interrupt id) {
+  if (quiet_) return;
+  if (std::this_thread::get_id() != worker_.get_id()) return interrupt(id);
+  std::lock_guard<std::mutex> hold(jobs_mutex_);
+  ended_.push_back(id);
+  has_ended_ = true;
+}
+
+void Gsp::deliver() {
+  if (!has_ended_.load(std::memory_order_relaxed)) return; // every pass asks
+  std::vector<Interrupt> ended;
+  {
+    std::lock_guard<std::mutex> hold(jobs_mutex_);
+    if (working_ || !jobs_.empty()) return;
+    has_ended_.store(false, std::memory_order_relaxed);
+    ended.swap(ended_);
+  }
+  for (Interrupt id : ended) interrupt(id);
+}
+
+// CTRN_TEST_GPU_DEFER=1, a test (fixed step, no worker): with CTRN_ENGINE_AHEAD an image's requests are kept until
+// the game goes to wait for them, the latest the worker could run them: it has drawn its whole next image meanwhile
+static bool deferring(const EngineInterp* interp) {
+  static const bool asked = std::getenv("CTRN_TEST_GPU_DEFER") != nullptr;
+  return asked && interp && interp->list_flying();
+}
+
+void Gsp::drain() {
+  if (!threaded_) {
+    while (!jobs_.empty()) {
+      const Job job = jobs_.front();
+      jobs_.pop_front(), --pending_;
+      execute(job);
+    }
+    return;
+  }
+  {
+    std::unique_lock<std::mutex> hold(jobs_mutex_);
+    jobs_idle_.wait(hold, [&] { return jobs_.empty() && !working_; });
+  }
+  deliver();
+}
+
+void Gsp::work() {
+  profiler::enroll("gpu"); // CTRN_PROFILE: the worker's own share (the command lists, picanative, the driver)
+#if defined(__ANDROID__)
+  // Android's performance hints (Android 12+, found by name: the APK starts on 9): this thread's work an image told to
+  // the system against a target it does not meet, so the scheduler gives it a fast core at a high frequency. Measured
+  // on the AYN Thor: the fastest core stayed idle at 1.8 GHz while this thread, the one everything waits for, ran on
+  // slower ones whose frequency went up and down (pinning it there was refused).
+  using Report = int (*)(void*, int64_t);
+  Report hint_report = nullptr;
+  void* hint_session = nullptr;
+  if (void* lib = dlopen("libandroid.so", RTLD_NOW)) {
+    const auto manager = reinterpret_cast<void* (*)()>(dlsym(lib, "APerformanceHint_getManager"));
+    const auto create = reinterpret_cast<void* (*)(void*, const int32_t*, size_t, int64_t)>(dlsym(lib, "APerformanceHint_createSession"));
+    hint_report = reinterpret_cast<Report>(dlsym(lib, "APerformanceHint_reportActualWorkDuration"));
+    const int32_t tid = gettid();
+    if (manager && create && hint_report)
+      if (void* m = manager()) hint_session = create(m, &tid, 1, 4000000);
+    std::fprintf(stderr, "[gsp-worker] performance hints: %s%c", hint_session ? "on" : "not there", 10);
+  }
+  int64_t hint_ns = 0;
+  int hint_lists = 0;
+#endif
+  for (;;) {
+    Job job;
+    {
+      // the next request follows the last one's interrupt within a fraction of a millisecond: looked for a while
+      // before sleeping (a sleeping thread's wake cost more than the wait)
+      for (const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(300);
+           pending_.load(std::memory_order_relaxed) == 0 && std::chrono::steady_clock::now() < until;)
+        std::this_thread::yield();
+      std::unique_lock<std::mutex> hold(jobs_mutex_);
+      jobs_wake_.wait(hold, [&] { return !jobs_.empty() || leaving_.load(); });
+      if (jobs_.empty()) return;
+      job = jobs_.front();
+      jobs_.pop_front();
+      --pending_;
+      working_ = true;
+    }
+    // CTRN_GPU_THREAD_LOG=1: every 480 command lists, the worker's time a list (with its fills and transfers) and
+    // the share of the time it was at work (near 100 %: it is what holds the game back)
+    static const bool log = std::getenv("CTRN_GPU_THREAD_LOG") != nullptr;
+    static auto since = std::chrono::steady_clock::now();
+    static double busy = 0;
+    static int lists = 0;
+#if defined(__ANDROID__)
+    const auto hint_from = std::chrono::steady_clock::now();
+#endif
+    // CTRN_TEST_LIST_DELAY_US=n, a test: each list read n microseconds late (the game has gone on writing meanwhile)
+    static const int delay_us = std::getenv("CTRN_TEST_LIST_DELAY_US") ? std::atoi(std::getenv("CTRN_TEST_LIST_DELAY_US")) : 0;
+    if (delay_us > 0 && job.id == 0x01) std::this_thread::sleep_for(std::chrono::microseconds(delay_us));
+    const auto began = log ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    static double waited = 0; // for the engine's lock (a game thread showing a picture holds it)
+    if (log) {
+      pn_lock(engine_);
+      waited += std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+    }
+    execute(job);
+    if (log) pn_unlock(engine_);
+#if defined(__ANDROID__)
+    if (hint_session) { // every 7 lists (about an image): the time they took
+      hint_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - hint_from).count();
+      if (job.id == 0x01 && ++hint_lists == 7) hint_report(hint_session, std::max<int64_t>(hint_ns, 1)), hint_ns = 0, hint_lists = 0;
+    }
+#endif
+    if (log) {
+      const auto ended = std::chrono::steady_clock::now();
+      busy += std::chrono::duration<double>(ended - began).count();
+      if (job.id == 0x01 && ++lists == 480) {
+        const double wall = std::chrono::duration<double>(ended - since).count();
+        std::fprintf(stderr, "[gsp-worker] %.2f ms a list (of it %.2f waiting for the engine's lock), at work %.0f %% of the time, %.1f lists a second%c",
+                     1000 * busy / lists, 1000 * waited / lists, 100 * busy / wall, lists / wall, 10);
+        busy = 0, waited = 0, lists = 0, since = ended;
+      }
+    }
+    bool idle = false;
+    {
+      std::lock_guard<std::mutex> hold(jobs_mutex_);
+      working_ = false;
+      idle = jobs_.empty();
+    }
+    if (idle) {
+      jobs_idle_.notify_all();
+      // its interrupts go out at the kernel's next pass (on_pass), which wake() asks for. Trying for the kernel's lock
+      // from here did not do: measured on the Thor, this thread spent 84 % of its time trying, the game waiting
+      if (auto lock = kernel_.try_lock()) kernel_.nudge();
+      else kernel_.wake();
+    }
+  }
+}
+
+Gsp::~Gsp() {
+  leaving_ = true;
+  kernel_.on_pass = nullptr;
+  jobs_wake_.notify_all();
+  if (worker_.joinable()) worker_.join();
+}
+
+void Gsp::run_quiet(uint32_t id, const uint32_t* d) {
+  drain();
+  if (id == 0x100 || id == 0x101) {
+    Memory& m = kernel_.memory();
+    if (id == 0x100 && d[1] <= (8u << 20)) {
+      quiet_kept_.resize(d[1]), quiet_kept_at_ = d[0];
+      pn_sync_for_cpu(engine_, physical(d[0]), d[1]);
+      m.read(d[0], quiet_kept_.data(), d[1]);
+    } else if (id == 0x101 && quiet_kept_at_) {
+      pn_cpu_wrote(engine_, physical(quiet_kept_at_), static_cast<uint32_t>(quiet_kept_.size())); // before the write, as for a DMA
+      m.write(quiet_kept_at_, quiet_kept_.data(), static_cast<uint32_t>(quiet_kept_.size()));
+      quiet_kept_at_ = 0;
+    }
+    return;
+  }
+  Job job{};
+  job.id = id;
+  std::copy(d, d + 7, job.d);
+  // as run_ring does: the engine mode places the list's matrices for this image; the right eye's transfer left out
+  const bool patched = id == 0x01 && engine_interp_ && engine_interp_->cmdlist_begin(physical(d[0] & ~7u), d[1] & ~3u);
+  if (id == 0x03) {
+    job.skip = right_only(physical(d[1]));
+    job.right = (d[3] >> 16) == 0x0190u && right_eye(physical(d[1]));
+  }
+  quiet_ = true;
+  execute(job);
+  quiet_ = false;
+  if (patched) engine_interp_->cmdlist_end();
+}
+
+void Gsp::execute(const Job& job) {
+  const uint32_t* d = job.d;
+  switch (job.id) {
+  case 0x01: // ProcessCommandList(address, size)
+    {
+      static const bool log_slow = std::getenv("PN_LOG_SLOW") != nullptr;
+      const auto t0 = std::chrono::steady_clock::now();
+      { Timed t{kind_seconds[0]}; pn_command_list(engine_, physical(d[0] & ~7u), d[1] & ~3u); }
+      const auto t1 = std::chrono::steady_clock::now();
+      post(kP3d);
+      if (log_slow && std::chrono::steady_clock::now() - t0 > std::chrono::milliseconds(8))
+        std::fprintf(stderr, "[host] slow list: the renderer %.1f ms, its interrupt %.1f ms%c",
+                     std::chrono::duration<double, std::milli>(t1 - t0).count(),
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count(), 10);
+    }
+    break;
+  case 0x02: // MemoryFill(start0, value0, end0, start1, value1, end1, controls)
+    for (int bank = 0; bank < 2; ++bank) {
+      const uint32_t start = d[bank * 3], value = d[bank * 3 + 1], end = d[bank * 3 + 2];
+      if (!start || end <= start) continue;
+      const uint32_t p = physical(start);
+      Timed t{kind_seconds[3]};
+      pn_memory_fill(engine_, p, p + (end - start), value, fill_width(d[6] >> (bank * 16)));
+      post(bank ? kPsc1 : kPsc0);
+    }
+    break;
+  case 0x03: // DisplayTransfer(input, output, input dims, output dims, flags)
+    if (!job.skip) {
+      const auto start = std::chrono::steady_clock::now();
+      pn_display_transfer(engine_, physical(d[0]), physical(d[1]), d[2], d[3], d[4]);
+      const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+      kind_seconds[5] += took;
+      // CTRN_SVC_STATS: the time each kind of transfer (dimensions, flags) takes
+      static const bool stats = std::getenv("CTRN_SVC_STATS") != nullptr;
+      if (stats) {
+        auto& [count, total] = transfer_kinds[{d[2], d[3], d[4]}];
+        ++count, total += took;
+      }
+    }
+    // the bottom screen's picture: 320 lines of 240 pixels, or of 256 (Mario Kart 7)
+    if (!job.skip && (d[3] == 0x014000F0u || d[3] == 0x01400100u)) made_bottom_.store(physical(d[1]), std::memory_order_relaxed);
+    // the top screen's: 400 lines (240 wide, or 480 with both eyes as Mario Golf makes it)
+    if (!job.skip && (d[3] >> 16) == 0x0190u) (job.right ? made_top_right_ : made_top_any_).store(physical(d[1]), std::memory_order_relaxed);
+    if (!job.skip && show_pictures.load(std::memory_order_relaxed) && on_picture) {
+      if (d[3] == 0x019000F0u || d[3] == 0x032000F0u) made_top_ = physical(d[1]);
+      if (d[3] == 0x014000F0u && made_top_) { // the bottom screen's: the image is whole
+        std::array<pn_screen, 2> made = screens();
+        made[0].address = made[0].right = made_top_;
+        made[1].address = made[1].right = physical(d[1]);
+        on_picture(made);
+      }
+    }
+    post(kPpf);
+    break;
+  case 0x04: // TextureCopy(input, output, size, input gap, output gap)
+    { Timed t{kind_seconds[6]}; pn_texture_copy(engine_, physical(d[0]), physical(d[1]), d[2], d[3], d[4]); }
+    post(kPpf);
+    break;
+  case 0x108: // FlushDataCache(address, size), from handle()
+    { Timed t{kind_seconds[1]}; pn_cpu_flushed(engine_, d[0], d[1]); }
+    break;
+  default: break;
+  }
+}
 
 void Gsp::run_ring() {
   const uint32_t base = shared();
   if (!base) return;
+  // CTRN_TEST_GPU_THREAD_FIXED=1, a test: the worker in fixed step too (a game that says when it waits for a list, native 79)
+  static const bool asked = std::getenv("CTRN_GPU_THREAD") != nullptr &&
+                            (std::getenv("CTRN_FIXED_STEP") == nullptr || std::getenv("CTRN_TEST_GPU_THREAD_FIXED") != nullptr);
+  if (asked && !threaded_) {
+    threaded_ = true;
+    kernel_.on_pass = [this] { deliver(); };
+    worker_ = std::thread([this] { work(); });
+  }
   Memory& m = kernel_.memory();
   const uint32_t ring = base + kRing; // client 0
   for (;;) {
     const uint32_t control = m.read32(ring), index = control & 0xFF, count = (control >> 8) & 0xFF;
     if (!count) break;
     const uint32_t entry = ring + 0x20 + (index % 15) * 0x20;
-    const uint32_t id = m.read32(entry) & 0xFF;
-    uint32_t d[7];
-    m.read(entry + 4, d, sizeof d);
+    Job job{};
+    job.id = m.read32(entry) & 0xFF;
+    uint32_t* d = job.d;
+    m.read(entry + 4, d, sizeof job.d);
     m.write32(ring, (index + 1) % 15 | (count - 1) << 8); // taken before it runs
-    switch (id) {
+    TimedEngine each{*this, 0x100 | job.id}; // PN_LOG_SLOW: the queue's command (0 DMA, 1 list, 2 fill, 3 transfer, 4 copy)
+    bool patched = false, at_once = !threaded_ && !deferring(engine_interp_);
+    switch (job.id) {
     case 0x00: { // RequestDma(source, destination, size)
+      drain();
       std::vector<uint8_t> bytes(d[2]);
       pn_sync_for_cpu(engine_, physical(d[0]), d[2]);
       pn_cpu_wrote(engine_, physical(d[1]), d[2]);
       m.read(d[0], bytes.data(), d[2]);
       m.write(d[1], bytes.data(), d[2]);
       interrupt(kDma);
+      continue;
+    }
+    case 0x01: { // ProcessCommandList(address, size)
+      const uint32_t cva = d[0] & ~7u, csz = d[1] & ~3u;
+      if (trace::on()) trace::submitted(m, cva, csz);
+      // a list the engine mode patches in the game's memory around its run: at once, the memory put back after
+      if (engine_interp_ && engine_interp_->cmdlist_mode()) drain(), at_once = true;
+      patched = engine_interp_ && engine_interp_->cmdlist_begin(physical(cva), csz);
+      if (patched || !engine_interp_ || !engine_interp_->in_intermediate()) dirty_since_transfer_ = true;
       break;
     }
-    case 0x01: // ProcessCommandList(address, size)
-      if (trace::on()) trace::submitted(m, d[0] & ~7u, d[1] & ~3u);
-      { Timed t{kind_seconds[0]}; pn_command_list(engine_, physical(d[0] & ~7u), d[1] & ~3u); }
-      interrupt(kP3d);
+    case 0x03: { // DisplayTransfer(input, output, input dims, output dims, flags)
+      const bool is_bottom_fb = (d[3] == 0x014000F0u);
+      const bool is_top_fb = (d[3] == 0x019000F0u || d[3] == 0x032000F0u);
+      job.skip = is_bottom_fb && engine_interp_ && engine_interp_->pure_replay() &&
+                 engine_interp_->in_intermediate() && engine_interp_->cur_sub_idx() > 0u && !dirty_since_transfer_;
+      job.skip = job.skip || (is_top_fb && right_only(physical(d[1])));
+      job.right = (d[3] >> 16) == 0x0190u && right_eye(physical(d[1]));
+      if ((is_top_fb || is_bottom_fb) && engine_interp_ && engine_interp_->in_intermediate())
+        dirty_since_transfer_ = false;
       break;
-    case 0x02: // MemoryFill(start0, value0, end0, start1, value1, end1, controls)
-      for (int bank = 0; bank < 2; ++bank) {
-        const uint32_t start = d[bank * 3], value = d[bank * 3 + 1], end = d[bank * 3 + 2];
-        if (!start || end <= start) continue;
-        const uint32_t p = physical(start);
-        Timed t{kind_seconds[3]};
-        pn_memory_fill(engine_, p, p + (end - start), value, fill_width(d[6] >> (bank * 16)));
-        interrupt(bank ? kPsc1 : kPsc0);
-      }
-      break;
-    case 0x03: // DisplayTransfer(input, output, input dims, output dims, flags)
+    }
+    case 0x02: case 0x04: break;
+    default: continue; // 0x05 CacheFlush: memory is coherent
+    }
+    if (at_once) {
+      // PN_LOG_SLOW=1: a request over 4 ms, split between its run and the engine mode putting the list back
+      static const bool log_slow = std::getenv("PN_LOG_SLOW") != nullptr;
+      const auto run_at = std::chrono::steady_clock::now();
+      execute(job);
+      const auto ran_at = std::chrono::steady_clock::now();
+      if (patched) engine_interp_->cmdlist_end();
+      if (log_slow && std::chrono::steady_clock::now() - each.start > std::chrono::milliseconds(4))
+        std::fprintf(stderr, "[host] slow request %x: before its run %.1f ms, run %.1f ms, the list put back %.1f ms%c", job.id,
+                     std::chrono::duration<double, std::milli>(run_at - each.start).count(),
+                     std::chrono::duration<double, std::milli>(ran_at - run_at).count(),
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ran_at).count(), 10);
+    } else {
       {
-        const auto start = std::chrono::steady_clock::now();
-        pn_display_transfer(engine_, physical(d[0]), physical(d[1]), d[2], d[3], d[4]);
-        const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-        kind_seconds[5] += took;
-        // CTRN_SVC_STATS: the time each kind of transfer (dimensions, flags) takes
-        static const bool stats = std::getenv("CTRN_SVC_STATS") != nullptr;
-        if (stats) {
-          auto& [count, total] = transfer_kinds[{d[2], d[3], d[4]}];
-          ++count, total += took;
-        }
+        std::lock_guard<std::mutex> hold(jobs_mutex_);
+        jobs_.push_back(job), ++pending_;
       }
-      interrupt(kPpf);
-      break;
-    case 0x04: // TextureCopy(input, output, size, input gap, output gap)
-      { Timed t{kind_seconds[6]}; pn_texture_copy(engine_, physical(d[0]), physical(d[1]), d[2], d[3], d[4]); }
-      interrupt(kPpf);
-      break;
-    default: break; // 0x05 CacheFlush: memory is coherent
+      jobs_wake_.notify_one();
     }
   }
 }
 
 
 void Gsp::vblank() {
-  Timed timed{engine_seconds}, refresh{kind_seconds[4]};
+  TimedEngine timed{*this};
+  Timed refresh{kind_seconds[4]};
   apply_framebuffer_updates();
   has_waiting_ = {};
   if (held_) {
@@ -208,9 +518,10 @@ void Gsp::vblank() {
 
 bool Gsp::handle(Thread& thread, uint32_t* c) {
   (void)thread;
-  Timed timed{engine_seconds};
+  TimedEngine timed{*this};
   Memory& m = kernel_.memory();
   const uint32_t id = c[0] >> 16;
+  timed.id = id;
   auto reply = [&](uint32_t words = 0, uint32_t value = 0) {
     c[0] = header(id, 1 + words, 0), c[1] = kOk;
     if (words) c[2] = value;
@@ -246,6 +557,7 @@ bool Gsp::handle(Thread& thread, uint32_t* c) {
   case 0x0005: { // SetBufferSwap(screen, active, left, right, stride, format)
     const uint32_t screen = c[1], active = c[2];
     if (screen < 2) {
+      if (screen == 0) note_top(physical(c[3]), physical(c[4]));
       const uint32_t lcd = kLcd[screen];
       registers_[(lcd + (active ? kBLeft : kALeft)) / 4] = physical(c[3]);
       registers_[(lcd + (active ? kBRight : kARight)) / 4] = physical(c[4]);
@@ -257,15 +569,29 @@ bool Gsp::handle(Thread& thread, uint32_t* c) {
     return true;
   }
   case 0x0006: // SetCommandList(address, size)
+    drain();
     pn_command_list(engine_, physical(c[1] & ~7u), c[2] & ~3u);
     interrupt(kP3d);
     reply();
     return true;
   case 0x0008: // FlushDataCache(address, size): the CPU wrote what the GPU will read
-    { Timed t{kind_seconds[1]}; pn_cpu_wrote(engine_, physical(c[1]), c[2]); }
+    if (threaded_ || deferring(engine_interp_)) { // in its place among the lists: asked for here, it waited for the list the worker was running
+      Job job{};
+      job.id = 0x108, job.d[0] = physical(c[1]), job.d[1] = c[2];
+      { std::lock_guard<std::mutex> hold(jobs_mutex_); jobs_.push_back(job), ++pending_; }
+      jobs_wake_.notify_one();
+    } else {
+      Timed t{kind_seconds[1]};
+      const auto at = std::chrono::steady_clock::now();
+      pn_cpu_flushed(engine_, physical(c[1]), c[2]);
+      static const bool log = std::getenv("PN_LOG_SLOW") != nullptr;
+      const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - at).count();
+      if (log && ms > 8) std::fprintf(stderr, "[host] slow flush %08x +%x: %.0f ms%c", c[1], c[2], ms, 10);
+    }
     reply();
     return true;
   case 0x0009: // InvalidateDataCache(address, size): the CPU will read what the GPU wrote
+    drain(); // what the GPU wrote: all of it
     { Timed t{kind_seconds[2]}; pn_sync_for_cpu(engine_, physical(c[1]), c[2]); }
     reply();
     return true;

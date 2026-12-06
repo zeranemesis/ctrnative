@@ -16,7 +16,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 
 
-def run(rom, cache, out, frames, every, off, extra_env):
+def run(rom, cache, out, frames, every, off, extra_env, host=None):
     out.mkdir(parents=True, exist_ok=True)
     # CTRN_ALL_NATIVES: every native found in the module (the ones not checked on this game yet too), so both runs
     # use the same module; the second leaves some to the game at run time (CTRN_NO_NATIVES)
@@ -26,7 +26,8 @@ def run(rom, cache, out, frames, every, off, extra_env):
     if off:
         env["CTRN_NO_NATIVES"] = off
     with open(out / "run.log", "w", encoding="utf-8", errors="replace") as log:
-        subprocess.run([sys.executable, str(HERE / "ctrn.py"), str(rom), "--cache", str(cache)], env=env,
+        subprocess.run([sys.executable, str(HERE / "ctrn.py"), str(rom), "--cache", str(cache)]
+                       + (["--host", str(host)] if host else []), env=env,
                        stdout=log, stderr=subprocess.STDOUT, check=False)
 
 
@@ -39,13 +40,14 @@ def main():
                    help="the natives left to the game in the second run (default: all)")
     p.add_argument("--cache", type=Path, default=None)
     p.add_argument("--out", type=Path, default=None)
+    p.add_argument("--host", type=Path, default=None, help="ctrnative's executable (ctrn.py --host)")
     p.add_argument("--press-a", action="store_true", help="CTRN_PRESS_A in both runs (the menus go on)")
     args = p.parse_args()
     out = args.out or Path(tempfile.mkdtemp(prefix="ctrn-ab-"))
     cache = args.cache or (Path(os.environ.get("LOCALAPPDATA", Path.home())) / "ctrnative")
     extra = {"CTRN_PRESS_A": "1"} if args.press_a else {}
-    run(args.rom, cache, out / "with", args.frames, args.every, "", extra)
-    run(args.rom, cache, out / "without", args.frames, args.every, args.off, extra)
+    run(args.rom, cache, out / "with", args.frames, args.every, "", extra, args.host)
+    run(args.rom, cache, out / "without", args.frames, args.every, args.off, extra, args.host)
     shots = sorted((out / "with").glob("*.ppm"))
     if not shots:
         sys.exit(f"no captures in {out / 'with'}: see its run.log")

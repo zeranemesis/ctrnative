@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The published APK's manifest (tools/release/faire_release.py): the development APK's (android/faire_apk.py), as a
+     package of its own, so that it never replaces the development app nor its games, with the two permissions its
+     update needs (Maj.java). The activity keeps its class name: it is the development APK's code (classes.dex). -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="fr.portnatif.ctrnative" android:versionCode="VERSION_CODE" android:versionName="VERSION_NAME">
+    <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="35" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <uses-feature android:glEsVersion="0x00020000" />
+    <uses-feature android:name="android.hardware.vulkan.version" android:required="true" />
+    <uses-feature android:name="android.hardware.gamepad" android:required="false" />
+    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+    <application android:label="ctrnative" android:hasCode="true" android:hardwareAccelerated="true"
+        android:isGame="true" android:extractNativeLibs="true" android:appCategory="game">
+        <activity android:name="fr.portnatif.sm3dl.MainActivity" android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
+            android:exported="true" android:launchMode="singleInstance"
+            android:screenOrientation="sensorLandscape"
+            android:configChanges="layoutDirection|smallestScreenSize|screenSize|uiMode|screenLayout|orientation|navigation|keyboardHidden|keyboard|locale">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

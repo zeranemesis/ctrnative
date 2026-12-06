@@ -4,6 +4,7 @@
 // added when the game reaches it; until then the run stops there, saying
 // which service and command, rather than inventing an answer.
 #include "cro.hpp"
+#include "overlay.hpp"
 #include "kernel.hpp"
 #include "module.hpp"
 
@@ -26,9 +27,23 @@ public:
     float circle_x = 0, circle_y = 0; // -1 to 1, up and right positive
     uint16_t touch_x = 0, touch_y = 0;
     bool touching = false;
+    // the motion sensors, in the console's axes: acceleration in G (a console lying still, screen up: gravity,
+    // -1 on y, as Citra reads it, inferred) and angular rate in degrees per second
+    float accel[3] = {0, -1, 0}, gyro[3] = {0, 0, 0};
   };
   // the screens' vertical blank: the inputs into HID's shared memory, then its events
   void vblank(Kernel& kernel, const Input& input);
+  // the software keyboard shown to the player (a window in real time, set by main): a game opening it waits until
+  // keyboard_answer; otherwise it answers at once, a name typed and confirmed
+  bool keyboard_on = false;
+  bool keyboard_waiting() const { return keyboard_.waiting; }
+  // with the kernel's lock: the keyboard the game opened, through ui (what it shows, the text, the button pressed);
+  // false when ui says the window closed
+  bool keyboard_answer(Kernel& kernel, const std::function<bool(KeyboardAsk&, std::u16string&, int&)>& ui);
+  // the pad, the touch screen and the sensors into HID's shared memory (vblank's own, and between two refreshes:
+  // the console's HID module samples the pad every 4 ms, a host doing it at each refresh hands the game buttons up
+  // to 16.7 ms old)
+  void hid(Kernel& kernel, const Input& input);
   // a command of a peripheral service (network, friends, StreetPass, cameras...) not native yet: success and
   // zeros, as a console offline with nothing to report, said once in the log; false for the core services
   // (files, GPU, sound, applets, inputs), whose wrong answers would corrupt the game. CTRN_STRICT=1: never
@@ -50,6 +65,27 @@ private:
   std::map<uint32_t, CroCopy> cro_copies_;
   bool cfg(Kernel& kernel, uint32_t* command);
   bool cecd(Kernel& kernel, uint32_t* command);
+  bool camera(Kernel& kernel, uint32_t* command);
+  struct CameraPort {
+    uint32_t address = 0, size = 0, transfer_bytes = 256;
+    bool active = false;
+    bool trimming = false;
+    int16_t trim[4] = {0, 0, 0, 0}; // x0, y0, x1, y1 in the camera's picture
+    std::shared_ptr<Event> vsync, error, complete;
+  };
+  CameraPort camera_ports_[2];
+  // the three cameras (outer right, inner, outer left), as the game set them: size (CAMU_Size), output format (0
+  // YUV422, 1 RGB565), flip (CAMU_Flip). shortcut: one set of settings, not context A and B apart
+  struct CameraSettings {
+    uint32_t size = 0, format = 0, flip = 0;
+  } cameras_[3];
+  uint32_t cameras_active_ = 0; // ActivateCamera: CAMU_CameraSelect bits
+public:
+  bool camera_on = false; // the PC's camera as the console's (a window in real time, set by main); else black
+  bool mic_on = false;    // the PC's microphone as the console's (a window in real time, set by main); else silence
+private:
+  // a camera port's picture at the next refresh, into the game's buffer
+  void camera_picture(Kernel& kernel, unsigned port);
 
   // the console's settings (as the runtime had them for Zakuro)
   static constexpr uint8_t kRegionEurope = 2, kLanguage = 2; // French
@@ -62,6 +98,9 @@ private:
   uint32_t hid_previous_ = 0;     // the buttons of the last entry
   uint32_t hid_index_ = 7;        // the last entry written, of 8
   uint64_t hid_reset_tick_ = 0;   // when the index last came back to 0
+  // the accelerometer's and gyroscope's rings (8 and 32 entries): the last index, the last reset, the next sample
+  uint32_t accel_index_ = 7, gyro_index_ = 31;
+  uint64_t accel_reset_tick_ = 0, gyro_reset_tick_ = 0, accel_next_ = 0, gyro_next_ = 0;
   std::shared_ptr<Event> hid_events_[5];
   std::shared_ptr<Event> ir_events_[3]; // ir:USER's receive, send and connection status: never signaled, nothing plugged
   std::shared_ptr<Event> nfc_events_[2]; // nfc:u's tag in range, out of range: never signaled, no amiibo
@@ -72,7 +111,8 @@ private:
   struct HostFile;
   bool section_in_rom(uint32_t kind, const char* name, HostFile& out);
   // CTRN_USER_DIR/savedata/<title ID>: the game's save data, as Zakuro keeps it
-  std::filesystem::path save_root() const;
+  std::filesystem::path save_root() const { return save_root(program_id); }
+  std::filesystem::path save_root(uint64_t id) const;
   // CTRN_USER_DIR/extdata/{shared,game}/<id>: extra data, shared between titles (7) or a game's own (6)
   std::filesystem::path extdata_root(bool shared, uint64_t id) const;
   std::map<uint64_t, std::filesystem::path> archives_;
@@ -95,6 +135,10 @@ private:
   uint64_t next_archive_ = 0x100000000ull;
   uint32_t next_file_ = 1;
   std::shared_ptr<Event> cecd_events_[2];
+  // StreetPass: cecd's save data (<user>/cec, laid out as on the console) and what the last Open named
+  std::filesystem::path cecd_file_;
+  uint32_t cecd_title_ = 0, cecd_type_ = 0, cecd_flags_ = 0;
+  std::filesystem::path cecd_root() const;
 
   uint32_t notification_ = 0;
   // APT: the lock, the events, the parameter waiting for the title
@@ -109,10 +153,25 @@ private:
   // answering as a player who confirms would; returns what the applet hands back
   std::vector<uint8_t> run_applet(Kernel& kernel, uint32_t applet, std::vector<uint8_t> config, uint32_t memory);
   std::shared_ptr<Event> apt_parameter_event_;
-  uint32_t apt_lock_ = 0, cpu_time_limit_ = 0;
+  uint32_t apt_lock_ = 0;
   bool has_parameter_ = false;
   Parameter parameter_;
   std::vector<uint8_t> capture_info_;
+  std::shared_ptr<struct SharedMemory> capture_block_; // what a library applet would draw into
+  struct { // the software keyboard a game opened, waiting for the player
+    bool waiting = false;
+    std::vector<uint8_t> config;
+    uint32_t memory = 0;
+  } keyboard_;
+  // the keyboard's answer written as the applet does: the text into its shared memory, the button into config
+  void keyboard_result(Kernel& kernel, std::vector<uint8_t>& config, uint32_t memory, std::u16string text, int button);
+  struct { // mic:u
+    std::shared_ptr<struct SharedMemory> block;
+    std::shared_ptr<struct Event> event;
+    bool sampling = false, loop = false, power = false, clamp = false;
+    uint32_t encoding = 0, rate = 0, offset = 0, size = 0, at = 0, gain = 43;
+    double owed = 0;
+  } mic_;
   uint32_t library_applet_ = 0;
 };
 

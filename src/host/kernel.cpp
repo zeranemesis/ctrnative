@@ -2,6 +2,7 @@
 #include "kernel.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <ctime>
 #include <cstdio>
@@ -15,7 +16,70 @@
 #include <windows.h>
 #include <process.h>
 #else
+#include <csignal>
+#include <cstdlib>
 #include <pthread.h>
+#include <sys/mman.h>
+#endif
+
+#if defined(__aarch64__) && !defined(_WIN32)
+// arm64 (Android): what Windows' fibers are there. ctrn_fiber_switch leaves the registers a call keeps (x19-x30,
+// d8-d15) and the floating-point control word on the stack it is called on, that stack's pointer in *from, and comes
+// back on the stack `to` as the call that left it there did. A new stack's first return is into ctrn_fiber_enter,
+// which calls x20(x19).
+#define CTRN_ARM64_FIBERS 1
+extern "C" void ctrn_fiber_switch(void** from, void* to);
+extern "C" void ctrn_fiber_enter();
+__asm__(R"(
+        .text
+        .p2align 2
+        .hidden ctrn_fiber_switch
+        .global ctrn_fiber_switch
+        .type ctrn_fiber_switch, %function
+ctrn_fiber_switch:
+        sub sp, sp, #176
+        stp x19, x20, [sp, #0]
+        stp x21, x22, [sp, #16]
+        stp x23, x24, [sp, #32]
+        stp x25, x26, [sp, #48]
+        stp x27, x28, [sp, #64]
+        stp x29, x30, [sp, #80]
+        stp d8, d9, [sp, #96]
+        stp d10, d11, [sp, #112]
+        stp d12, d13, [sp, #128]
+        stp d14, d15, [sp, #144]
+        mrs x9, fpcr
+        str x9, [sp, #160]
+        mov x9, sp
+        str x9, [x0]
+        mov sp, x1
+        ldp x19, x20, [sp, #0]
+        ldp x21, x22, [sp, #16]
+        ldp x23, x24, [sp, #32]
+        ldp x25, x26, [sp, #48]
+        ldp x27, x28, [sp, #64]
+        ldp x29, x30, [sp, #80]
+        ldp d8, d9, [sp, #96]
+        ldp d10, d11, [sp, #112]
+        ldp d12, d13, [sp, #128]
+        ldp d14, d15, [sp, #144]
+        ldr x9, [sp, #160]
+        msr fpcr, x9
+        add sp, sp, #176
+        ret
+        .size ctrn_fiber_switch, .-ctrn_fiber_switch
+
+        .p2align 2
+        .hidden ctrn_fiber_enter
+        .global ctrn_fiber_enter
+        .type ctrn_fiber_enter, %function
+ctrn_fiber_enter:
+        mov x0, x19
+        mov x29, #0
+        blr x20
+        brk #1
+        .size ctrn_fiber_enter, .-ctrn_fiber_enter
+)");
 #endif
 
 namespace host {
@@ -25,6 +89,12 @@ namespace {
 constexpr uint32_t kExitMagic = 0xFFFFFFF0; // lr of a new thread: returning there ends it
 constexpr uint32_t kTlsBase = 0x1FF82000, kTlsStride = 0x200;
 constexpr int32_t kBudget = 1 << 20;        // instructions between looks at the scheduler
+// fixed step: what a slice of kBudget instructions costs the game's time. kSvcNanoseconds (1 us, about 268 cycles)
+// counts the console's time in cycles of its 268 MHz ARM11; at that scale an instruction costs one cycle at least
+// (the ARM11 issues one per cycle): kBudget cycles, 3.9 ms, the least the console would have spent on them
+constexpr uint64_t kSliceNanoseconds = (uint64_t{kBudget} * 1000000000ull + kTicksPerSecond / 2) / kTicksPerSecond;
+// a slice of that many instructions, in the game's time
+uint64_t cycles_ns(int32_t cycles) { return (uint64_t(cycles) * 1000000000ull + kTicksPerSecond / 2) / kTicksPerSecond; }
 // Zakuro's: Sleep(0) with others ready waits this long (lower priorities run),
 // and so does each service request; a thread running this long without
 // blocking lets the others of its priority or lower run every other pass
@@ -67,14 +137,91 @@ void start_host_thread(void (*body)(void*), void* argument) {
       &thread, &attributes,
       [](void* p) -> void* {
         auto* s = static_cast<Start*>(p);
+        // the signal stack the guard of pending drawings runs on (main.cpp, guard_writes): it has the GPU write
+        // them, Dawn and the driver deep in it; the system's own (a few KB on Android) overflowed in Adreno's memset
+        constexpr size_t kSignalStack = 1u << 20;
+        stack_t alternate{};
+        alternate.ss_sp = std::malloc(kSignalStack);
+        alternate.ss_size = kSignalStack;
+        if (alternate.ss_sp) sigaltstack(&alternate, nullptr);
         s->body(s->argument);
         delete s;
+        stack_t off{};
+        off.ss_flags = SS_DISABLE;
+        sigaltstack(&off, nullptr);
+        std::free(alternate.ss_sp);
         return nullptr;
       },
       start);
   pthread_attr_destroy(&attributes);
 #endif
 }
+
+#if defined(CTRN_ARM64_FIBERS)
+struct Fiber {
+  void* sp = nullptr;    // where ctrn_fiber_switch left its registers, while it does not run
+  void* stack = nullptr; // its own stack; none: the timekeeper thread's
+};
+constexpr size_t kFiberStack = 16u << 20; // as deep as a host thread's (start_host_thread); used pages only are real
+constexpr size_t kFiberFrame = 176;       // what ctrn_fiber_switch leaves on a stack
+Fiber* current_fiber = nullptr;           // the one running: every switch is the timekeeper thread's, with the lock
+
+Fiber* new_fiber(void (*body)(void*), void* argument) {
+  void* stack = mmap(nullptr, kFiberStack, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  if (stack == MAP_FAILED) {
+    std::fprintf(stderr, "[kernel] no memory for a game thread's stack\n");
+    std::abort();
+  }
+  mprotect(stack, 4096, PROT_NONE); // too deep faults, rather than writing over what is mapped below
+  auto* frame = reinterpret_cast<uint64_t*>(static_cast<uint8_t*>(stack) + kFiberStack - kFiberFrame);
+  std::memset(frame, 0, kFiberFrame);
+  frame[0] = reinterpret_cast<uint64_t>(argument);           // x19
+  frame[1] = reinterpret_cast<uint64_t>(body);               // x20
+  frame[11] = reinterpret_cast<uint64_t>(&ctrn_fiber_enter); // x30
+  uint64_t fpcr;
+  __asm__("mrs %0, fpcr" : "=r"(fpcr));
+  frame[20] = fpcr;
+  return new Fiber{frame, stack};
+}
+
+void delete_fiber(Fiber* fiber) {
+  if (fiber->stack) munmap(fiber->stack, kFiberStack);
+  delete fiber;
+}
+
+void switch_fiber(Fiber* to) {
+  Fiber* from = current_fiber;
+  if (to == from) return;
+  current_fiber = to;
+  ctrn_fiber_switch(&from->sp, to->sp);
+}
+
+// the frame a new stack starts with is the one ctrn_fiber_switch reads: x19 first, x30 twelfth, fpcr twenty-first
+static_assert(kFiberFrame == 22 * sizeof(uint64_t) && kFiberFrame % 16 == 0);
+#endif
+
+} // namespace
+
+// CTRN_TEST_STALL=period_ms,stall_ms[,from_s,until_s]: for tests of a starved host, each host thread that calls this
+// (the game's, the refresh loop, the audio clock) stops stall_ms of real time every period_ms of its own (from_s to
+// until_s after the start), without the kernel's lock, as when a busy machine gives it no CPU while the others go on
+void test_stall() {
+  static const auto setting = [] {
+    double v[4] = {0, 0, 0, 1e9};
+    if (const char* e = std::getenv("CTRN_TEST_STALL")) std::sscanf(e, "%lf,%lf,%lf,%lf", &v[0], &v[1], &v[2], &v[3]);
+    return std::array<double, 4>{v[0], v[1], v[2], v[3]};
+  }();
+  if (setting[1] <= 0) return;
+  static const auto start = std::chrono::steady_clock::now();
+  thread_local auto next = start; // each host thread starved on its own
+  const auto now = std::chrono::steady_clock::now();
+  const double at = std::chrono::duration<double>(now - start).count();
+  if (now < next || at < setting[2] || at > setting[3]) return;
+  next = now + std::chrono::microseconds(static_cast<int64_t>(setting[0] * 1000));
+  std::this_thread::sleep_for(std::chrono::microseconds(static_cast<int64_t>(setting[1] * 1000)));
+}
+
+namespace {
 
 Clock::time_point after_ns(Clock::time_point now, uint64_t ns) {
   if (ns > uint64_t(365) * 24 * 3600 * 1000000000ull) return Clock::time_point::max();
@@ -87,6 +234,21 @@ Clock::time_point after_ns(Clock::time_point now, uint64_t ns) {
 struct Callbacks {
   static Kernel& kernel(Context* ctx);
   static void interpret(Context* ctx, uint32_t address, uint32_t opcode) {
+    const uint32_t source = opcode & 0xFu;
+    if (!ctx->thumb && source != 15 && (opcode >> 28) != 0xFu && (opcode & 0x0FF0FFF0u) == 0x0120F000u) {
+      // ARM MSR CPSR, Rm in application code. The privileged control fields
+      // are ignored in User mode, including when a coroutine restores them.
+      const uint32_t value = ctx->r[source], fields = (opcode >> 16) & 0xFu;
+      if (fields & 8u) {
+        ctx->n = value >> 31;
+        ctx->z = (value >> 30) & 1u;
+        ctx->c = (value >> 29) & 1u;
+        ctx->v = (value >> 28) & 1u;
+        ctx->q = (value >> 27) & 1u;
+      }
+      if (fields & 4u) ctx->ge = (value >> 16) & 0xFu;
+      return;
+    }
     char why[96];
     std::snprintf(why, sizeof why, "instruction %08x at %08x is not recompiled (no interpreter)", opcode, address);
     kernel(ctx).stop(why);
@@ -103,6 +265,9 @@ Kernel& Callbacks::kernel(Context*) { return *the_kernel; }
 
 Kernel::Kernel(Memory& memory, const Module& module) : memory_(memory), module_(module) {
   the_kernel = this;
+#if defined(_WIN32) || defined(CTRN_ARM64_FIBERS)
+  fibers_ = std::getenv("CTRN_NO_FIBERS") == nullptr;
+#endif
   host_ = Host{Callbacks::interpret, Callbacks::lookup, Callbacks::svc};
 }
 
@@ -183,12 +348,15 @@ void Kernel::load(const Image& image) {
   uint8_t* config = memory_.physical(Memory::kAxi, 0x2000);
   std::memset(config, 0, 0x2000);
   auto put32 = [&](uint32_t at, uint32_t value) { std::memcpy(config + at, &value, 4); };
-  config[0x01] = 0x34, config[0x02] = 0x02; // kernel 2.52.0, as Zakuro reports it
+  auto put64 = [&](uint32_t at, uint64_t value) { std::memcpy(config + at, &value, 8); };
+  // the kernel's version, 2.52.0: revision, minor, major at 1, 2, 3 (libctru's SYSTEM_VERSION, major << 24)
+  config[0x02] = 0x34, config[0x03] = 0x02;
+  put64(0x08, 0x0004013000008002); // NS, the title that launched the application
   put32(0x10, 2);
   config[0x14] = 1, config[0x15] = 1; // retail unit
   put32(0x18, 0xF297);
   put32(0x40, app), put32(0x44, system), put32(0x48, base);
-  config[0x61] = 0x34, config[0x62] = 0x02;
+  config[0x62] = 0x34, config[0x63] = 0x02; // the FIRM's version, laid out as the kernel's
   put32(0x64, 2), put32(0x68, 0xF297);
   uint8_t* shared = config + 0x1000;
   shared[0x04] = 1, shared[0x05] = 1; // running hardware, old 3DS
@@ -196,6 +364,11 @@ void Kernel::load(const Image& image) {
   std::memcpy(shared + 0x60, mac, 6);
   shared[0x66] = 3, shared[0x67] = 2;
   shared[0x85] = 0x15; // battery
+  // bit 0: the system has filled this page in. The SDK's running-hardware query (Luigi's Mansion 2's 0x10b08c)
+  // sleeps until it is set before reading 0x04; on the console it always is by the time an application runs
+  shared[0x86] = 1;
+  // the HOME Menu's title (the system's region is Europe, cfg's SecureInfoGetRegion), as the one running
+  put64(0x10A0, 0x0004003000009802), put64(0x10A8, 0x0004003000009802);
   // CTRN_STEREO (anaglyph or sbs): the 3D slider all the way up, so games draw the right eye (0x84 stays 0: set,
   // NSMB2 takes a constant instead of the slider)
   if (const char* stereo = std::getenv("CTRN_STEREO"); stereo && *stereo) {
@@ -203,7 +376,10 @@ void Kernel::load(const Image& image) {
     std::memcpy(shared + 0x80, &up, 4);
   }
   // the date and time (slot 0 at 0x20, the selector at 0 says which): the host's local time in ms since 1900 at tick 0,
-  // the kernel's start, which games move on by GetSystemTick. A fixed-step run keeps 0, to replay alike
+  // the kernel's start, which games move on by GetSystemTick. A fixed-step run takes 2000-01-01 00:00 (the RTC's
+  // epoch), to replay alike; never 0: a console's clock is never set before 2000, nor its tick rate 0
+  const uint64_t fixed[4] = {36524ull * 86400 * 1000, 0, kTicksPerSecond, 0};
+  std::memcpy(shared + 0x20, fixed, sizeof fixed);
   if (!std::getenv("CTRN_FIXED_STEP")) {
     const std::time_t now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now() -
                                                                   std::chrono::duration_cast<std::chrono::system_clock::duration>(Clock::now() - start_));
@@ -240,6 +416,23 @@ std::shared_ptr<Thread> Kernel::create_thread(uint32_t entry, uint32_t stack, ui
   c.fastmem = memory_.fastmem();
   map_tls(*thread);
   threads_.push_back(thread);
+#if defined(_WIN32)
+  if (fibers_) {
+    thread->fiber = CreateFiberEx(64u << 10, 16u << 20, FIBER_FLAG_FLOAT_SWITCH, [](void* p) {
+      the_kernel->thread_main(static_cast<Thread*>(p));
+      the_kernel->leave_fiber(*static_cast<Thread*>(p)); // a fiber's body never returns (it would end the thread)
+    }, thread.get());
+    return thread;
+  }
+#elif defined(CTRN_ARM64_FIBERS)
+  if (fibers_) {
+    thread->fiber = new_fiber([](void* p) {
+      the_kernel->thread_main(static_cast<Thread*>(p));
+      the_kernel->leave_fiber(*static_cast<Thread*>(p)); // a fiber's body never returns (nowhere to return to)
+    }, thread.get());
+    return thread;
+  }
+#endif
   start_host_thread([](void* p) { the_kernel->thread_main(static_cast<Thread*>(p)); }, thread.get());
   return thread;
 }
@@ -291,6 +484,7 @@ void Kernel::print_threads() {
       if (o->kind == Object::Kind::Session || o->kind == Object::Kind::Port) std::printf(":%s", static_cast<const Session&>(*o).name.c_str());
       if (o->kind == Object::Kind::Event) std::printf("(%s)", static_cast<const Event&>(*o).signaled ? "set" : "unset");
       if (o->kind == Object::Kind::Mutex) std::printf("(owner %u)", static_cast<const Mutex&>(*o).owner ? static_cast<const Mutex&>(*o).owner->id : 0);
+      if (o->kind == Object::Kind::Arbiter) std::printf("(%08x)", t->arbiter_address);
     }
     std::printf("\n");
   }
@@ -308,12 +502,23 @@ void Kernel::stop(const std::string& why) {
 void Kernel::native_call(Thread& self, const std::function<void()>& work) {
   auto lock = this->lock();
   work();
-  if (std::any_of(threads_.begin(), threads_.end(),
-                  [&](auto& t) { return t.get() != &self && t->state == Thread::State::Ready; })) {
-    self.wake_at = now() + kRequest;
-    self.state = Thread::State::Sleeping;
-    block(self, lock);
-  }
+  after_request(self, lock);
+}
+
+// the time the console's service took (delay_reply) the client sleeps out, its other threads running; without
+// one, as Zakuro, a request lets the others run a little while
+void Kernel::after_request(Thread& self, std::unique_lock<std::mutex>& lock) {
+  const uint64_t delay = std::exchange(reply_delay_ns_, 0);
+  // an image added between two steps (set_time_still): the console made no such request; slept out, the keeper moved
+  // the game's time on (Pokémon Y's GSP thread, its lock held, slept 39 µs a request: up to 1.5 ms an image, the
+  // camera's moves then went their own way)
+  if (still_for(self)) return;
+  if (!delay && std::none_of(threads_.begin(), threads_.end(),
+                             [&](auto& t) { return t.get() != &self && t->state == Thread::State::Ready; }))
+    return;
+  self.wake_at = now() + (delay ? std::chrono::nanoseconds(delay) : kRequest);
+  self.state = Thread::State::Sleeping;
+  block(self, lock);
 }
 
 void Kernel::report() const {
@@ -352,7 +557,8 @@ void Kernel::report() const {
 
 bool Kernel::signaled(const Object& object, const Thread& waiter) const {
   switch (object.kind) {
-  case Object::Kind::Event: return static_cast<const Event&>(object).signaled;
+  case Object::Kind::Event:
+  case Object::Kind::Timer: return static_cast<const Event&>(object).signaled;
   case Object::Kind::Mutex: {
     const auto& m = static_cast<const Mutex&>(object);
     return !m.owner || m.owner == &waiter;
@@ -365,7 +571,8 @@ bool Kernel::signaled(const Object& object, const Thread& waiter) const {
 
 void Kernel::acquire(Object& object, Thread& waiter) {
   switch (object.kind) {
-  case Object::Kind::Event: {
+  case Object::Kind::Event:
+  case Object::Kind::Timer: {
     auto& e = static_cast<Event&>(object);
     if (e.reset == 0) e.signaled = false; // one-shot: the first waiter takes it
     break;
@@ -382,7 +589,26 @@ void Kernel::acquire(Object& object, Thread& waiter) {
 }
 
 void Kernel::pass() {
+  if (on_pass) on_pass();
+#if defined(_WIN32)
+  for (void* f : dead_fibers_) DeleteFiber(f); // left for good (leave_fiber): never the one running this
+  dead_fibers_.clear();
+#elif defined(CTRN_ARM64_FIBERS)
+  for (void* f : dead_fibers_) delete_fiber(static_cast<Fiber*>(f)); // as above
+  dead_fibers_.clear();
+#endif
   const auto now = this->now();
+  // the timers whose time came: signaled, then set again by their interval (one firing for all the passed ones)
+  timers_.erase(std::remove_if(timers_.begin(), timers_.end(), [&](auto& w) {
+                  auto t = w.lock();
+                  if (!t || t->at == Clock::time_point::max()) return true;
+                  if (now < t->at) return false;
+                  signal(*t, true);
+                  if (t->interval.count() <= 0) return t->at = Clock::time_point::max(), true;
+                  t->at = now + t->interval - (now - t->at) % t->interval;
+                  return false;
+                }),
+                timers_.end());
   // in thread-table order, as Zakuro: it decides who gets a contended object
   for (auto& t : threads_) {
     switch (t->state) {
@@ -414,7 +640,14 @@ void Kernel::pass() {
       break;
     }
     case Thread::State::WaitArbiter:
-      if (now >= t->wake_at) t->state = Thread::State::Ready, t->result0 = kTimeout;
+      if (now >= t->wake_at) {
+        t->state = Thread::State::Ready, t->result0 = kTimeout;
+        if (!t->waiting.empty()) { // its place in the arbiter's line goes with it
+          auto& line = static_cast<Arbiter&>(*t->waiting[0]).waiting;
+          line.erase(std::remove_if(line.begin(), line.end(), [&](auto& w) { return w.first == t.get(); }), line.end());
+          t->waiting.clear();
+        }
+      }
       break;
     default: break;
     }
@@ -423,19 +656,59 @@ void Kernel::pass() {
   pulsed_.clear();
 }
 
+// whether a thread of that core could run now
+bool Kernel::core_busy(int core) const {
+  return std::any_of(threads_.begin(), threads_.end(), [&](auto& t) {
+    return t->core == core && (t->state == Thread::State::Ready || t->state == Thread::State::Running);
+  });
+}
+
 Thread* Kernel::pick() {
+  // a core's slice (share_cores): its threads only, while it has one that can run
+  int only = slice_core_;
+  if (only >= 0 && !core_busy(only)) only = slice_core_ = -1;
+  const auto runnable = [&](const Thread& t) {
+    return (only < 0 || t.core == only) && (t.state == Thread::State::Ready || t.state == Thread::State::Running);
+  };
   int best = 0x40;
   for (auto& t : threads_)
-    if (t->state == Thread::State::Ready || t->state == Thread::State::Running) best = std::min(best, t->priority);
+    if (runnable(*t)) best = std::min(best, t->priority);
   if (best == 0x40) return nullptr;
   // the running thread keeps the core against equals; only higher priority preempts
-  if (running_ && running_->state == Thread::State::Running && running_->priority <= best) return running_;
+  if (running_ && runnable(*running_) && running_->state == Thread::State::Running && running_->priority <= best)
+    return running_;
   const size_t n = threads_.size(), start = running_ ? running_->index + 1 : 0;
   for (size_t i = 0; i < n; ++i) {
     Thread* t = threads_[(start + i) % n].get();
-    if ((t->state == Thread::State::Ready || t->state == Thread::State::Running) && t->priority == best) return t;
+    if (runnable(*t) && t->priority == best) return t;
   }
   return nullptr;
+}
+
+// a whole slice spent without waiting (with the lock), while the other core has a thread that could run. The two
+// cores run side by side on the console; here one thread runs at a time, the most urgent of both, which keeps the
+// other core's waiting only while a thread loops. The system core's threads may have its share of the time
+// (SetAppCpuTimeLimit): what they spent in whole slices is counted against it; past it, a loop on that core leaves
+// the application core's threads the next slices until the share has grown back, and a loop on the application
+// core gives the system core's ready threads a slice whenever the share allows one.
+// shortcut: the share builds up over 100 ms at most, and only whole slices count; a title that set no share
+// (OoT3D, whose exheader grants no CPU time either) keeps priority alone across both cores, as before; upgrade
+// if a game needs the console's own accounting period or its answer to such a title
+void Kernel::share_cores(Thread& self) {
+  if (!core1_limit || !core_busy(1 - self.core)) return;
+  const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now() - start_).count();
+  const int64_t limit = std::min<uint32_t>(core1_limit, 100), cap = limit * 1000000; // its share of 100 ms
+  core1_share_ns_ = std::min(cap, core1_share_ns_ + (now_ns - core1_share_at_) * limit / 100);
+  core1_share_at_ = now_ns;
+  if (self.core == 1) {
+    core1_share_ns_ -= int64_t(cycles_ns(self.grant));
+    slice_core_ = core1_share_ns_ < 0 ? 0 : -1;
+  } else if (core1_share_ns_ >= int64_t{kSliceNanoseconds}) {
+    slice_core_ = 1; // the system core's threads were kept waiting by a loop here: a slice of their share
+  } else if (slice_core_ == 0 && core1_share_ns_ >= 0) {
+    slice_core_ = -1;
+  }
+  if (slice_core_ >= 0) preempt_ = true;
 }
 
 void Kernel::hand_to(Thread* next) {
@@ -446,6 +719,7 @@ void Kernel::hand_to(Thread* next) {
   if (next && idle_since_ != Clock::time_point{}) idle_ += Clock::now() - idle_since_, idle_since_ = {};
   if (next) {
     next->state = Thread::State::Running;
+    next->core_given.store(true, std::memory_order_release);
     next->baton.notify_one();
   } else {
     wake_timekeeper_.notify_one(); // nobody can run: time will wake someone
@@ -462,25 +736,107 @@ void Kernel::reschedule(Thread& self, std::unique_lock<std::mutex>& lock) {
   if (self.state == Thread::State::Running) self.state = Thread::State::Ready;
   hand_to(next);
   if (self.state == Thread::State::Dead) return;
-  self.baton.wait(lock, [&] { return running_ == &self || stopped_; });
+  wait_for_core(self, lock);
   self.ctx.exclusive = 0; // another thread ran: the exclusive monitor is lost
   self.running_since = Clock::now();
 }
 
+// the core handed to another (hand_to): back when it is this thread's again
+void Kernel::wait_for_core(Thread& self, std::unique_lock<std::mutex>& lock) {
+  if (!fibers_) {
+    const auto from = Clock::now();
+    if (self.waits_short && !virtual_ && running_ != &self) {
+      self.core_given.store(false, std::memory_order_release);
+      lock.unlock();
+      for (const auto until = from + std::chrono::microseconds(250);
+           !self.core_given.load(std::memory_order_acquire) && !stopped_ && Clock::now() < until;)
+        std::this_thread::yield();
+      lock.lock();
+    }
+    self.baton.wait(lock, [&] { return running_ == &self || stopped_; });
+    self.waits_short = Clock::now() - from < std::chrono::microseconds(1500);
+    return;
+  }
+  run_fiber(stopped_ ? nullptr : running_);
+  look_ahead();
+}
+
+// with the lock: the stack of that thread, or the timekeeper's (nobody can run, or the run stopped)
+void Kernel::run_fiber(Thread* next) {
+#if defined(_WIN32)
+  SwitchToFiber(next ? next->fiber : keeper_fiber_);
+#elif defined(CTRN_ARM64_FIBERS)
+  switch_fiber(static_cast<Fiber*>(next ? next->fiber : keeper_fiber_));
+#else
+  (void)next;
+#endif
+}
+
+// a fiber's end (its thread ended, or the run stopped): its stack left for good, for the timekeeper to free
+void Kernel::leave_fiber(Thread& self) {
+  mutex_.lock();
+  if (self.state == Thread::State::Dead) dead_fibers_.push_back(self.fiber);
+  for (;;) run_fiber(stopped_ || running_ == &self ? nullptr : running_);
+}
+
+// real time, with the lock: when the running fiber next looks whether a more urgent thread woke (a wait's
+// deadline; 2 ms at most, as the timekeeper's own period was). Nobody else watches the clock while it runs
+void Kernel::look_ahead() {
+  check_at_ = Clock::now() + std::chrono::milliseconds(2);
+  for (auto& t : threads_)
+    if (t->state == Thread::State::Sleeping || t->state == Thread::State::WaitSync ||
+        t->state == Thread::State::WaitArbiter)
+      check_at_ = std::min(check_at_, t->wake_at);
+  check_at_ = std::min(check_at_, timer_due());
+}
+
+Clock::time_point Kernel::timer_due() const {
+  auto due = Clock::time_point::max();
+  for (auto& w : timers_)
+    if (auto t = w.lock()) due = std::min(due, t->at);
+  return due;
+}
+
 void Kernel::block(Thread& self, std::unique_lock<std::mutex>& lock) {
-  wake_timekeeper_.notify_one(); // a new deadline, maybe
+  // a new deadline: the real-time timekeeper told only if it would wake later; the fixed step's looks at deadlines
+  // only once no thread can run, which hand_to tells it (a futex wake and a thread switch saved at each wait)
+  if (!virtual_ && self.wake_at < keeper_until_) wake_timekeeper_.notify_one();
+  if (!virtual_) return reschedule(self, lock);
+  // fixed step: the slice's instructions run so far are charged now, and the thread back with the core starts a slice
+  // fitted to where time is then. Left as it was, the slice begun long before ran out later and was charged whole, up
+  // to 3.9 ms past the host's next audio block: two DSP frames went by without the sound thread, Pokémon Y's stream
+  // lost a buffer's end and added that buffer again while still queued (a list closed on itself, 0x0018F634)
+  const int32_t left = std::clamp<int32_t>(self.ctx.budget, 0, self.grant);
+  if (!still_for(self)) vt_ns_ += cycles_ns(self.grant - left);
   reschedule(self, lock);
+  if (self.state == Thread::State::Dead) return;
+  fit_slice(self);
+  self.ctx.budget = self.grant;
 }
 
 void Kernel::advance_to(uint64_t ns, std::unique_lock<std::mutex>& lock) {
   target_ns_ = ns;
-  wake_timekeeper_.notify_one();
-  reached_.wait(lock, [&] {
+  host_turn_ = false;
+  wake_timekeeper_.notify_all(); // the timekeeper, and a thread holding the core for the host (spend_slice)
+  const auto host_turn = [&] {
     if (stopped_) return true;
-    if (running_) return false;
+    if (running_) return holding_ && vt_ns_ >= target_ns_; // a thread that spent its slice up to here: the host's turn
     pass();
     return !pick() && vt_ns_ >= target_ns_;
-  });
+  };
+  // the game's time stands still 20 s of the host's: a thread stuck in the host, say where rather than hang. Time that
+  // moves, however slowly (a slow disk under a run of save writes, Pokémon X's first boot), is no stall
+  bool reached = false;
+  for (uint64_t seen = ~0ull; !(reached = reached_.wait_for(lock, std::chrono::seconds(20), host_turn)) && vt_ns_ != seen;)
+    seen = vt_ns_;
+  if (!reached) {
+    std::fprintf(stderr, "[kernel] fixed step: game time still for 20 s, thread %u at %08x lr %08x still running\n",
+                 running_ ? running_->id : 0u, running_pc(), running_ ? running_->ctx.r[14] : 0u);
+    stop("fixed step stalled");
+  }
+  // until the next advance_to: the host's signals (refresh, GSP, HID, audio) all land before a game thread runs.
+  // A thread the keeper woke meanwhile ran alongside them, in an order of real time: under load, another run
+  host_turn_ = true;
 }
 
 void Kernel::virtual_keeper(std::unique_lock<std::mutex>& lock) {
@@ -488,15 +844,20 @@ void Kernel::virtual_keeper(std::unique_lock<std::mutex>& lock) {
   // to where the host waits (its next audio block or frame), never by the host's clock; the same run, the same game
   while (!stopped_) {
     pass();
-    if (!running_) {
+    if (!running_ && !host_turn_) {
       if (Thread* next = pick()) {
         hand_to(next);
+        if (fibers_) {
+          run_fiber(next); // back when no thread can run
+          continue;
+        }
       } else {
         auto earliest = Clock::time_point::max();
         for (auto& t : threads_)
           if (t->state == Thread::State::Sleeping || t->state == Thread::State::WaitSync ||
               t->state == Thread::State::WaitArbiter)
             earliest = std::min(earliest, t->wake_at);
+        earliest = std::min(earliest, timer_due());
         const auto target = start_ + std::chrono::nanoseconds(target_ns_);
         if (earliest <= target) {
           if (earliest > now())
@@ -513,12 +874,30 @@ void Kernel::virtual_keeper(std::unique_lock<std::mutex>& lock) {
 }
 
 void Kernel::timekeeper() {
+#if defined(_WIN32)
+  if (fibers_) keeper_fiber_ = ConvertThreadToFiberEx(nullptr, FIBER_FLAG_FLOAT_SWITCH), profiler::enroll("game");
+#elif defined(CTRN_ARM64_FIBERS)
+  if (fibers_) {
+    keeper_fiber_ = current_fiber = new Fiber{};
+    // the signal stack of the guard of pending drawings, as each game thread's own has (start_host_thread): the
+    // game's threads all run on this one
+    stack_t alternate{};
+    alternate.ss_size = 1u << 20;
+    alternate.ss_sp = std::malloc(alternate.ss_size);
+    if (alternate.ss_sp) sigaltstack(&alternate, nullptr);
+  }
+#endif
   auto lock = this->lock();
   if (virtual_) return virtual_keeper(lock);
   while (!stopped_) {
     pass();
     if (!running_) {
-      hand_to(pick());
+      Thread* next = pick();
+      hand_to(next);
+      if (fibers_ && next) {
+        run_fiber(next); // back when no thread can run
+        continue;
+      }
     } else {
       // a higher priority woke (a timeout, a host signal): the running thread
       // gives way at its next budget check; so does one starving the others
@@ -538,22 +917,34 @@ void Kernel::timekeeper() {
       if ((t->state == Thread::State::Sleeping || t->state == Thread::State::WaitSync ||
            t->state == Thread::State::WaitArbiter) && t->wake_at <= deadline)
         deadline = t->wake_at, timed = true;
+    if (timer_due() <= deadline) deadline = timer_due(), timed = true;
     // the host's waits wake a millisecond late or more (Windows' timer): a game's short sleeps and the
     // pauses after its requests (tens of microseconds) would take that long each, its loading crawl;
-    // so the last millisecond before a game's deadline is waited by spinning, the lock let go
+    // so the last millisecond before a game's deadline is waited by spinning, the lock let go. Linux and
+    // Android wait to tens of microseconds: no spinning there (it kept a core of the Thor reading the clock)
+#if defined(_WIN32)
     constexpr auto kSpin = std::chrono::milliseconds(1);
-    if (timed && deadline - Clock::now() <= kSpin) {
+#else
+    constexpr auto kSpin = std::chrono::milliseconds(0);
+#endif
+    if (timed && kSpin.count() && deadline - Clock::now() <= kSpin) {
       lock.unlock();
       while (Clock::now() < deadline && !stopped_) std::this_thread::yield();
       lock.lock();
     } else {
-      wake_timekeeper_.wait_until(lock, timed ? deadline - kSpin : deadline);
+      keeper_until_ = timed ? deadline - kSpin : deadline;
+      wake_timekeeper_.wait_until(lock, keeper_until_);
+      keeper_until_ = Clock::time_point{}; // awake: every new deadline is seen at its next pass
     }
   }
 }
 
 void Kernel::thread_main(Thread* self) {
-  {
+  if (fibers_) { // switched to with the lock held, as every fiber is
+    look_ahead();
+    self->running_since = Clock::now();
+    mutex_.unlock();
+  } else {
     auto lock = this->lock();
     self->baton.wait(lock, [&] { return running_ == self || stopped_; });
     self->running_since = Clock::now();
@@ -590,10 +981,13 @@ void Kernel::thread_main(Thread* self) {
       break;
     }
     c.exit = EXIT_NONE;
-    c.budget = kBudget;
+    c.budget = self->grant;
     self->last_pc = pc;
     code(&c);
-    if (c.exit == EXIT_BUDGET && preempt_) {
+    test_stall();
+    const bool sharing = core1_threads_ && core1_limit; // both cores' threads, a share to keep (share_cores)
+    if (c.exit == EXIT_BUDGET &&
+        (preempt_ || virtual_ || sharing || (fibers_ && (poked_ || Clock::now() >= check_at_)))) {
       auto lock = this->lock();
       give_way(*self, lock);
     }
@@ -603,10 +997,26 @@ void Kernel::thread_main(Thread* self) {
 // a budget exit the timekeeper asked for (preempt_): also reached from inside
 // decompiled code, through svc 0xFF (Port/bridge/bridge.cpp), as each game thread has its own stack
 void Kernel::give_way(Thread& self, std::unique_lock<std::mutex>& lock) {
+  if (core1_threads_) share_cores(self);
+  if (virtual_) return spend_slice(self, lock);
+  // fibers, real time: the timekeeper cannot look while this fiber has its thread; it looks itself
+  if (fibers_ && !virtual_ && (poked_.exchange(false) || Clock::now() >= check_at_)) {
+    pass();
+    look_ahead();
+    if (pick() != &self) preempt_ = true;
+  }
   if (!preempt_) return;
-  // starvation relief: give the core to the most urgent other ready thread
   Thread* next = pick();
   if (next != &self) return reschedule(self, lock);
+  // still the most urgent (the one that asked went back to waiting, or the flag was raised while this thread was
+  // between two states): it keeps the core, as on the console. Handing it to an equal or lower one here cut SM3DL
+  // in the middle of adding to a list of its own on the Thor (the list closed on itself: a frozen game, 0x1FB11C).
+  // Starvation relief, CTRN_STARVING_RELIEF=1, for diagnosis only, as in the timekeeper
+  static const bool relief = std::getenv("CTRN_STARVING_RELIEF") != nullptr;
+  if (!relief) {
+    preempt_ = false;
+    return;
+  }
   Thread* other = nullptr;
   for (auto& t : threads_)
     if (t.get() != &self && t->state == Thread::State::Ready && (!other || t->priority < other->priority))
@@ -617,14 +1027,50 @@ void Kernel::give_way(Thread& self, std::unique_lock<std::mutex>& lock) {
   }
   self.state = Thread::State::Ready;
   hand_to(other);
-  self.baton.wait(lock, [&] { return running_ == &self || stopped_; });
+  wait_for_core(self, lock);
   self.ctx.exclusive = 0;
   self.running_since = Clock::now();
+}
+
+// fixed step: a thread ran a whole slice without blocking (a loop polling memory: ALBW's 0x504fc8, Pokémon X's
+// module at 0x6a5000). On the console time went on meanwhile, deadlines passed and interrupts came: the slice's
+// time is charged; once it reaches where the host waits (its next audio block or frame), the thread keeps the core
+// and waits while the host takes its turn, as an interrupt would; then a higher priority that woke takes the core.
+// Every decision falls on a count of instructions: the same run, the same game. Lower priorities still never run
+void Kernel::spend_slice(Thread& self, std::unique_lock<std::mutex>& lock) {
+  if (!still_for(self)) vt_ns_ += cycles_ns(self.grant);
+  while (vt_ns_ >= target_ns_ && !stopped_) {
+    holding_ = true;
+    reached_.notify_all();
+    wake_timekeeper_.wait(lock); // advance_to moves target_ns_ on
+  }
+  holding_ = false;
+  reschedule(self, lock);
+  fit_slice(self);
+}
+
+// fixed step, with the core: the thread's next slice ends no later than the console would have interrupted it: when
+// the host takes its turn (the refresh, an audio block) or a thread of higher priority wakes by its deadline. Whole
+// slices held them up to 3.9 ms late each time: Mario Tennis Open's prio-63 delay loop (0x10713C) let it draw 12
+// pictures in 60 frames
+void Kernel::fit_slice(Thread& self) {
+  uint64_t until = target_ns_;
+  for (auto& t : threads_)
+    if (t->priority < self.priority && t->wake_at != Clock::time_point::max() &&
+        (t->state == Thread::State::Sleeping || t->state == Thread::State::WaitSync || t->state == Thread::State::WaitArbiter))
+      until = std::min(until, static_cast<uint64_t>(std::max<int64_t>(
+                                  0, std::chrono::duration_cast<std::chrono::nanoseconds>(t->wake_at - start_).count())));
+  if (timer_due() != Clock::time_point::max()) // a timer may wake a more urgent thread
+    until = std::min(until, static_cast<uint64_t>(std::max<int64_t>(
+                                0, std::chrono::duration_cast<std::chrono::nanoseconds>(timer_due() - start_).count())));
+  const uint64_t cycles = until > vt_ns_ ? (until - vt_ns_) * kTicksPerSecond / 1000000000ull : 0;
+  self.grant = static_cast<int32_t>(std::clamp<uint64_t>(cycles, kBudget / 256, kBudget));
 }
 
 void Kernel::end_thread(Thread& thread) {
   thread.state = Thread::State::Dead;
   thread.waiting.clear();
+  if (thread.core == 1) --core1_threads_;
   free_tls_.push_back(thread.tls_slot);
   // what it held goes free (Zakuro force-releases its mutexes)
   for (auto& [handle, object] : handles_)
@@ -640,7 +1086,7 @@ void Kernel::end_thread(Thread& thread) {
     stop("every thread has ended");
 }
 
-void Kernel::signal(Event& event) {
+void Kernel::signal(Event& event, bool by_game) {
   if (event.reset == 2) { // pulse: only those waiting now see it
     const bool waited = std::any_of(threads_.begin(), threads_.end(), [&](auto& t) {
       return t->state == Thread::State::WaitSync &&
@@ -650,7 +1096,10 @@ void Kernel::signal(Event& event) {
     pulsed_.push_back(&event);
   }
   event.signaled = true;
-  wake_timekeeper_.notify_one();
+  // by a game thread: its reschedule hands the core over; with a game thread running in fixed step, the
+  // timekeeper has nothing to do until none can
+  if (!by_game) poked_ = true;
+  if (!by_game && !(virtual_ && running_)) wake_timekeeper_.notify_one();
 }
 
 // CTRN_WAIT_STATS=seconds: each millisecond, every game thread's state and what it waits for (the objects, the call
@@ -670,7 +1119,12 @@ void Kernel::sample_waits(double period) {
         std::snprintf(head, sizeof head, "thread %2u prio %2d ", t->id, t->priority);
         std::string key = head;
         switch (t->state) {
-        case Thread::State::Running: key += "running"; break;
+        case Thread::State::Running: {
+          char at[24];
+          std::snprintf(at, sizeof at, "running at %08x", t->last_pc); // the last dispatch: where a loop that never waits is
+          key += at;
+          break;
+        }
         case Thread::State::Ready: key += "ready (waits for the core)"; break;
         case Thread::State::Sleeping: key += "sleeping"; break;
         case Thread::State::WaitArbiter: key += "arbiter"; break;
@@ -708,14 +1162,25 @@ void Kernel::sample_waits(double period) {
 
 void Kernel::start() {
   if (const char* e = std::getenv("CTRN_WAIT_STATS"))
-    std::thread([this, period = std::max(1.0, std::atof(e))] { sample_waits(period); }).detach();
+    std::thread([this, period = std::max(0.05, std::atof(e))] { sample_waits(period); }).detach();
   keeper_ = std::thread([this] { timekeeper(); });
+  if (fibers_) return; // the timekeeper's first look hands the core over
   auto lock = this->lock();
   pass();
   hand_to(pick());
 }
 
-void Kernel::wake() { wake_timekeeper_.notify_one(); }
+void Kernel::nudge() {
+  if (fibers_ || virtual_) return wake(); // the timekeeper's thread runs the fibers; fixed step: its own order
+  pass();
+  if (!running_) hand_to(pick());
+  else if (pick() != running_) preempt_ = true;
+}
+
+void Kernel::wake() {
+  poked_ = true;
+  wake_timekeeper_.notify_one();
+}
 
 std::string Kernel::wait() {
   {
@@ -756,10 +1221,21 @@ void Kernel::svc(Thread& self, uint32_t number) {
           std::fflush(stdout); // a crash may follow
     return;
   }
+  if (number == 0xFE) { // not a console svc: an override's nested call came back past frames a slice's end took away.
+    // The run loop gives such a return a new slice, uncharged (the code comes back to it); so does the nested call
+    // now. Charged instead, Mario Kart 7's race loading took 0.5 s longer at 144 than with the mode off
+    c.budget = self.grant;
+    return;
+  }
+  test_stall();
   auto lock = this->lock();
-  ++svc_sites_[{number, r[14]}];
+  // counted for CTRN_SVC_STATS's report only: a map lookup at each call is the host's own cost, millions a second
+  // under a thread that yields in a loop (Paper Mario: Sticker Star's idle thread)
+  static const bool stats = std::getenv("CTRN_SVC_STATS") != nullptr;
+  if (stats) ++svc_sites_[{number, r[14]}];
   // the game's time moves on as it works; the host's natives (0xF0) cost it nothing: with or without them, the same run
-  if (virtual_ && number != 0xF0) vt_ns_ += kSvcNanoseconds;
+  // (0xFF, a slice's end in an override's nested call, is the run loop's give_way: no svc either)
+  if (virtual_ && number != 0xF0 && number != 0xFF && !still_for(self)) vt_ns_ += kSvcNanoseconds;
   auto signed64 = [](uint32_t low, uint32_t high) { return static_cast<int64_t>(uint64_t{high} << 32 | low); };
   // a state change: whoever should run now runs (only higher priority preempts)
   auto yield = [&] { reschedule(self, lock); };
@@ -847,11 +1323,13 @@ void Kernel::svc(Thread& self, uint32_t number) {
   }
   case 0x03: stop("the game exited"); break;
   case 0x08: { // CreateThread(priority, entry, argument, stack, processor) -> handle
-    // shortcut: every thread on the application core, the processor id ignored (as Zakuro)
+    // the system core (1) as asked; the default (-2) is the application's; shortcut: any core (-1) and the New 3DS's
+    // cores (2, 3) on the application's, upgrade when a game counts on them
     if (std::getenv("CTRN_LOG_THREADS"))
       fprintf(stderr, "[kernel] thread entry %08x prio %d arg %08x stack top %08x core %d, created from %08x by a prio %d thread\n",
               r[1], int(r[0]), r[2], r[3], int(r[4]), r[14], self.priority);
     auto thread = create_thread(r[1], r[3], r[2], static_cast<int>(r[0]));
+    if (r[4] == 1) thread->core = 1, ++core1_threads_;
     r[0] = kOk, r[1] = add_handle(thread);
     yield();
     break;
@@ -860,17 +1338,48 @@ void Kernel::svc(Thread& self, uint32_t number) {
     end_thread(self);
     c.exit = EXIT_UNWIND;
     return;
-  case 0x0A: { // SleepThread(ns as u64)
-    const uint64_t ns = uint64_t{r[1]} << 32 | r[0];
+  case 0x0A: { // SleepThread(ns as s64): none or less than none, a yield (a deadline the game computed, passed)
+    const int64_t ns = signed64(r[0], r[1]);
     r[0] = kOk;
-    if (ns == 0) {
+    // an image added between two steps (set_time_still): the console never slept it. Pokémon Y's title (DllTitle
+    // 0x6B6680) sleeps 0.5 ms each image drawn for its loading thread: time and that thread's work moved on. Only the
+    // drawing thread: a more urgent one sleeping out its period (the sound thread) would go round again at once
+    if (time_still_ == &self) break;
+    if (ns <= 0) {
+      // real time: a yield is where a thread woken meanwhile (its deadline passed, the host signaled) takes the core,
+      // as on the console. Without this look, a thread yielding in a loop with nobody else ready (Paper Mario: Sticker
+      // Star's prio 63 idle thread, millions of times a second) kept the core up to its budget's end, ~10 ms of calls
+      if (!virtual_) pass();
       const bool others = std::any_of(threads_.begin(), threads_.end(), [&](auto& t) {
         return t.get() != &self && (t->state == Thread::State::Ready || t->state == Thread::State::Running);
       });
-      if (!others) break;
+      // fixed step: nothing else moves time or the host's frame while a thread runs; a yield polling
+      // for them (OoT3D's 0x31ba84) would spin forever, so it waits its yield as when others are ready
+      if (!others && !virtual_) break;
       self.wake_at = now() + kYield;
+      static const bool yields = std::getenv("CTRN_LOG_SLEEPS") != nullptr; // a yield that lasted over 1 ms
+      if (yields) {
+        const auto asked = std::chrono::steady_clock::now();
+        self.state = Thread::State::Sleeping;
+        block(self, lock);
+        const double lasted = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - asked).count();
+        if (lasted > 1) std::fprintf(stderr, "[yield] thread %u from %08x, lasted %.3f ms%c", self.id, self.ctx.r[14], lasted, 10);
+        break;
+      }
     } else {
-      self.wake_at = after_ns(now(), ns);
+      self.wake_at = after_ns(now(), static_cast<uint64_t>(ns));
+      // CTRN_LOG_SLEEPS: a game's own pauses of 20 ms or more; =<microseconds>: those of that length or more, and
+      // how long each really lasted (the host's timer against the console's)
+      static const char* sleeps = std::getenv("CTRN_LOG_SLEEPS");
+      static const int64_t from_ns = sleeps ? (std::atoll(sleeps) > 1 ? std::atoll(sleeps) * 1000 : 20000000) : -1;
+      if (from_ns >= 0 && ns >= from_ns) {
+        const auto asked = std::chrono::steady_clock::now();
+        self.state = Thread::State::Sleeping;
+        block(self, lock);
+        const double lasted = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - asked).count();
+        std::fprintf(stderr, "[sleep] thread %u %.3f ms from %08x, lasted %.3f ms%c", self.id, ns / 1e6, self.ctx.r[14], lasted, 10);
+        break;
+      }
     }
     self.state = Thread::State::Sleeping;
     block(self, lock);
@@ -946,7 +1455,7 @@ void Kernel::svc(Thread& self, uint32_t number) {
       r[0] = kInvalidHandle;
       break;
     }
-    if (o->kind == Object::Kind::Event) signal(static_cast<Event&>(*o));
+    if (o->kind == Object::Kind::Event) signal(static_cast<Event&>(*o), true);
     r[0] = kOk;
     yield();
     break;
@@ -958,6 +1467,37 @@ void Kernel::svc(Thread& self, uint32_t number) {
       break;
     }
     if (o->kind == Object::Kind::Event) static_cast<Event&>(*o).signaled = false;
+    r[0] = kOk;
+    break;
+  }
+  case 0x1A: { // CreateTimer(_, reset) -> handle
+    auto t = std::make_shared<Timer>();
+    t->reset = r[1] == 1 ? 1 : r[1] == 2 ? 2 : 0;
+    r[0] = kOk, r[1] = add_handle(t);
+    break;
+  }
+  case 0x1B:   // SetTimer(handle, interval low, initial low, initial high; r4 interval high), in ns
+  case 0x1C:   // CancelTimer(handle)
+  case 0x1D: { // ClearTimer(handle)
+    auto o = resolve(r[0]);
+    if (!o || o->kind != Object::Kind::Timer) {
+      r[0] = kInvalidHandle;
+      break;
+    }
+    auto t = std::static_pointer_cast<Timer>(o);
+    if (number == 0x1B) {
+      const int64_t initial = static_cast<int64_t>(r[2] | uint64_t(r[3]) << 32);
+      const int64_t interval = static_cast<int64_t>(r[1] | uint64_t(r[4]) << 32);
+      t->at = after_ns(now(), static_cast<uint64_t>(std::max<int64_t>(initial, 0)));
+      t->interval = std::chrono::nanoseconds(std::max<int64_t>(interval, 0));
+      if (std::none_of(timers_.begin(), timers_.end(), [&](auto& w) { return w.lock() == t; })) timers_.push_back(t);
+      check_at_ = std::min(check_at_, t->at);
+      if (!virtual_ && t->at < keeper_until_) wake_timekeeper_.notify_one();
+    } else if (number == 0x1C) {
+      t->at = Clock::time_point::max();
+    } else {
+      t->signaled = false;
+    }
     r[0] = kOk;
     break;
   }
@@ -1030,11 +1570,16 @@ void Kernel::svc(Thread& self, uint32_t number) {
       if (arbiter)
         for (auto it = arbiter->waiting.begin(); it != arbiter->waiting.end() && (value < 0 || woken < value);) {
           Thread* t = it->first;
-          if (it->second == address && t->state == Thread::State::WaitArbiter) {
+          // a thread waits here while its own wait is on this arbiter and address: a stale place (its wait timed out,
+          // it waits elsewhere now) woken in place of the waiter here left that one asleep for good
+          const bool here = t->state == Thread::State::WaitArbiter && !t->waiting.empty() &&
+                            t->waiting[0].get() == arbiter && t->arbiter_address == it->second;
+          if (here && it->second == address) {
             t->state = Thread::State::Ready, t->result0 = kOk;
+            t->waiting.clear();
             ++woken;
           }
-          if (it->second == address || t->state != Thread::State::WaitArbiter) it = arbiter->waiting.erase(it);
+          if (it->second == address || !here) it = arbiter->waiting.erase(it);
           else ++it;
         }
       r[0] = kOk;
@@ -1047,7 +1592,8 @@ void Kernel::svc(Thread& self, uint32_t number) {
       break;
     }
     if (type == 2 || type == 4) memory_.write32(address, static_cast<uint32_t>(current - 1));
-    if (arbiter) arbiter->waiting.emplace_back(&self, address);
+    if (arbiter) arbiter->waiting.emplace_back(&self, address), self.waiting = {o};
+    self.arbiter_address = address;
     self.wake_at = (type == 3 || type == 4) && timeout >= 0 ? after_ns(now(), static_cast<uint64_t>(timeout))
                                                              : Clock::time_point::max();
     self.state = Thread::State::WaitArbiter;
@@ -1126,6 +1672,11 @@ void Kernel::svc(Thread& self, uint32_t number) {
   case 0x28: { // GetSystemTick -> ticks
     const uint64_t t = ticks();
     r[0] = static_cast<uint32_t>(t), r[1] = static_cast<uint32_t>(t >> 32);
+    // a game waiting by reading the clock in a loop (Pokémon Super Mystery Dungeon: 17 ms a step) is where a more
+    // urgent thread takes the core on the console; with fibers nobody else looks while this one runs, and the loop
+    // did not reach a budget exit: the refresh was not counted during it, a step in three one refresh short
+    static const bool tick_yield = std::getenv("CTRN_NO_TICK_YIELD") == nullptr; // CTRN_NO_TICK_YIELD=1: not, for diagnosis
+    if (tick_yield && fibers_ && !virtual_ && (poked_ || Clock::now() >= check_at_)) give_way(self, lock);
     break;
   }
   case 0x2D: { // ConnectToPort(_, name) -> handle
@@ -1145,7 +1696,7 @@ void Kernel::svc(Thread& self, uint32_t number) {
     {
       char key[64];
       std::snprintf(key, sizeof key, "%s %04x from %08x", service.c_str(), command[0] >> 16, r[14]);
-      ++requests_[key];
+      if (stats) ++requests_[key];
       // CTRN_LOG_IPC=1: every request as it goes (what a game that stops was asking last)
       // (CTRN_LOG_IPC=all: GPU, DSP and file requests too)
       static const char* log_ipc = std::getenv("CTRN_LOG_IPC");
@@ -1164,13 +1715,7 @@ void Kernel::svc(Thread& self, uint32_t number) {
       return;
     }
     r[0] = kOk;
-    // as Zakuro: a request lets the others run a little while
-    if (std::any_of(threads_.begin(), threads_.end(),
-                    [&](auto& t) { return t.get() != &self && t->state == Thread::State::Ready; })) {
-      self.wake_at = now() + kRequest;
-      self.state = Thread::State::Sleeping;
-      block(self, lock);
-    }
+    after_request(self, lock);
     break;
   }
   case 0x2B: { // GetProcessInfo(_, process, type) -> s64
@@ -1246,6 +1791,10 @@ void Kernel::svc(Thread& self, uint32_t number) {
   }
   case 0xFF: // not a console svc: the bridge's time slice ran out inside decompiled code
     give_way(self, lock);
+    // a new slice, as the run loop gives one: an override's nested call into the game goes on with it. With a fixed
+    // small budget of its own (65536) each exit was charged a whole slice: Bowser's Inside Story's loading ran 2-3 times
+    // slower at 144 (its draw, prio 26, took the loading threads' time)
+    c.budget = self.grant;
     break;
   default: {
     char why[64];

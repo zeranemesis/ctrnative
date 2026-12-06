@@ -40,6 +40,9 @@ enum : uint32_t {
 
 struct Thread;
 
+// CTRN_TEST_STALL (kernel.cpp): the calling host thread starved a while, for tests
+void test_stall();
+
 struct Object {
   enum class Kind { Thread, Event, Mutex, Semaphore, Timer, Arbiter, SharedMemory, Session, Port, Process, ResourceLimit };
   explicit Object(Kind k) : kind(k) {}
@@ -49,8 +52,14 @@ struct Object {
 
 struct Event : Object {
   Event() : Object(Kind::Event) {}
+  explicit Event(Kind k) : Object(k) {}
   int reset = 0; // 0 one-shot, 1 sticky, 2 pulse
   bool signaled = false;
+};
+struct Timer : Event { // signaled as an event when its time comes (pass), then every interval
+  Timer() : Event(Kind::Timer) {}
+  Clock::time_point at = Clock::time_point::max();
+  Clock::duration interval{};
 };
 struct Mutex : Object {
   Mutex() : Object(Kind::Mutex) {}
@@ -85,14 +94,24 @@ struct Thread : Object {
   Context ctx{};
   uint32_t vfp[32] = {}, fpscr = 0;
   int priority = 0;
+  int core = 0; // 0 the application's core, 1 the system core (its share of time is the APT's limit)
   uint32_t id = 0, index = 0, tls_slot = 0;
   std::condition_variable baton; // notified when it may run
+  void* fiber = nullptr;         // with fibers: its stack and registers, switched to when it may run
   // a wait
-  std::vector<std::shared_ptr<Object>> waiting;
+  std::vector<std::shared_ptr<Object>> waiting; // the objects of a WaitSynchronization, or the arbiter waited on
   bool wait_all = false;
+  uint32_t arbiter_address = 0; // the address waited on, with an arbiter
+  int32_t grant = 1 << 20; // the instructions of its slice (fixed step: up to the next event, spend_slice)
   Clock::time_point wake_at = Clock::time_point::max();
   uint32_t result0 = 0, result1 = 0; // what the blocking svc returns when it wakes
   Clock::time_point running_since{};
+  // threads on their own host threads (no fibers): the core is this thread's (hand_to), read without the lock by
+  // wait_for_core, which looks for it a moment before sleeping when the thread's last wait was a short one (a
+  // sleeping thread's wake took the AYN Thor longer than the wait itself: seven a picture, for the game's GPU
+  // interrupt thread)
+  std::atomic<bool> core_given{false};
+  bool waits_short = false;
   uint32_t last_pc = 0; // the last address the host loop dispatched, for a bad-pc report
 };
 
@@ -133,16 +152,27 @@ public:
   // runs `work` with the lock, then lets the others run a little while, as a
   // request does (so scheduling stays as it was)
   void native_call(Thread& self, const std::function<void()>& work);
+  // a service, with the lock: the console takes this long to answer the request under way (its client waits)
+  void delay_reply(uint64_t ns) { reply_delay_ns_ = ns; }
 
   // for services and the host: objects, handles, events
   uint32_t add_handle(std::shared_ptr<Object> object);
   std::shared_ptr<Object> resolve(uint32_t handle);
   std::shared_ptr<Thread> current() { return running_ ? threads_[running_->index] : nullptr; }
-  void signal(Event& event);           // with the lock held
+  void signal(Event& event, bool by_game = false); // with the lock held; by_game: a game thread's, a reschedule follows
   // with the lock: a thread waiting on what was just signaled may preempt
   // the running one at its next budget check (for the host's own signals)
   void wake();
+  // called at each pass (with the lock): what another thread left for the kernel's own to do (Gsp's worker: the
+  // interrupts of the requests it ended; it calls wake(), which needs no lock)
+  std::function<void()> on_pass;
+  // with the lock, from a host thread that just left something for on_pass: the pass and the choice of the thread
+  // to run made here, not by waking the timekeeper to make them (one thread woken less at each interrupt: the
+  // AYN Thor had seven command lists an image, three threads woken in turn after each)
+  void nudge();
   std::unique_lock<std::mutex> lock() { return std::unique_lock<std::mutex>(mutex_); }
+  // the lock if it is free now (Gsp's worker: the thread it would wait for may be waiting for the worker)
+  std::unique_lock<std::mutex> try_lock() { return std::unique_lock<std::mutex>(mutex_, std::try_to_lock); }
   void stop(const std::string& why);   // ends the run with this reason
   void print_threads();                 // each thread's state and what it waits for (the lock held)
   void sample_waits(double period);     // CTRN_WAIT_STATS: where the game's threads spend their time
@@ -160,6 +190,15 @@ public:
   uint32_t linear_base() const { return linear_base_; } // where FCRAM's start appears in the linear mapping
   // the guest code the running thread last entered, for diagnostics (read without the lock)
   uint32_t running_pc() const { return running_ ? running_->last_pc : 0; }
+  // fixed step: an image the host's engine adds between two steps is being drawn by that thread (natives 52 to 54):
+  // the PC's work, not the console's (which shows no such image), so what it does costs the game's time nothing, nor
+  // what the more urgent threads do meanwhile (the GPU's interrupts it brings, handled at once; the sound thread they
+  // held up a whole audio frame lost a buffer's end, Pokémon X's stream then added a buffer still queued: a frozen
+  // game). Less urgent threads still move time on (one polling memory waits for it)
+  void set_time_still(const Thread* drawing) { time_still_ = drawing; }
+  bool still_for(const Thread& t) const { return time_still_ && t.priority <= time_still_->priority; }
+  // the percentage of the system core the application's threads may have (APT SetAppCpuTimeLimit), with the lock
+  uint32_t core1_limit = 0;
 
 private:
   friend struct Callbacks;
@@ -171,12 +210,18 @@ private:
   // with the lock: wakes what can wake, then picks who runs
   void pass();
   Thread* pick();
+  bool core_busy(int core) const;
+  void share_cores(Thread& self);
   // with the lock: gives the core to whoever should have it, and waits
   // until this thread has it again (when it is still alive)
   void reschedule(Thread& self, std::unique_lock<std::mutex>& lock);
   void hand_to(Thread* next);
   void block(Thread& self, std::unique_lock<std::mutex>& lock);
   void give_way(Thread& self, std::unique_lock<std::mutex>& lock);
+  void after_request(Thread& self, std::unique_lock<std::mutex>& lock);
+  uint64_t reply_delay_ns_ = 0;
+  void spend_slice(Thread& self, std::unique_lock<std::mutex>& lock);
+  void fit_slice(Thread& self);
   bool signaled(const Object& object, const Thread& waiter) const;
   void acquire(Object& object, Thread& waiter);
   void timekeeper();
@@ -195,13 +240,35 @@ private:
   std::thread keeper_;
   std::vector<std::shared_ptr<Thread>> threads_;
   Thread* running_ = nullptr;
+  // the host runs one thread at a time: the core whose threads alone may run this slice (share_cores), -1 both
+  int slice_core_ = -1;
+  int64_t core1_share_ns_ = 0, core1_share_at_ = 0; // the system core's share left, and when it was counted
+  std::atomic<int> core1_threads_{0}; // living threads of the system core (read by running game threads)
   std::atomic<bool> preempt_{false}, stopped_{false}; // read by running game threads without the lock
+  // Windows and arm64 (Android): the game's threads are fibers of the timekeeper's thread (CTRN_NO_FIBERS=1: a
+  // thread each, as elsewhere). Handing the core over is then a switch of stacks, not a thread woken by the
+  // system (half of the PC's time went there; on the AYN Thor a thread waiting for the core looked for it in a
+  // loop, two thirds of the time of Mario Kart 7's video thread, and the game's threads were busy 71 % of the
+  // time in its menus for 63 %). Every switch is made with the lock held, and each fiber resumes holding it.
+  bool fibers_ = false;
+  void* keeper_fiber_ = nullptr;
+  std::vector<void*> dead_fibers_;          // ended threads' stacks, freed by the timekeeper
+  std::atomic<bool> poked_{false};          // the host changed something a waiting thread may be woken by
+  Clock::time_point check_at_{};            // real time: when the running fiber next looks for a more urgent one
+  void wait_for_core(Thread& self, std::unique_lock<std::mutex>& lock);
+  void run_fiber(Thread* next);
+  void look_ahead();
+public:
+  void leave_fiber(Thread& self);
+private:
   std::string why_;
   std::map<uint32_t, std::shared_ptr<Object>> handles_;
   uint32_t next_handle_ = 0x10000, next_thread_id_ = 0;
   std::vector<uint32_t> free_tls_;
   uint32_t next_tls_ = 0;
   std::vector<Event*> pulsed_;
+  std::vector<std::weak_ptr<Timer>> timers_; // the set ones (svc 0x1B)
+  Clock::time_point timer_due() const;       // the earliest set timer's time, as a waiting thread's deadline
   std::map<std::pair<uint32_t, uint32_t>, uint64_t> svc_sites_;
   std::map<std::string, uint64_t> requests_;
   std::shared_ptr<Object> process_ = std::make_shared<Simple>(Object::Kind::Process);
@@ -209,8 +276,12 @@ private:
   bool virtual_ = false;
   uint64_t vt_ns_ = 0, target_ns_ = 0;
   static constexpr uint64_t kSvcNanoseconds = 1000;
+  bool holding_ = false; // fixed step: the running thread spent its slice up to the host's target and waits for it
+  bool host_turn_ = false; // fixed step: the host's target reached, the host at its turn; no game thread gets the core
+  const Thread* time_still_ = nullptr; // set_time_still
   std::condition_variable reached_;
   Clock::time_point idle_since_{};
+  Clock::time_point keeper_until_ = Clock::time_point::max(); // when the real-time timekeeper wakes by itself
   Clock::duration idle_{};
 
 public:

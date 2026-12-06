@@ -29,14 +29,15 @@ def game_identity(rom):
             header = f.read(0x200)
         if header[0x100:0x104] != b"NCCH":
             sys.exit(f"{rom}: not a 3DS ROM")
-        if not header[0x18F] & 4:
-            sys.exit(f"{rom}: the ROM is encrypted, decrypt it first")
         title_id = struct.unpack_from("<Q", header, 0x108)[0]
         f.seek(ncch + 0x200)
         digest = hashlib.sha256(f.read(0x800))
         exefs = ncch + struct.unpack_from("<I", header, 0x1A0)[0] * 0x200
         f.seek(exefs)
         table = f.read(0x200)
+        # decrypted: the NoCrypto flag, or an ExeFS that reads in clear (some tools decrypt and leave the flag)
+        if not header[0x18F] & 4 and table[:8] != b".code\0\0\0":
+            sys.exit(f"{rom}: the ROM is encrypted, decrypt it first")
         for i in range(10):
             name, offset, size = table[i * 16:i * 16 + 8].rstrip(b"\0"), *struct.unpack_from("<II", table, i * 16 + 8)
             if name == b".code":
@@ -167,6 +168,32 @@ def jump_table_hints(code, base):
     return sorted(found)
 
 
+def writes_pc(op):
+    """an ARM instruction that may write pc: a branch, bx/blx, ldm or ldr into pc, data processing into pc"""
+    return (op >> 25 & 7 == 5 or op & 0x0FFFFFD0 == 0x012FFF10 or (op >> 25 & 7 == 4 and op >> 20 & 1 and op >> 15 & 1)
+            or (op >> 26 & 3 == 1 and op >> 20 & 1 and op >> 12 & 0xF == 15) or (op >> 26 & 3 == 0 and op >> 12 & 0xF == 15))
+
+
+def cut_hints(recomp_dir):
+    """ARM code the translation left in the middle: an instruction that always runs and cannot branch, then the
+    dispatcher for the next address, where no function starts; reached, the game stops (no recompiled code).
+    3dsrecomp's discovery ends a function at a word a wrong Thumb guess loaded as its literal (OoT3D: 0x2C098C,
+    from a Thumb "ldr" at 0x2C06E0, and 0x32FE4C)"""
+    entries, cuts = set(), set()
+    for source in Path(recomp_dir).glob("code_*.c"):
+        op = None
+        for line in source.read_text(errors="replace").splitlines():
+            if m := re.match(r"(?:void f_|    case 0x)([0-9A-F]{8})", line):
+                entries.add(int(m.group(1), 16))
+            elif m := re.match(r"    /\* ([0-9A-F]{8}) ([0-9A-F]{8}) \*/", line):
+                at, op = int(m.group(1), 16), int(m.group(2), 16)
+            elif op is not None and op >> 28 == 0xE and not writes_pc(op) and (
+                    m := re.match(r"    target = 0x([0-9A-F]{8})u; \{ SYNC_OUT\(\); goto dispatch; \}", line)):
+                if int(m.group(1), 16) == at + 4:
+                    cuts.add(at + 4)
+    return sorted(cuts - entries)
+
+
 def romfs_files(f, rom_header, ncch):
     """(name, offset in the ROM, size) of each file of a decrypted ROM's RomFS (its IVFC level 3)"""
     ivfc = ncch + struct.unpack_from("<I", rom_header, 0x1B0)[0] * 0x200
@@ -231,40 +258,87 @@ def unpacked(data):
                     out.append(c)
                     ring[r], r = c, (r + 1) & 0xFFF
         return bytes(out)
-    if len(data) > 8 and data[0] in (0x10, 0x11):  # Nintendo's LZ: flags most significant bit first
-        size, i = struct.unpack_from("<I", data, 0)[0] >> 8, 4
-        if size == 0:
-            size, i = struct.unpack_from("<I", data, 4)[0], 8
+    if len(data) > 8 and data[0] in (0x10, 0x11):
+        size = struct.unpack_from("<I", data, 0)[0] >> 8 or struct.unpack_from("<I", data, 4)[0]
         if not len(data) < size <= 16 * len(data):  # what a compressed file would be
             return None
-        try:
-            while len(out) < size:
-                flags = data[i]
-                i += 1
-                for b in range(7, -1, -1):
-                    if len(out) >= size:
-                        break
-                    if not flags >> b & 1:
-                        out.append(data[i])
-                        i += 1
-                        continue
-                    b0, b1 = data[i], data[i + 1]
-                    if data[0] == 0x10 or b0 >> 4 > 1:
-                        n, distance, i = (b0 >> 4) + (3 if data[0] == 0x10 else 1), ((b0 & 0xF) << 8 | b1) + 1, i + 2
-                    elif b0 >> 4 == 0:
-                        n, distance, i = ((b0 & 0xF) << 4 | b1 >> 4) + 0x11, ((b1 & 0xF) << 8 | data[i + 2]) + 1, i + 3
-                    else:
-                        b2, b3 = data[i + 2], data[i + 3]
-                        n, distance, i = ((b0 & 0xF) << 12 | b1 << 4 | b2 >> 4) + 0x111, ((b2 & 0xF) << 8 | b3) + 1, i + 4
-                    start = len(out) - distance
-                    if start < 0:
-                        return None
+        return (lz(data, 0) or (None,))[0]
+    return None
+
+
+def lz(data, at, holds=None):
+    """(output, end) of Nintendo's LZ10/LZ11 stream at data[at] (flags most significant bit first), else None; with
+    holds, None as soon as its input is past holds without "DVLB" in its output"""
+    kind, out = data[at], bytearray()
+    size, i = struct.unpack_from("<I", data, at)[0] >> 8, at + 4
+    if size == 0:
+        size, i = struct.unpack_from("<I", data, at + 4)[0], at + 8
+    if not 16 <= size <= min(16 * (len(data) - at), 64 << 20):  # what a compressed stream would be (a 3DS has 128 MiB)
+        return None
+    try:
+        while len(out) < size:
+            if holds is not None and i > holds:
+                if b"DVLB" not in out:
+                    return None
+                holds = None
+            flags = data[i]
+            i += 1
+            if flags == 0 and len(out) + 8 <= size:  # eight literals
+                out += data[i:i + 8]
+                i += 8
+                continue
+            for b in range(7, -1, -1):
+                if len(out) >= size:
+                    break
+                if not flags >> b & 1:
+                    out.append(data[i])
+                    i += 1
+                    continue
+                b0, b1 = data[i], data[i + 1]
+                if kind == 0x10 or b0 >> 4 > 1:
+                    n, distance, i = (b0 >> 4) + (3 if kind == 0x10 else 1), ((b0 & 0xF) << 8 | b1) + 1, i + 2
+                elif b0 >> 4 == 0:
+                    n, distance, i = ((b0 & 0xF) << 4 | b1 >> 4) + 0x11, ((b1 & 0xF) << 8 | data[i + 2]) + 1, i + 3
+                else:
+                    b2, b3 = data[i + 2], data[i + 3]
+                    n, distance, i = ((b0 & 0xF) << 12 | b1 << 4 | b2 >> 4) + 0x111, ((b2 & 0xF) << 8 | b3) + 1, i + 4
+                start = len(out) - distance
+                if start < 0:
+                    return None
+                if distance >= n:
+                    out += out[start:start + n]
+                else:
                     for k in range(n):
                         out.append(out[start + k])
-        except IndexError:
-            return None
-        return bytes(out)
-    return None
+    except IndexError:
+        return None
+    return bytes(out[:size]), i
+
+
+# the shader search's version: a game's binaries are searched again when it changes (2: streams inside files)
+SHADER_SEARCH = "2"
+
+# "DVLB" as LZ literals: whole, or with the flag byte of the next eight tokens inside
+DVLB_LITERAL = re.compile(rb"DVLB|D.VLB|DV.LB|DVL.B", re.S)
+
+
+def embedded(data):
+    """the LZ10/LZ11 streams inside a file (an archive's entries: Puzzle & Dragons Z's .obt, Pokemon X's GARC) that
+    hold a shader binary, unpacked: each from the closest start before a "DVLB" in its literals"""
+    covered = 0
+    for m in DVLB_LITERAL.finditer(data):
+        # a binary there as it is (found already), inside a stream found already, or close after a look that found
+        # none (Mario Kart 7's Gctr_SandTown.szs: eight "D?VLB" in 0.5 KiB, 2 s each)
+        if m.start() < covered or next(shader_binaries(data[m.start():m.start() + (1 << 20)]), None):
+            continue
+        covered = m.end() + 4096
+        # an archive's entries start at multiples of 4; the farthest found, 0.9 MiB before its first "DVLB"
+        for at in range(m.start() - 5 & ~3, max(-1, m.start() - (2 << 20)), -4):
+            if data[at] in (0x10, 0x11) and (got := lz(data, at, m.end() + 8)):
+                if any(shader_binaries(got[0])):
+                    covered = got[1]
+                    yield got[0]
+                    break
 
 
 def shader_binaries(data):
@@ -292,13 +366,60 @@ def shader_binaries(data):
         at = data.find(b"DVLB", at + 4)
 
 
+# a command setting the vertex program's upload offset (register 0x2CB, all bytes, no other parameter)
+PROGRAM_OFFSET = re.compile(rb"\xcb\x02\x0f\x00")
+
+
+def uploaded_programs(data):
+    """the vertex programs a prepared PICA200 command list uploads (Pokemon X's code holds one: program words to
+    0x2CC, the upload ended at 0x2BF, its descriptors to 0x2D6), each as a shader binary of one vertex shader (the
+    layout picanative's played-*.shbin have), its entry point the list's (0x2BA), else 0"""
+    for m in PROGRAM_OFFSET.finditer(data):
+        i, program, descriptors, pc, d, entry, ended = m.start() - 4, {}, {}, 0, 0, 0, False
+        if i < 0 or i % 4:
+            continue
+        # each command: its first parameter, its header (register, byte mask, extra parameters, consecutive
+        # registers), its extra parameters, padded to 8 bytes; a header no list has ends it
+        while i + 8 <= len(data):
+            first, header = struct.unpack_from("<II", data, i)
+            register, n = header & 0xFFFF, header >> 20 & 0xFF
+            if register >= 0x300 or not header >> 16 & 0xF or i + 8 + 4 * n > len(data):
+                break
+            values = (first, *struct.unpack_from(f"<{n}I", data, i + 8))
+            for k, v in enumerate(values):
+                r = register + k if header >> 31 else register
+                if r == 0x2CB:
+                    pc = v & 0xFFF
+                elif 0x2CC <= r <= 0x2D3:
+                    program[pc], pc = v, pc + 1
+                elif r == 0x2BF:
+                    ended = True
+                elif r == 0x2D5:
+                    d = v & 0x7F
+                elif 0x2D6 <= r <= 0x2DD:
+                    descriptors[d], d = v, d + 1
+                elif r == 0x2BA:
+                    entry = v & 0xFFFF
+            i += 4 * (2 + n + (n & 1))
+        # what a list uploading a program writes: the program, ending (an "end" in it), and the upload's end
+        if not ended or not any(w >> 26 == 0x22 for w in program.values()) or max(program) >= 4096:
+            continue
+        words = [program.get(k, 0) for k in range(4096)]
+        dvle = 12 + 0x18 + 4096 * 4 + 128 * 8
+        out = struct.pack("<4sII4sIIIII", b"DVLB", 1, dvle, b"DVLP", 0, 0x18, 4096, 0x18 + 4096 * 4, 128)
+        out += struct.pack("<4096I", *words)
+        out += b"".join(struct.pack("<II", descriptors.get(k, 0) & 0xFFFFFFFF, 0) for k in range(128))
+        yield out + struct.pack("<4sII", b"DVLE", 0, entry) + bytes(0x40 - 12)
+
+
 def extract_shaders(rom, code, folder):
-    """every shader binary of a game, from its code and RomFS files (whole, or unpacked), into folder (by content)"""
+    """every shader binary of a game, from its code and RomFS files (whole, unpacked, or in the compressed streams
+    inside them), into folder (by content)"""
     folder.mkdir(parents=True, exist_ok=True)
     found = {}
 
     def keep(data, where):
-        for binary in shader_binaries(data):
+        for binary in (*shader_binaries(data), *uploaded_programs(data)):
             found.setdefault(hashlib.sha256(binary).hexdigest()[:16], (binary, where))
 
     keep(code, "code")
@@ -314,6 +435,8 @@ def extract_shaders(rom, code, folder):
             keep(data, name)
             if inner := unpacked(data):
                 keep(inner, name + " (unpacked)")
+            for stream in embedded(inner or data):
+                keep(stream, name + " (inside)")
     for digest, (binary, where) in found.items():
         (folder / f"{digest}.shbin").write_bytes(binary)
     places = sorted({where for _, where in found.values()})
@@ -554,6 +677,16 @@ GFX_NATIVES = [
     (26, "nngx: a list cleared (SDK 2012)",
      [0xE59F007C, 0xE92D4010, 0xE590409C, 0xE3540000, 0x0A00001A, 0xE5940004, 0xE3500000, 0x1A000002,
       0xE5940018, 0xE3500000, 0x0A000014, 0xE5941020]),
+    # the same of SDK 2011 (SM3DL): its lists recorded once and run by jumps, their marks lost without these
+    (24, "nngx: a recording started (SDK 2011)",
+     [0xE59F306C, 0xE59FC06C, 0xE593109C, 0xE59C0000, 0xE5912004, 0xE0402002, 0xE581200C, 0xE2021008,
+      0xE3510000, 0x159F1050, 0x15911000, 0x11500001]),
+    (25, "nngx: a recording stopped (SDK 2011)",
+     [0xE92D01F0, 0xE3A08000, 0xE59F608C, 0xE59F708C, 0xE5C68013, 0xE596409C, 0xE597C000, 0xE5945004,
+      0xE04C5005, 0xE584500C, 0xE2054008, 0xE3540000]),
+    (26, "nngx: a list cleared (SDK 2011)",
+     [0xE59F0070, 0xE92D4010, 0xE590409C, 0xE3540000, 0x0A000017, 0xE5940004, 0xE3500000, 0x05940018,
+      0x03500000, 0x0A000012, 0xE5940020, 0xE0600180]),
     (27, "nw::gfx: a 3x4 matrix written in a palette (no header)",
      [0xECB10A0C, 0xED800A03, 0xEDC00A02, 0xED801A01, 0xEDC01A00, 0xED802A07, 0xEDC02A06, 0xED803A05, 0xEDC03A04, 0xED804A0B, 0xEDC04A0A, 0xED805A09, 0xEDC05A08, 0xE12FFF1E]),
     (28, "nw::gfx: a vec4 written after its index command",
@@ -670,16 +803,34 @@ CHECKED_NATIVES = {
     # MK7 (EUR): to the first race, 3 600 frames; 20 (a 6-word block MK7 changes in the list) and 21 (3x4 matrices
     # held too briefly: marks naming none) change its pictures (2026-11-23)
     0x0004000000030700: ALL_NATIVES - {20, 21},
+    # SM3DL (EUR Rev 2): title, intro, world map 1, level 1-1, 5 400 frames, 70 captures of 70 (2026-11-24), with
+    # the cursor of SDK 2011 (NNGX_SPLIT_2011) and its recording notices: before them none was done natively, and
+    # without the notices its recorded lists named freed operations (896 060 marks naming none, pictures wrong)
+    0x0004000000053F00: ALL_NATIVES,
 }
 
 
+# SDK 2011 (SM3DL): no nngxAdd3DCommand of 2012's shape; nngx's list split begins ldr r5, =state; ldr r2, =cursor;
+# ldr r4, [r5, #0x9c]; ldr r1, [r2]; ldr r0, [r4, #4]; sub r0, r1, r0; str r0, [r4, #0xc] (the cursor's literal at +8)
+NNGX_SPLIT_2011 = [0xE92D4070, 0xE59F5168, 0xE59F2168, 0xE595409C, 0xE5921000, 0xE5940004, 0xE0410000, 0xE584000C,
+                   0xE5943014, 0xE1530000]
+
+
 def command_cursor(found, code, base):
-    """the address of the word nngx keeps the next command's place in, read from nngxAdd3DCommand's code"""
+    """the address of the word nngx keeps the next command's place in (the list's end in the word after), read from
+    nngxAdd3DCommand's code (SDK 2012) or from the list split's (SDK 2011)"""
+    def literal(at):
+        word = struct.unpack_from("<I", code, at)[0]
+        return struct.unpack_from("<I", code, at + 8 + (word & 0xFFF))[0]
     for address, number, _ in found:
         if number == NNGX_ADD_3D_COMMAND:
-            at = address + 0x10 - base
-            word = struct.unpack_from("<I", code, at)[0]
-            return struct.unpack_from("<I", code, at + 8 + (word & 0xFFF))[0]
+            return literal(address + 0x10 - base)
+    masks = [instruction_mask(w) for w in NNGX_SPLIT_2011]
+    words = struct.unpack_from(f"<{len(code) // 4}I", code)
+    for i, word in enumerate(words[:len(words) - len(masks)]):
+        if word == NNGX_SPLIT_2011[0] and all(words[i + k] & masks[k] == NNGX_SPLIT_2011[k] & masks[k]
+                                              for k in range(1, len(masks))):
+            return literal(i * 4 + 8)
     return None
 
 
@@ -768,19 +919,121 @@ def natives_source(found, cursor=None):
     return "\n".join(out)
 
 
+# Verified native engine-level decoupled high-FPS overrides (30/60 Hz logic + live Original/60/120/144 FPS rendering).
+# Stored under tools/engine_overrides/<TITLE_ID>.c and installed automatically into <game>/natives/.
+ENGINE_PROFILES = {
+    0x0004000000053F00: ("sm3dl_144hz.c",     30),  # Super Mario 3D Land (EUR Rev 2)
+    0x000400000007AF00: ("nsmb2_144hz.c",     60),  # New Super Mario Bros. 2 (EUR)
+    0x0004000000030700: ("mk7_144hz.c",       60),  # Mario Kart 7 (EUR Rev 1)
+    0x0004000000033600: ("oot3d_144hz.c",     30),  # The Legend of Zelda: Ocarina of Time 3D (EUR Rev 1)
+    0x0004000000125600: ("mm3d_144hz.c",      30),  # The Legend of Zelda: Majora's Mask 3D (EUR Rev 0)
+    0x0004000000055D00: ("pkx_144hz.c",       30),  # Pokemon X (EUR)
+    0x0004000000055E00: ("pkx_144hz.c",       30),  # Pokemon Y (EUR)
+    0x000400000011C400: ("pkoras_144hz.c",    30),  # Pokemon Omega Ruby (EUR Rev 2)
+    0x000400000011C500: ("pkoras_144hz.c",    30),  # Pokemon Alpha Sapphire (EUR Rev 2)
+    0x000400000010C000: ("kirby_td_144hz.c",  60),  # Kirby: Triple Deluxe (EUR)
+    0x0004000000183600: ("kirby_pr_144hz.c",  60),  # Kirby: Planet Robobot (EUR)
+    0x00040000001C2100: ("kirby_br_144hz.c",  30),  # Kirby Battle Royale (EUR)
+    0x00040000001D1F00: ("kirby_eey_144hz.c", 30),  # Kirby's Extra Epic Yarn (EUR)
+    0x000400000007C800: ("mto_144hz.c",       30),  # Mario Tennis Open (EUR Rev 1)
+    0x0004000000174400: ("pmd_144hz.c",       30),  # Pokemon Super Mystery Dungeon (EUR)
+    0x00040000000EC400: ("albw_144hz.c",      60),  # The Legend of Zelda: A Link Between Worlds (EUR)
+    0x0004000000177000: ("tfh_144hz.c",       60),  # The Legend of Zelda: Tri Force Heroes (EUR)
+    0x00040000000D9000: ("mldt_144hz.c",      30),  # Mario & Luigi: Dream Team Bros. (EUR)
+    0x00040000000F8200: ("mpit_144hz.c",      30),  # Mario Party: Island Tour (EUR)
+    0x00040000000A5F00: ("pmss_144hz.c",      30),  # Paper Mario: Sticker Star (EUR)
+    0x0004000000132800: ("mlpj_144hz.c",      30),  # Mario & Luigi: Paper Jam Bros. (EUR)
+    0x00040000001B9000: ("mlss_144hz.c",      60),  # Mario & Luigi: Superstar Saga + Bowser's Minions (EUR)
+    0x00040000001A0500: ("smm_144hz.c",       60),  # Super Mario Maker for Nintendo 3DS (EUR)
+    0x00040000001D1500: ("mlbis_144hz.c",     30),  # Mario & Luigi: Bowser's Inside Story + Bowser Jr.'s Journey (EUR)
+    0x000400000019BE00: ("mpsr_144hz.c",      30),  # Mario Party: Star Rush (EUR)
+    0x00040000000DCE00: ("mgwt_144hz.c",      30),  # Mario Golf: World Tour (EUR)
+    0x00040000001C4D00: ("mpt100_144hz.c",    30),  # Mario Party: The Top 100 (EUR)
+    0x0004000000188D00: ("mss_144hz.c",       30),  # Mario Sports Superstars (EUR)
+    0x00040000000BA900: ("pmdgti_144hz.c",    30),  # Pokémon Mystery Dungeon: Gates to Infinity (EUR)
+    0x0004000000054900: ("msl2012_144hz.c",   30),  # Mario & Sonic at the London 2012 Olympic Games (EUR)
+    0x000400000017E300: ("msr2016_144hz.c",   30),  # Mario & Sonic at the Rio 2016 Olympic Games (EUR)
+    0x000400000017EB00: ("hwl_144hz.c",       30),  # Hyrule Warriors Legends (EUR)
+    0x0004000000066D00: ("rumble_144hz.c",    30),  # Super Pokemon Rumble (EUR Rev 1)
+    0x0004000000185A00: ("rumble_world_144hz.c", 30),  # Pokemon Rumble World (EUR)
+    0x0004000000137800: ("pdz_144hz.c",       30),  # Puzzle & Dragons Z + Super Mario Bros. Edition (EUR)
+    0x00040000000D0900: ("art_academy_144hz.c", 60),  # Pokemon Art Academy (EUR)
+}
+
+
+def warm_progress(hosts):
+    """the warm-up hosts' progress summed, printed for the menu's bar: [ctrn] GPU pipelines P% (done/total)"""
+    import threading
+    lock = threading.Lock()
+    # generic made, generic total, earlier ones at first, earlier ones left, its total heard (or the host ended)
+    each = [[0, 0, None, 0, False] for _ in hosts]
+    shown = [-1]
+
+    def follow(host, mine):
+        for line in host.stdout:
+            text = line.decode("utf-8", "replace")
+            with lock:
+                if m := re.search(r"generic pipelines (\d+)/(\d+)", text):
+                    mine[0], mine[1], mine[4] = int(m[1]), int(m[2]), True
+                elif m := re.search(r"earlier pipelines left (\d+)", text):
+                    mine[3] = int(m[1])
+                    mine[2] = mine[3] if mine[2] is None else mine[2]
+                else:
+                    continue
+                if not all(e[4] for e in each):  # every host's share counted first: else the bar runs ahead
+                    continue
+                done = sum(e[0] + (e[2] or 0) - e[3] for e in each)
+                total = sum(e[1] + (e[2] or 0) for e in each)
+                share = max(shown[0], 100 * done // total if total else 0)  # an earlier list found late: never back
+                if share != shown[0]:
+                    shown[0] = share
+                    print(f"[ctrn] GPU pipelines {share}% ({done}/{total})", flush=True)
+        with lock:
+            mine[4] = True
+    threads = [threading.Thread(target=follow, args=(h, e), daemon=True) for h, e in zip(hosts, each)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+
 def default_cache():
     base = os.environ.get("LOCALAPPDATA")
     return Path(base) / "ctrnative" if base else Path.home() / ".cache" / "ctrnative"
 
 
+def default_recomp():
+    if env := os.environ.get("CTRN_3DSRECOMP"):
+        return env
+    if found := shutil.which("3dsrecomp"):
+        return found
+    beside = HERE.parent / ("3dsrecomp.exe" if os.name == "nt" else "3dsrecomp")  # the release's zip
+    if beside.is_file():
+        return str(beside)
+    local = HERE.parent.parent / "3dsrecomp" / "target" / "release" / ("3dsrecomp.exe" if os.name == "nt" else "3dsrecomp")
+    return str(local) if local.is_file() else "3dsrecomp"
+
+
+def default_compiler():
+    if found := shutil.which("clang"):
+        return found
+    if os.name == "nt":
+        llvm = Path(r"C:\Program Files\LLVM\bin\clang.exe")
+        if llvm.is_file():
+            return str(llvm)
+    return "clang"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("rom", type=Path)
-    parser.add_argument("--3dsrecomp", dest="recomp", default=os.environ.get("CTRN_3DSRECOMP", "3dsrecomp"))
-    parser.add_argument("--compiler", default="clang")
+    parser.add_argument("--3dsrecomp", dest="recomp", default=default_recomp())
+    parser.add_argument("--compiler", default=default_compiler())
     parser.add_argument("--cache", type=Path, default=default_cache())
     parser.add_argument("--host", type=Path,
                         default=HERE.parent / "build" / ("ctrnative.exe" if os.name == "nt" else "ctrnative"))
+    parser.add_argument("--fps", choices=["original", "60", "120", "144"], default=None,
+                        help="Target framerate: original (native 30/60 Hz), 60, 120, or 144 (also changeable live via F1)")
     parser.add_argument("--build-only", action="store_true")
     args = parser.parse_args()
     rom = args.rom.resolve()
@@ -850,7 +1103,7 @@ def main():
         # be compiled with the new ones
         for old in [*(game / "recomp").glob("code_*.c"), *(game / "recomp" / "hand").glob("*.c")]:
             old.unlink()
-        overrides = ["--overrides", str(natives_dir)] if (natives_dir / "gfx_natives.c").is_file() else []
+        overrides = ["--overrides", str(natives_dir)] if any(natives_dir.glob("*.c")) else []
         # modules the game loaded that its RomFS has not as files (saved by the host when it met them)
         modules = ["--modules", str(modules_dir)] if any(modules_dir.glob("*.cro")) else []
         mod_args = []
@@ -858,8 +1111,19 @@ def main():
             mod_args += ["--code", str(game / "mod-code.bin")]
         if code_mod and (mod_dir / "romfs").is_dir():
             mod_args += ["--romfs-dir", str(mod_dir / "romfs")]
-        subprocess.run([recomp, "generate", str(rom), str(game / "recomp"), "--hints", str(hints), *overrides, *modules,
-                        *mod_args], check=True)
+        generate = [recomp, "generate", str(rom), str(game / "recomp"), "--hints", str(hints), *overrides, *modules,
+                    *mod_args]
+        subprocess.run(generate, check=True)
+        # code the translation stopped in the middle of: its next instruction a function of its own, translated again
+        known = {int(word, 16) for word in hints.read_text().split()}
+        if cuts := [a for a in cut_hints(game / "recomp") if a not in known]:
+            print(f"[ctrn] {len(cuts)} places the translation left in the middle of code: hints, translating again",
+                  flush=True)
+            with hints.open("a") as f:
+                f.write("".join(f"{a:08X}\n" for a in cuts))
+            for old in [*(game / "recomp").glob("code_*.c"), *(game / "recomp" / "hand").glob("*.c")]:
+                old.unlink()
+            subprocess.run(generate, check=True)
         translated = time.monotonic()
         print(f"[ctrn] translated in {translated - start:.0f} s; compiling it (a few minutes the first time)", flush=True)
         subprocess.run([sys.executable, str(HERE / "build_module.py"), str(game / "recomp"), str(module),
@@ -911,6 +1175,14 @@ def main():
     cursor = command_cursor(found, code, text_start)
     if cursor is not None:  # where nngx keeps the next command's place (the host's natives write marks there)
         os.environ["CTRN_COMMAND_CURSOR"] = f"{cursor:08X}"
+    # the same for a host started without this launcher (Android reads game.env beside the game's files)
+    engine_profile = ENGINE_PROFILES.get(title_id)
+    env_lines = []
+    if cursor is not None:
+        env_lines.append(f"CTRN_COMMAND_CURSOR={cursor:08X}\n")
+    if engine_profile is not None:
+        env_lines.append(f"CTRN_ENGINE_TICK_HZ={engine_profile[1]}\n")
+    (game / "game.env").write_text("".join(env_lines), newline="\n")
     # only the natives checked on this game (a game works first): CTRN_ALL_NATIVES=1 takes them all, to check them
     checked = CHECKED_NATIVES.get(title_id, set())
     if not os.environ.get("CTRN_ALL_NATIVES"):
@@ -950,6 +1222,16 @@ def main():
                    f"    RETURN_TO(back);\n"
                    f"}}\n")
     natives_dir.mkdir(exist_ok=True)
+    if engine_profile is not None:
+        override_src = HERE / "engine_overrides" / f"{title_id:016X}.c"
+        override_dst = natives_dir / engine_profile[0]
+        if override_src.is_file():
+            want = override_src.read_text(encoding="utf-8")
+            have = override_dst.read_text(encoding="utf-8") if override_dst.is_file() else ""
+            if have != want:
+                override_dst.write_text(want, encoding="utf-8")
+                natives_changed = True
+            print(f"[ctrn] native high-FPS engine profile: {engine_profile[0]} (native {engine_profile[1]} Hz)", flush=True)
     old = (natives_dir / "gfx_natives.c").read_text() if (natives_dir / "gfx_natives.c").is_file() else ""
     if old != source:
         (natives_dir / "gfx_natives.c").write_text(source)
@@ -960,26 +1242,73 @@ def main():
         build()
     # the GPU programs, translated ahead (picanative loads them at start); again when picanative changes
     shaders, translator = game / "shaders", args.host.parent / ("pn_shaders.exe" if os.name == "nt" else "pn_shaders")
-    if not shaders.is_dir():
+    # again when the search finds more (SHADER_SEARCH): what it found before, and the programs the game translated
+    # as it went (played-*.shbin, written by picanative), stay
+    searched, found_again = game / "shaders.search", False
+    if not shaders.is_dir() or not searched.is_file() or searched.read_text() != SHADER_SEARCH:
         start = time.monotonic()
         extract_shaders(rom, code, shaders)
+        searched.write_text(SHADER_SEARCH)
+        found_again = True
         print(f"[ctrn] shaders found in {time.monotonic() - start:.0f} s", flush=True)
     translated = game / "shaders.pnvs"
-    if translator.is_file() and (not translated.is_file() or translated.stat().st_mtime < translator.stat().st_mtime):
+    # also when the engine beside the host is of another build than the file (its version, after the magic): one
+    # cache run with two hosts kept a file the engine refused, and the game translated all its programs as it went
+    engine = next(args.host.parent.glob("*picanative_engine.*"), None)
+    head = translated.open("rb").read(64) if translated.is_file() else b""
+    version = head[12:12 + struct.unpack_from("<I", head, 8)[0]] if len(head) >= 12 else b""
+    if translator.is_file() and (found_again or not translated.is_file()
+                                 or translated.stat().st_mtime < translator.stat().st_mtime
+                                 or engine and version not in engine.read_bytes()):
         subprocess.run([str(translator), str(translated), str(shaders)], check=True)
+    # the GPU pipelines of the game's programs compiled now, into the GPU's disk cache, rather than at its first
+    # launch (minutes of a black screen for the games of 500 programs): again when the programs or the engine change
+    warmed = game / "shaders.warmed"
+    stamp = f"{translated.stat().st_mtime_ns if translated.is_file() else 0} {engine.stat().st_mtime_ns if engine else 0}"
+    if args.host.is_file() and translated.is_file() and (not warmed.is_file() or warmed.read_text() != stamp):
+        start = time.monotonic()
+        print("[ctrn] GPU pipelines compiled ahead (once per game and machine)...", flush=True)
+        warm_env = dict(os.environ, CTRN_WARM_ONLY="1", CTRN_HEADLESS="1")
+        warm_env.pop("CTRN_FIXED_STEP", None)  # the warm-up waits for every pipeline only when they compile apart
+        # several hosts, each its share of the programs (PN_WARM_PART): Dawn compiles one pipeline at a time in a
+        # process; they share the disk cache (its file locked while each adds to it)
+        parts = max(1, min(4, (os.cpu_count() or 4) // 4))  # each compiles on several threads: 4 filled 16 cores
+        hosts = [subprocess.Popen([str(args.host), str(module), str(rom)], stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, env=dict(warm_env, PN_WARM_PART=f"{i}/{parts}"))
+                 for i in range(parts)]
+        warm_progress(hosts)
+        if all([h.wait() == 0 for h in hosts]):  # each waited for, even after one failed
+            warmed.write_text(stamp)
+            print(f"[ctrn] GPU pipelines compiled in {time.monotonic() - start:.0f} s", flush=True)
     if args.build_only:
         print(module)
         return
     if not args.host.is_file():
         sys.exit(f"{args.host}: build ctrnative first (README)")
     env = dict(os.environ)
+    if engine_profile is not None:
+        env.setdefault("CTRN_ENGINE_TICK_HZ", str(engine_profile[1]))
+    fps_choice = args.fps or env.get("CTRN_FPS")
+    if fps_choice is not None:
+        fps_norm = str(fps_choice).strip().lower()
+        env["CTRN_FPS"] = fps_norm
+        if engine_profile is not None:
+            env["CTRN_ENGINE_HZ"] = "0" if fps_norm in ("original", "0") else fps_norm
     env.setdefault("CTRN_USER_DIR", str(args.cache / "user"))
+    # the owner's Mii, asked the first time as a console does (made, imported or refused: mii_setup.py); not in a
+    # run nobody watches (a test), which keeps the generic one
+    user = Path(env["CTRN_USER_DIR"])
+    watched = not any(env.get(v) for v in ("CTRN_HEADLESS", "CTRN_FIXED_STEP", "CTRN_FRAMES"))
+    if watched and not (user / "mii.bin").is_file() and not (user / "mii.skipped").is_file():
+        subprocess.run([sys.executable, str(HERE / "mii_setup.py"), str(user)])
     # the system's shared font: a dump of the console's (<cache>/sysdata/shared_font.bin), else a stand-in made once
     dump, stand_in = args.cache / "sysdata" / "shared_font.bin", args.cache / "shared_font_stand_in.bin"
     if not dump.is_file() and not stand_in.is_file():
         subprocess.run([sys.executable, str(HERE / "shared_font.py"), str(stand_in)], check=True)
     env.setdefault("CTRN_SHARED_FONT", str(dump if dump.is_file() else stand_in))
     env["CTRN_MODULES_DIR"] = str(modules_dir)
+    # the console's system data: the owner's dump (<cache>/sysdata/<title id>.romfs), else the open-source stand-ins
+    env.setdefault("CTRN_SYSDATA", f"{args.cache / 'sysdata'};{HERE.parent / 'sysdata'}")
     # cheats, as Luma3DS has them: <cheats>/<title ID>.txt (Action Replay codes under [names]), <cheats> being
     # CTRN_CHEATS_DIR or %LOCALAPPDATA%/ctrnative/cheats; the codes on are the names in <title ID>.on, one a line
     # (or CTRN_CHEATS_ON=name;name); none by default
@@ -1012,9 +1341,15 @@ def main():
         code_returned = run.wait()
         if saved is not None:
             print(f"[ctrn] module {saved}: translating it with the others, rebuilding", flush=True)
+            # still without code after this build (a module with none): the host goes on with it, no new build
+            # shortcut: forgotten at the next launch, which builds such a module once more
+            env["CTRN_MODULES_REBUILT"] = ";".join(filter(None, [env.get("CTRN_MODULES_REBUILT"), saved]))
             build()
             continue
         if missing is None or not text_start <= missing < text_start + text_pages * 0x1000:
+            if missing is not None:
+                print(f"[ctrn] {missing:08X} is outside the game's code (a loaded module, data): no hint for it",
+                      flush=True)
             sys.exit(code_returned)
         if missing in [int(word, 16) for word in hints.read_text().split()]:
             sys.exit(f"[ctrn] {missing:08X} is a hint already and still not translated: 3dsrecomp needs a fix")

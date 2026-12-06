@@ -131,7 +131,12 @@ GfxNatives::GfxNatives(Kernel& kernel, pn_engine* engine) : kernel_(kernel), eng
 
 void GfxNatives::run(void* self, uint32_t operation) {
   auto& natives = *static_cast<GfxNatives*>(self);
-  std::lock_guard lock(natives.mutex_);
+  // no lock (fast_): two were taken at each of an image's thousands of marks, a tenth of the rendering thread on the
+  // AYN Thor. CTRN_GFX_PROFILE counts and times under the lock, as before.
+  if (!kProfile && operation && operation <= kFast)
+    if (pn_operation* native = natives.fast_[operation - 1].load(std::memory_order_acquire))
+      return pn_operation_run_nested(natives.engine_, native);
+  std::lock_guard lock(natives.ops_mutex_);
   const bool outer = natives.run_depth_++ == 0;
   struct Depth {
     int& d;
@@ -144,21 +149,7 @@ void GfxNatives::run(void* self, uint32_t operation) {
     ++natives.unknown_marks_;
     return;
   }
-  // no copy: nothing is freed while an operation runs (the lock is held, a nested run only runs)
-  const std::vector<uint32_t>& w = natives.ops_[operation - 1].words;
-  pn_run_program(natives.engine_, w.data(), static_cast<uint32_t>(w.size()));
-  return;
-  for (size_t i = 0; i + 1 < w.size();) {
-    if (w[i] >> 31) {
-      const uint32_t first = w[i] >> 8 & 0x7F, count = w[i] & 0xFF;
-      if (w[i] >> 15 & 1) pn_geometry_uniforms(natives.engine_, first, &w[i + 1], count);
-      else pn_vertex_uniforms(natives.engine_, first, &w[i + 1], count);
-      i += 1 + count * 4;
-    } else {
-      pn_write_register(natives.engine_, w[i] & 0xFFFF, w[i + 1], w[i] >> 16 & 0xF);
-      i += 2;
-    }
-  }
+  pn_operation_run(natives.engine_, natives.ops_[operation - 1].native);
 }
 
 // the operations a program's marks name (a block translated with marks in it)
@@ -180,6 +171,7 @@ template <typename F> static void each_nested(const std::vector<uint32_t>& w, F 
 
 uint32_t GfxNatives::operation(const Program& program) {
   Clocked clocked(prof_lookup_);
+  std::lock_guard table(ops_mutex_);
   // one done before (most of a menu, every frame): its operation again
   if (const auto found = known_.find(program.words); found != known_.end()) return found->second;
   uint32_t id;
@@ -187,6 +179,8 @@ uint32_t GfxNatives::operation(const Program& program) {
   else ops_.emplace_back(), id = static_cast<uint32_t>(ops_.size());
   Op& op = ops_[id - 1];
   op.words = program.words;
+  op.native = pn_operation_create(op.words.data(), static_cast<uint32_t>(op.words.size()));
+  if (id <= kFast) fast_[id - 1].store(op.native, std::memory_order_release);
   op.refs = 0;
   op.frame = frame_; // a new one lives at least through this frame
   op.live = true;
@@ -221,6 +215,7 @@ void GfxNatives::release(uint64_t who) {
 }
 
 void GfxNatives::unref(uint32_t id) {
+  std::lock_guard table(ops_mutex_);
   if (!id || id > ops_.size() || !ops_[id - 1].live) return;
   if (ops_[id - 1].refs) --ops_[id - 1].refs;
   if (ops_[id - 1].refs || ops_[id - 1].frame + 8 > frame_) return; // still held, or marked in a recent frame
@@ -228,6 +223,9 @@ void GfxNatives::unref(uint32_t id) {
   op.live = false;
   ++op.generation;
   known_.erase(op.words);
+  if (id <= kFast) fast_[id - 1].store(nullptr, std::memory_order_release);
+  graveyard_.emplace_back(frame_, op.native); // destroyed by frame(), 8 frames on
+  op.native = nullptr;
   std::vector<uint32_t> words = std::move(op.words);
   op.words.clear();
   free_.push_back(id);
@@ -239,6 +237,15 @@ void GfxNatives::frame() {
   std::lock_guard lock(mutex_);
   // a frame's lists are done with a few frames on (GSP runs them in order, the window shows the last ones)
   ++frame_;
+  {
+    std::lock_guard table(ops_mutex_);
+    size_t kept = 0;
+    for (auto& [at, native] : graveyard_) {
+      if (at + 8 <= frame_) pn_operation_destroy(native);
+      else graveyard_[kept++] = {at, native};
+    }
+    graveyard_.resize(kept);
+  }
   // what only frames held, and none of the last 8: freed (a scan of the operations, a few thousand)
   for (uint32_t id = 1; id <= ops_.size(); ++id) {
     const Op& op = ops_[id - 1];
@@ -710,6 +717,9 @@ bool GfxNatives::call(Thread& thread, uint32_t which) {
     return v;
   }();
   if (std::find(off.begin(), off.end(), which) != off.end()) return false;
+  // In cmdlist_mode (pure GPU command-list replay), keep raw PICA200 0x2C1 commands in guest RAM
+  // rather than replacing them with opaque host markers so EngineInterp::cmdlist_begin() sees every matrix.
+  if (which < 50u && engine_interp_ && (engine_interp_->cmdlist_mode() || engine_interp_->calc_raw())) return false;
   const uint32_t function = thread.ctx.r[15];
   const uint32_t* r = thread.ctx.r;
   Program program;
@@ -760,13 +770,213 @@ bool GfxNatives::call(Thread& thread, uint32_t which) {
     done = list_copy(r[0], r[1], r[2]);
     break;
   case kGfxRows3:
-    done = uniform_rows(r[0], r[1], 3, r[2], false) || palette_rows(r[0], r[1], true, r[2]);
+    if (engine_interp_ && engine_interp_->active()) {
+      done = engine_interp_->write_mtx34_cmd(r[0], r[1], r[2], r[13], r[14]);
+      if (done) thread.ctx.r[1] += 48;
+    } else {
+      done = uniform_rows(r[0], r[1], 3, r[2], false) || palette_rows(r[0], r[1], true, r[2]);
+    }
     break;
   case kGfxRows3Data:
-    done = palette_rows(r[0], r[1], false, 0);
+    if (engine_interp_ && engine_interp_->active()) {
+      done = engine_interp_->write_mtx34_data(r[0], r[1], r[13], r[14]);
+      if (done) thread.ctx.r[1] += 48;
+    } else {
+      done = palette_rows(r[0], r[1], false, 0);
+    }
     break;
   case kGfxRows4:
-    done = uniform_rows(r[0], r[1], 4, r[2], false);
+    if (engine_interp_ && engine_interp_->active()) {
+      done = engine_interp_->write_mtx44_cmd(r[0], r[1], r[2], r[13]);
+      if (done) thread.ctx.r[1] += 64;
+    } else {
+      done = uniform_rows(r[0], r[1], 4, r[2], false);
+    }
+    break;
+  case kEngineQuery:
+    if (engine_interp_) {
+      engine_interp_->mark_used_by_game();
+      if (engine_interp_->enabled()) {
+        thread.ctx.r[0] = 1;
+        thread.ctx.r[1] = static_cast<uint32_t>(std::lround(engine_interp_->target_hz()));
+        done = true;
+      }
+    }
+    break;
+  case kEngineNativeFrame:
+    if (engine_interp_) {
+      const uint64_t sleep_ns = engine_interp_->native_frame_pace();
+      thread.ctx.r[0] = static_cast<uint32_t>(sleep_ns & 0xFFFFFFFFull);
+      thread.ctx.r[1] = static_cast<uint32_t>(sleep_ns >> 32);
+      done = true;
+    }
+    break;
+  case kEngineAhead:
+    if (engine_interp_ && engine_interp_->draw_ahead()) {
+      if (r[0]) engine_interp_->waiting_list = true;
+      if (r[0] && engine_interp_->on_wait_list) engine_interp_->on_wait_list();
+      thread.ctx.r[0] = 1;
+      done = true;
+    }
+    break;
+  case kEngineQuietJob:
+    if (engine_interp_ && engine_interp_->on_quiet_job) {
+      uint32_t w[8];
+      for (uint32_t i = 0; i < 8; ++i) w[i] = kernel_.memory().read32(r[0] + i * 4);
+      engine_interp_->on_quiet_job(w[0], w + 1);
+      done = true;
+    }
+    break;
+  case kEngineBottomKept:
+    if (engine_interp_) engine_interp_->set_bottom_kept(), done = true;
+    break;
+  case kEngineStepWait:
+    if (engine_interp_) engine_interp_->step_waiting(r[0], r[1]), done = true;
+    break;
+  case kEngineTickStart:
+    if (engine_interp_) {
+      // Only explicit r0 == 1 enables cmdlist_mode; legacy overrides (SM3DL/MK7/NSMB2) leave r0 untouched.
+      if (r[0] == 2u) engine_interp_->set_camera_at_send(true), engine_interp_->set_exact(true), engine_interp_->drawn_by_game();
+      // 3: a replayed command list (as 1) with one image per refresh of the display (New Super Mario Bros. 2
+      // showed 180 images a second on a 144 Hz display)
+      if (r[0] == 3u) engine_interp_->set_exact(true);
+      thread.ctx.r[0] = engine_interp_->tick_start(r[0] == 1u || r[0] == 3u);
+      done = true;
+    }
+    break;
+  case kEngineSubframeBegin:
+    if (engine_interp_) {
+      engine_interp_->subframe_begin(r[0], r[1]);
+      float a = engine_interp_->alpha();
+      uint32_t abits = 0;
+      std::memcpy(&abits, &a, 4);
+      thread.ctx.r[0] = abits;
+      thread.ctx.r[1] = engine_interp_->is_last() ? 1u : 0u;
+      // drawn ahead in fixed step: the image before, one added between two steps, is still to be waited for and shown (54, 6)
+      if (!(engine_interp_->is_last() && r[0] > 0 && engine_interp_->draw_ahead() && engine_interp_->fixed_step()))
+        kernel_.set_time_still(engine_interp_->is_last() ? nullptr : &thread); // an image added between two steps: until its present (54)
+      done = true;
+    }
+    break;
+  case kEngineSubframeEnd:
+    if (engine_interp_) {
+      engine_interp_->subframe_end();
+      done = true;
+    }
+    break;
+  case kEngineSubframePresent:
+    if (engine_interp_) {
+      // Only explicit r0 == 1 (immediate) or r0 == 2 (paced GPU ring); legacy overrides leave r0 untouched -> 0 (double-buffered).
+      // 4: the host shows each picture at the end of its transfers (Gsp::on_picture); the call only labels the image
+      // 5: as 3 (the host's queue), the image shown being the one just drawn, not the one before it
+      // 7: as 2, the image shown being the top screen's picture the last transfer made (EngineInterp::top_made)
+      if (r[0] == 7u) engine_interp_->set_top_made();
+      const int mode = r[0] == 7u ? 2 : (r[0] >= 1u && r[0] <= 5u) ? static_cast<int>(r[0]) : 0;
+      engine_interp_->subframe_present(r[0] == 6u ? 6 : mode);
+      // 6 in fixed step: the image drawn ahead is still one added between two steps until its own present
+      kernel_.set_time_still(r[0] == 6u && engine_interp_->fixed_step() && !engine_interp_->is_last() ? &thread : nullptr);
+      done = true;
+    }
+    break;
+  case kEngineSubframePace:
+    if (engine_interp_) {
+      bool skip = false;
+      const uint64_t sleep_ns = engine_interp_->subframe_pace(skip, r[0] == 0x52463100u); // 'RF1': see subframe_pace
+      thread.ctx.r[0] = static_cast<uint32_t>(sleep_ns & 0xFFFFFFFFull);
+      thread.ctx.r[1] = static_cast<uint32_t>(sleep_ns >> 32);
+      thread.ctx.r[2] = skip ? 1u : 0u;
+      done = true;
+    }
+    break;
+  case kEngineLytMtxBegin:
+    if (engine_interp_) engine_interp_->lyt_layout_begin(r[0], r[1] == 1u); // r1 == 1: r0 is the root pane itself
+    done = true;
+    break;
+  case kEngineLytMtxEnd:
+    if (engine_interp_) engine_interp_->lyt_layout_end();
+    done = true;
+    break;
+  case kEngineCpuPtclBegin:
+    if (engine_interp_) engine_interp_->cpu_ptcl_begin(r[0], r[1], r[2] != 0);
+    done = true;
+    break;
+  case kEngineCpuPtclEnd:
+    if (engine_interp_) engine_interp_->cpu_ptcl_end(r[0]);
+    done = true;
+    break;
+  case kEngineVshUniformBegin:
+    if (engine_interp_) engine_interp_->vsh_uniform_begin(r[0], r[1], r[2], r[13], r[3]);
+    done = true;
+    break;
+  case kEngineVshUniformEnd:
+    if (engine_interp_) engine_interp_->vsh_uniform_end();
+    done = true;
+    break;
+  case kEngineVshRecordBaked:
+    if (engine_interp_) engine_interp_->vsh_record_baked(r[0], r[1], r[2], r[3], r[13], r[4]);
+    done = true;
+    break;
+  case kEngineCalc:
+    if (engine_interp_) {
+      if (r[0]) engine_interp_->calc_begin();
+      else engine_interp_->calc_end(r[1], r[2]);
+    }
+    done = true;
+    break;
+  case kEngineCalcReplay:
+    if (engine_interp_) engine_interp_->calc_replay(r[0]);
+    done = true;
+    break;
+  case kEngineRows3:
+    if (engine_interp_ && engine_interp_->active()) {
+      done = engine_interp_->write_mtx34_cmd(r[0], r[1], r[2], r[13], r[14]);
+      if (done) thread.ctx.r[1] += 48;
+    }
+    break;
+  case kEngineRows3Keyed:
+    if (engine_interp_ && engine_interp_->active()) {
+      done = engine_interp_->write_mtx34_cmd(r[0], r[1], r[2], r[13], r[14], r[3]);
+      if (done) thread.ctx.r[1] += 48;
+    }
+    break;
+  case kEngineRows3DataKeyed:
+    if (engine_interp_ && engine_interp_->active()) {
+      done = engine_interp_->write_mtx34_data(r[0], r[1], r[13], r[14], r[3]);
+      if (done) thread.ctx.r[1] += 48;
+    }
+    break;
+  case kEngineCamera:
+    if (engine_interp_) {
+      engine_interp_->note_camera(r[1]);
+      done = engine_interp_->active();
+    }
+    break;
+  case kEngineLightMulBegin:
+    if (engine_interp_) engine_interp_->light_mul_begin(r[0], r[1]);
+    done = true;
+    break;
+  case kEngineLightMulEnd:
+    if (engine_interp_) engine_interp_->light_mul_end();
+    done = true;
+    break;
+  case kEnginePtclBegin:
+    if (engine_interp_) engine_interp_->ptcl_emitter_begin(r[0]);
+    done = true;
+    break;
+  case kEnginePtclEnd:
+    if (engine_interp_) engine_interp_->ptcl_emitter_end(r[0]);
+    done = true;
+    break;
+  case kEnginePtclKill:
+    if (engine_interp_ && engine_interp_->in_intermediate()) done = true; // skip destroy on intermediate sub-frames
+    break;
+  case kEnginePtclTimeBegin:
+    if (engine_interp_) engine_interp_->ptcl_time_begin(r[0]);
+    done = true;
+    break;
+  case kEnginePtclTimeEnd:
+    if (engine_interp_) engine_interp_->ptcl_time_end(r[0]);
+    done = true;
     break;
   case kGfxVec3:
     done = uniform_rows(r[0], r[1], 1, 0, true);
@@ -778,7 +988,9 @@ bool GfxNatives::call(Thread& thread, uint32_t which) {
     Memory& m = kernel_.memory();
     if (!lyt_.cursor) lyt_.cursor = literal(m, function + 0x18);
     const uint32_t ctx = r[0], camera = r[1];
-    if (m.read32(ctx + 0x28) == camera && r[2] == 0) { done = true; break; }
+    const bool engine_on = engine_interp_ && engine_interp_->active();
+    if (engine_on) engine_interp_->note_camera(camera);
+    if (m.read32(ctx + 0x28) == camera && r[2] == 0 && !engine_on) { done = true; break; }
     m.write32(ctx + 0x28, camera);
     // the game sends its rows reversed (x last): as a command list carries them
     auto rows = [&](uint32_t at, uint32_t count) {
@@ -790,6 +1002,7 @@ bool GfxNatives::call(Thread& thread, uint32_t which) {
     const auto view = rows(camera + 0x148, 3), projection = rows(camera + 0x1A8, 4);
     program.uniforms(90, view), program.uniforms(86, projection);
     program.uniforms(90, view, true), program.uniforms(86, projection, true);
+    if (engine_on) engine_interp_->camera_sent();
     done = true;
     break;
   }

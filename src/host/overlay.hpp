@@ -1,7 +1,11 @@
 // The settings over the game (F1): the screens' look and the texture improvements, changed while the game is
-// paused, each change applied at once. Windows only: a window of its own over the game's, drawn by GDI.
+// paused, each change applied at once. Windows: a window of its own over the game's,
+// drawn by GDI. Android: a picture on the bottom screen.
 #pragma once
+#include <cstdint>
 #include <functional>
+#include <string>
+#include <vector>
 
 namespace host {
 
@@ -11,13 +15,38 @@ struct Look {
   int anisotropy = 0; // 0 off, else samples
   int mipmaps = 0;
   int stereo = 0;     // pn_window_set_stereo
-  int scale = 1;      // pn_set_resolution_scale, 1 to 4
+  int scale = 1;      // pn_set_resolution_scale, 1 to 8 (with ssaa: 8 at most in all)
+  int upscale = 1;    // pn_set_texture_upscale: 1, 2 or 4
+  int ssaa = 1;       // 1 or 2: drawn at scale * ssaa, shown at scale (each pixel the average of 2x2)
+  int target_fps = 0; // 0: Original (native 30/60 Hz), 60, 120, or 144 FPS
+  int interp_mode = 0; // pn_window_set_interp_mode: 0 smooth SLERP, 1 balanced, 2 low-latency
 };
 
-// true when F1 was just pressed over the game's window (Windows; false elsewhere)
-bool overlay_asked();
+// true when the menu was just asked for: F1 over the game's window (Windows), Start and Select held together
+// (Android: buttons, the console's as just read); false elsewhere
+bool overlay_asked(unsigned buttons = 0);
 // the menu over the game's window until it is closed (F1, Escape); apply at each change; frame between messages
-// (the window kept alive, the console's buttons it read), false once the game's window is closed
-void overlay_run(Look& look, const std::function<void(const Look&)>& apply, const std::function<bool(unsigned& buttons)>& frame);
+// (the window kept alive, the console's buttons it read), false once the game's window is closed.
+// False when the player asked to leave the game (Android: its last row, back to the list of games)
+bool overlay_run(Look& look, const std::function<void(const Look&)>& apply, const std::function<bool(unsigned& buttons)>& frame);
+#if defined(__ANDROID__)
+// Android: the menu is a picture of the bottom screen (320x240, bytes R G B A) the host puts in the game's own
+// framebuffer; null puts the game's picture back. Set by main.cpp
+extern std::function<void(const uint8_t*)> overlay_show;
+#endif
+
+// the console's software keyboard, as a game opens it: what it shows and allows
+struct KeyboardAsk {
+  std::u16string hint, text;          // the greyed hint, the text it starts with
+  std::vector<std::u16string> labels; // its buttons, left to right (1 to 3)
+  unsigned max_length = 0;            // 0: no limit
+  bool numbers = false, password = false, multiline = false;
+  int valid = 0; // what the right button accepts: 0 anything, 1 not empty, 2 not empty nor blank, 3 not blank, 4 full length
+};
+// true when the keyboard can be shown over the game's window (Windows)
+bool keyboard_available();
+// the keyboard over the game's window, typed on the PC's keyboard: text, and the button pressed (its index from
+// the left); false once the game's window is closed. frame as for overlay_run
+bool keyboard_run(const KeyboardAsk& ask, std::u16string& text, int& button, const std::function<bool(unsigned& buttons)>& frame);
 
 } // namespace host

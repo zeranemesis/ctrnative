@@ -4,13 +4,33 @@
 //   ctrnative_menu [--list] [--at X,Y]
 // --list prints the games found and stops; --at places the window (a test off the screen).
 // Settings: %LOCALAPPDATA%\ctrnative\menu.json (scale, layout, the ROM folders, 3dsrecomp).
+// Android (the AYN Thor): the same menu, in the app itself (ctrn_menu, called by the host's android.cpp). The games
+// are the folders of the app's own that hold a rom.3ds, the text is drawn by the system (android.graphics, through
+// JNI) as GDI draws it on Windows, and the game chosen is run by the app: no preparation there, the modules come
+// with it. shortcut: no codes page on Android (the codes are applied by tools/ctrn.py, which does not run there);
+// to add when the host applies them itself.
+#if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <tlhelp32.h>
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
+#else
+#include <SDL3/SDL.h>
+#include <android/bitmap.h>
+#include <android/native_window.h>
+#include <jni.h>
+#include <cwchar>
+#define _fseeki64 fseeko
+// host/android.cpp: the second display's window (a reference to release; null: none) and its touch (where, of it)
+ANativeWindow* ctrn_lower_window();
+bool ctrn_lower_touch(float& u, float& v, unsigned& presses, float& press_u, float& press_v); // presses: counted
+#endif
 #include <algorithm>
 #include <cctype>
+#include <cmath>
+#include <memory>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -18,6 +38,7 @@
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -25,6 +46,7 @@
 
 namespace fs = std::filesystem;
 
+#if defined(_WIN32)
 static std::wstring widen(const std::string& s) {
   std::wstring w(MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), nullptr, 0), L'\0');
   MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), w.data(), int(w.size()));
@@ -39,14 +61,43 @@ static fs::path cache_dir() {
   const wchar_t* base = _wgetenv(L"LOCALAPPDATA");
   return (base ? fs::path(base) : fs::temp_directory_path()) / "ctrnative";
 }
+#else
+static std::wstring widen(const std::string& s) { // UTF-8 to code points
+  std::wstring w;
+  for (size_t i = 0; i < s.size();) {
+    const unsigned char c = static_cast<unsigned char>(s[i]);
+    const int n = c < 0x80 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
+    uint32_t v = n == 1 ? c : c & (0xFFu >> (n + 1));
+    for (int k = 1; k < n && i + k < s.size(); ++k) v = v << 6 | (static_cast<unsigned char>(s[i + k]) & 0x3F);
+    w += static_cast<wchar_t>(v), i += n;
+  }
+  return w;
+}
+static std::string narrow(const std::wstring& w) {
+  std::string s;
+  for (const wchar_t c : w) {
+    const uint32_t v = static_cast<uint32_t>(c);
+    if (v < 0x80) s += char(v);
+    else if (v < 0x800) s += char(0xC0 | v >> 6), s += char(0x80 | (v & 0x3F));
+    else if (v < 0x10000) s += char(0xE0 | v >> 12), s += char(0x80 | (v >> 6 & 0x3F)), s += char(0x80 | (v & 0x3F));
+    else s += char(0xF0 | v >> 18), s += char(0x80 | (v >> 12 & 0x3F)), s += char(0x80 | (v >> 6 & 0x3F)), s += char(0x80 | (v & 0x3F));
+  }
+  return s;
+}
+static fs::path g_base; // the app's own folder: the games, menu.json
+static fs::path cache_dir() { return g_base; }
+#endif
 
 // ---- the games: what their ROM's SMDH (the ExeFS's "icon") says ----
 struct Game {
   fs::path rom;
+  std::string name; // Android: its folder in the app's own, and its module's name (lib<name>_aot.so)
   uint64_t title_id = 0;
   std::wstring title, description, publisher;
   std::vector<uint32_t> icon; // 48x48 ARGB, empty when the ROM has none (or is encrypted)
   bool encrypted = false, ready = false;
+  bool warm = true;   // PC: its GPU pipelines compiled ahead for this host (ctrn.py's shaders.warmed)
+  bool tried = false; // PC: prepared in the background once since the menu opened (a failure is not tried again)
   SDL_Texture* texture = nullptr;
 };
 
@@ -76,7 +127,11 @@ static std::vector<uint32_t> untile(const uint8_t* p) {
 static bool load_game(const fs::path& rom, Game& g) {
   g.rom = rom;
   g.title = rom.stem().wstring();
+#if defined(_WIN32)
   FILE* f = _wfopen(rom.c_str(), L"rb");
+#else
+  FILE* f = std::fopen(rom.c_str(), "rb");
+#endif
   if (!f) return false;
   uint8_t h[0x200];
   uint64_t ncch = 0;
@@ -84,9 +139,10 @@ static bool load_game(const fs::path& rom, Game& g) {
   if (ok && !std::memcmp(h + 0x100, "NCSD", 4)) ok = read_at(f, ncch = uint64_t(le32(h + 0x120)) * 0x200, h, sizeof h);
   if (!ok || std::memcmp(h + 0x100, "NCCH", 4)) return std::fclose(f), false;
   g.title_id = le32(h + 0x108) | uint64_t(le32(h + 0x10C)) << 32;
-  g.encrypted = !(h[0x18F] & 4); // NoCrypto
   const uint64_t exefs = ncch + uint64_t(le32(h + 0x1A0)) * 0x200;
   uint8_t table[0x200];
+  // decrypted: the NoCrypto flag, or an ExeFS that reads in clear (some tools decrypt and leave the flag)
+  g.encrypted = !(h[0x18F] & 4) && !(read_at(f, exefs, table, sizeof table) && !std::memcmp(table, ".code\0\0\0", 8));
   if (!g.encrypted && le32(h + 0x1A4) && read_at(f, exefs, table, sizeof table))
     for (int i = 0; i < 10; ++i) {
       std::vector<uint8_t> smdh(0x36C0);
@@ -107,14 +163,29 @@ static bool load_game(const fs::path& rom, Game& g) {
   return true;
 }
 
+#if defined(_WIN32)
 // shortcut: "ready" = a module was built for this title ID (any version of the ROM), not ctrn.py's digest
-static bool is_ready(uint64_t title_id) {
+// the folder of the title's newest module (empty: none built)
+static fs::path game_dir(uint64_t title_id) {
   wchar_t prefix[24];
   swprintf(prefix, 24, L"%016llX-", static_cast<unsigned long long>(title_id));
   std::error_code e;
+  fs::path newest;
+  fs::file_time_type at{};
   for (const auto& d : fs::directory_iterator(cache_dir() / "games", e))
-    if (d.path().filename().wstring().starts_with(prefix) && fs::is_regular_file(d.path() / "module.dll", e)) return true;
-  return false;
+    if (d.path().filename().wstring().starts_with(prefix) && fs::is_regular_file(d.path() / "module.dll", e))
+      if (const auto t = fs::last_write_time(d.path() / "module.dll", e); newest.empty() || t > at) newest = d.path(), at = t;
+  return newest;
+}
+static bool is_ready(uint64_t title_id) { return !game_dir(title_id).empty(); }
+// its pipelines compiled ahead since its shaders and this host's engine last changed (what ctrn.py's stamp says)
+static bool is_warm(uint64_t title_id) {
+  const fs::path game = game_dir(title_id), engine = fs::path(SDL_GetBasePath()) / "picanative_engine.dll";
+  std::error_code e;
+  if (game.empty() || !fs::is_regular_file(game / "shaders.pnvs", e)) return true; // nothing to compile
+  const auto warmed = fs::last_write_time(game / "shaders.warmed", e);
+  if (e) return false;
+  return warmed >= fs::last_write_time(game / "shaders.pnvs", e) && (!fs::is_regular_file(engine, e) || warmed >= fs::last_write_time(engine, e));
 }
 
 static std::vector<Game> find_games(const std::wstring& folders) {
@@ -129,17 +200,46 @@ static std::vector<Game> find_games(const std::wstring& folders) {
       if ((ext != L".3ds" && ext != L".cci") || !load_game(entry.path(), g)) continue;
       // the same game in two folders: the first one found
       if (std::any_of(games.begin(), games.end(), [&](const Game& o) { return o.title_id == g.title_id; })) continue;
-      g.ready = is_ready(g.title_id);
+      g.ready = is_ready(g.title_id), g.warm = g.ready && is_warm(g.title_id);
       games.push_back(std::move(g));
     }
   }
   std::sort(games.begin(), games.end(), [](const Game& a, const Game& b) { return _wcsicmp(a.title.c_str(), b.title.c_str()) < 0; });
   return games;
 }
+#else
+// the folder of the app's libraries (the games' modules): where libmain.so was loaded from
+static fs::path library_dir() {
+  std::ifstream maps("/proc/self/maps");
+  for (std::string line; std::getline(maps, line);)
+    if (const size_t at = line.find('/'); at != std::string::npos && line.ends_with("/libmain.so")) return fs::path(line.substr(at)).parent_path();
+  return {};
+}
+// the app's folder itself (Super Mario 3D Land, as the app was first made) and each folder in it, with a rom.3ds
+static std::vector<Game> find_games(const std::wstring&) {
+  std::vector<Game> games;
+  std::error_code e;
+  const fs::path libraries = library_dir();
+  const auto add = [&](const fs::path& folder, const std::string& name) {
+    Game g;
+    if (!load_game(folder / "rom.3ds", g)) return;
+    g.name = name;
+    if (g.title == L"rom") g.title = widen(name); // no title in the ROM
+    g.ready = fs::is_regular_file(libraries / ("lib" + name + "_aot.so"), e);
+    games.push_back(std::move(g));
+  };
+  add(g_base, "sm3dl");
+  for (const auto& entry : fs::directory_iterator(g_base, e))
+    if (entry.is_directory(e)) add(entry.path(), entry.path().filename().string());
+  std::sort(games.begin(), games.end(), [](const Game& a, const Game& b) { return wcscasecmp(a.title.c_str(), b.title.c_str()) < 0; });
+  return games;
+}
+#endif
 
 // ---- the settings, kept in menu.json ----
 // each setting: an index into its values, 0 the game as it is (the console's look) except the layout's
-enum { SCALE, LAYOUT, FILTER, FXAA, SHARPEN, LCD, SCANLINES, ANISOTROPY, MIPMAPS, STEREO, PACK, kChoices };
+enum { SCALE, LAYOUT, FILTER, FXAA, SHARPEN, LCD, SCANLINES, ANISOTROPY, MIPMAPS, STEREO, PACK,
+       SMALL_PLACE, SMALL_ALIGN, SMALL_SIZE, SWAP, kChoices };
 struct Choice {
   const char* key;                     // in menu.json
   const wchar_t* label;
@@ -150,8 +250,12 @@ struct Choice {
 static const Choice kChoices_[kChoices] = {
   {"scale", L"Échelle de rendu", {"1", "2", "3", "4"}, {L"1× (défaut)", L"2×", L"3×", L"4×"},
    L"La résolution interne du rendu, en multiple de celle de la console. 1× donne les pixels d'origine (défaut)."},
-  {"layout", L"Disposition", {"stacked", "side", "large", "top"}, {L"Console", L"Côte à côte", L"Grand haut", L"Haut seul"},
-   L"Comment les deux écrans se partagent la fenêtre (F10 en jeu). « Console » : l'un au-dessus de l'autre."},
+  {"layout", L"Disposition", {"auto", "stacked", "side", "large", "top", "custom"},
+   {L"Automatique", L"Console", L"Côte à côte", L"Grand haut", L"Haut seul", L"Personnalisée"},
+   L"Comment les deux écrans se partagent la fenêtre (F10 en jeu). « Automatique » (défaut) : l'un au-dessus de "
+   L"l'autre ou côte à côte selon la forme de la fenêtre, celle qui les montre le plus grand. « Console » : l'un au-dessus de l'autre. "
+   L"« Personnalisée » : les quatre réglages du petit écran plus bas, ou les écrans placés à la souris (X). "
+   L"En jeu, F9 : placer les écrans à la souris dans la fenêtre (glisser, molette pour la taille) ; le choix est gardé."},
   {"filter", L"Filtre de l'image", {"bilinear", "nearest", "sharp"}, {L"Désactivé", L"Pixels nets", L"Net lissé"},
    L"Comment l'image est agrandie à la taille de la fenêtre. Pixels nets : sans lissage ; net lissé : les pixels "
    L"restent nets, seuls leurs bords sont adoucis. Désactivé : lissage bilinéaire, comme jusqu'ici."},
@@ -173,11 +277,27 @@ static const Choice kChoices_[kChoices] = {
   {"texture_pack", L"Pack de textures", {"off", "on"}, {L"Désactivé", L"Activé"},
    L"Remplace les textures du jeu par celles du dossier %LOCALAPPDATA%\\ctrnative\\textures\\<id du jeu> "
    L"(fichiers .tga nommés par leur contenu)."},
+  // the layout « Personnalisée »: the large screen (the top one, unless swapped) and the small one against it
+  {"small_place", L"Petit écran : position", {"right", "below", "left", "above"}, {L"À droite", L"Dessous", L"À gauche", L"Dessus"},
+   L"Disposition personnalisée : de quel côté du grand écran se place le petit."},
+  {"small_align", L"Petit écran : alignement", {"end", "center", "start"}, {L"Bas / droite", L"Centré", L"Haut / gauche"},
+   L"Disposition personnalisée : le petit écran calé en bas (ou à droite), au centre, ou en haut (ou à gauche) du grand."},
+  {"small_size", L"Petit écran : taille", {"50", "25", "33", "75", "100"}, {L"50 %", L"25 %", L"33 %", L"75 %", L"100 %"},
+   L"Disposition personnalisée : la taille du petit écran, en part de sa taille d'origine."},
+  {"swap", L"Inverser les écrans", {"off", "on"}, {L"Désactivé", L"Activé"},
+   L"Disposition personnalisée : l'écran du bas en grand et celui du haut en petit, pour les jeux qui se jouent au tactile."},
 };
 struct Settings {
   int choice[kChoices] = {}; // all 0: the game as it is
-  std::wstring roms = L"C:\\jeu 3ds\\extrait;C:\\jeu 3ds";
+#if !defined(_WIN32)
+  Settings() { choice[SCALE] = 2, choice[LAYOUT] = 3; } // the AYN Thor's own: 3x, the top screen large
+#endif
+  std::wstring roms; // the folders, ; between them. Not set: the « jeux » folder beside the menu (the release's)
   std::wstring recomp; // 3dsrecomp's executable, empty: CTRN_3DSRECOMP or found beside the repository
+  // the layout « Personnalisée » placed with the mouse: each screen's x, y, width, height in the console's pixels
+  // (not placed: the four settings of the small screen say)
+  bool placed = false;
+  float top[4] = {0, 0, 400, 240}, bottom[4] = {400, 120, 160, 120};
 };
 static fs::path settings_path() { return cache_dir() / "menu.json"; }
 
@@ -210,7 +330,12 @@ static Settings load_settings() {
       if (v == kChoices_[c].names[i]) s.choice[c] = int(i);
   }
   if (const std::string v = json_value(text, "roms"); !v.empty()) s.roms = widen(v);
+#if defined(_WIN32)
+  if (s.roms.empty()) s.roms = (fs::path(SDL_GetBasePath()) / "jeux").wstring();
+#endif
   s.recomp = widen(json_value(text, "3dsrecomp"));
+  s.placed = std::sscanf(json_value(text, "layout_top").c_str(), "%f,%f,%f,%f", &s.top[0], &s.top[1], &s.top[2], &s.top[3]) == 4 &&
+             std::sscanf(json_value(text, "layout_bottom").c_str(), "%f,%f,%f,%f", &s.bottom[0], &s.bottom[1], &s.bottom[2], &s.bottom[3]) == 4;
   return s;
 }
 static void save_settings(const Settings& s) {
@@ -219,14 +344,62 @@ static void save_settings(const Settings& s) {
   std::ofstream f(settings_path(), std::ios::binary);
   f << "{\n";
   for (int c = 0; c < kChoices; ++c) f << "  \"" << kChoices_[c].key << "\": \"" << kChoices_[c].names[s.choice[c]] << "\",\n";
+  char at[2][96] = {};
+  std::snprintf(at[0], sizeof at[0], "%g,%g,%g,%g", s.top[0], s.top[1], s.top[2], s.top[3]);
+  std::snprintf(at[1], sizeof at[1], "%g,%g,%g,%g", s.bottom[0], s.bottom[1], s.bottom[2], s.bottom[3]);
+  if (s.placed) f << "  \"layout_top\": \"" << at[0] << "\",\n  \"layout_bottom\": \"" << at[1] << "\",\n";
   f << "  \"roms\": " << json_string(s.roms) << ",\n  \"3dsrecomp\": " << json_string(s.recomp) << "\n}\n";
+}
+// the layout the player chose in the game's window (F9: placed with the mouse; F10), written by the host where
+// CTRN_LAYOUT_SAVE says: taken into the settings and saved, the file gone
+static fs::path chosen_layout_path() { return cache_dir() / "disposition.txt"; }
+static void take_chosen_layout(Settings& s) {
+  std::ifstream f(chosen_layout_path());
+  std::string name, top, bottom;
+  if (!(f >> name)) return;
+  f >> top >> bottom;
+  f.close();
+  std::error_code e;
+  fs::remove(chosen_layout_path(), e);
+  for (size_t i = 0; i < kChoices_[LAYOUT].names.size(); ++i)
+    if (name == kChoices_[LAYOUT].names[i]) s.choice[LAYOUT] = int(i);
+  float t[4], b[4];
+  if (name == "custom" && std::sscanf(top.c_str(), "%f,%f,%f,%f", &t[0], &t[1], &t[2], &t[3]) == 4 &&
+      std::sscanf(bottom.c_str(), "%f,%f,%f,%f", &b[0], &b[1], &b[2], &b[3]) == 4) {
+    s.placed = true;
+    for (int k = 0; k < 4; ++k) s.top[k] = t[k], s.bottom[k] = b[k];
+  }
+  save_settings(s);
+}
+// the layout « Personnalisée »: where the two screens go (the console's pixels, on a plane of their own)
+static void arrange(const Settings& s, float top[4], float bottom[4]) {
+  if (s.placed) {
+    for (int k = 0; k < 4; ++k) top[k] = s.top[k], bottom[k] = s.bottom[k];
+    return;
+  }
+  static const float sizes[] = {0.5f, 0.25f, 1 / 3.f, 0.75f, 1.f};
+  const bool swap = s.choice[SWAP] != 0;
+  const float size = sizes[s.choice[SMALL_SIZE]], bw = swap ? 320.f : 400.f, sw = (swap ? 400.f : 320.f) * size, sh = 240 * size;
+  const float along = s.choice[SMALL_ALIGN] == 0 ? 1.f : s.choice[SMALL_ALIGN] == 1 ? 0.5f : 0.f; // end, center, start
+  float big[4] = {0, 0, bw, 240}, small[4] = {0, 0, sw, sh};
+  switch (s.choice[SMALL_PLACE]) {
+  case 0: small[0] = bw, small[1] = (240 - sh) * along; break;  // right
+  case 1: small[1] = 240, small[0] = (bw - sw) * along; break;  // below
+  case 2: small[0] = -sw, small[1] = (240 - sh) * along; break; // left
+  default: small[1] = -sh, small[0] = (bw - sw) * along; break; // above
+  }
+  for (int k = 0; k < 4; ++k) top[k] = swap ? small[k] : big[k], bottom[k] = swap ? big[k] : small[k];
 }
 
 // ---- the cheats, as Luma3DS has them: <cheats>/<title ID>.txt ([name] then code lines), the ones on in
 // <title ID>.on, one name a line (read by tools/ctrn.py); none on by default ----
 struct Cheat { std::string name; int lines = 0; bool on = false; };
 static fs::path cheats_path(uint64_t title_id, const char* ext) {
+#if defined(_WIN32)
   const wchar_t* dir = _wgetenv(L"CTRN_CHEATS_DIR");
+#else
+  const wchar_t* dir = nullptr;
+#endif
   char name[32];
   std::snprintf(name, sizeof name, "%016llX.%s", static_cast<unsigned long long>(title_id), ext);
   return (dir && *dir ? fs::path(dir) : cache_dir() / "cheats") / name;
@@ -266,6 +439,7 @@ static void save_cheats(uint64_t title_id, const std::vector<Cheat>& cheats) {
 
 // ---- text: drawn by GDI (any character of the titles, smoothed) into textures, kept by content ----
 struct Label { SDL_Texture* texture = nullptr; int w = 0, h = 0; };
+#if defined(_WIN32)
 struct Texts {
   SDL_Renderer* renderer = nullptr;
   HDC dc = CreateCompatibleDC(nullptr);
@@ -317,7 +491,103 @@ struct Texts {
     return l;
   }
 };
+#else
+// Android: the same, drawn by the system's own text (a Paint on a Canvas over a Bitmap, through JNI)
+struct Texts {
+  SDL_Renderer* renderer = nullptr;
+  std::map<std::wstring, Label> labels;
 
+  void clear() {
+    for (auto& [_, l] : labels) SDL_DestroyTexture(l.texture);
+    labels.clear();
+  }
+  const Label& get(const std::wstring& s, int px, bool bold, bool mono, int width, bool wrap) {
+    const std::wstring key = (mono ? L"m" : L"s") + std::to_wstring(px) + (bold ? L"b|" : L"|") + std::to_wstring(width) + (wrap ? L"w|" : L"|") + s;
+    if (auto it = labels.find(key); it != labels.end()) return it->second;
+    Label& l = labels[key];
+    JNIEnv* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
+    if (!env || env->PushLocalFrame(256) != 0) return l;
+    const jclass paint_class = env->FindClass("android/graphics/Paint");
+    const jobject paint = env->NewObject(paint_class, env->GetMethodID(paint_class, "<init>", "(I)V"), jint(1)); // ANTI_ALIAS_FLAG
+    env->CallVoidMethod(paint, env->GetMethodID(paint_class, "setTextSize", "(F)V"), jfloat(px));
+    env->CallVoidMethod(paint, env->GetMethodID(paint_class, "setColor", "(I)V"), jint(-1));
+    const jclass face_class = env->FindClass("android/graphics/Typeface");
+    const jobject family = env->GetStaticObjectField(face_class, env->GetStaticFieldID(face_class, mono ? "MONOSPACE" : "SANS_SERIF", "Landroid/graphics/Typeface;"));
+    const jobject face = env->CallStaticObjectMethod(face_class, env->GetStaticMethodID(face_class, "create", "(Landroid/graphics/Typeface;I)Landroid/graphics/Typeface;"), family, jint(bold ? 1 : 0));
+    env->CallObjectMethod(paint, env->GetMethodID(paint_class, "setTypeface", "(Landroid/graphics/Typeface;)Landroid/graphics/Typeface;"), face);
+    const jmethodID measure = env->GetMethodID(paint_class, "measureText", "(Ljava/lang/String;)F");
+    const auto wide = [&](const std::wstring& t) {
+      const jstring j = env->NewStringUTF(narrow(t).c_str());
+      const float w = env->CallFloatMethod(paint, measure, j);
+      env->DeleteLocalRef(j);
+      return w;
+    };
+    // the lines: wrapped at spaces to the room given, or one line cut with "…"
+    std::vector<std::wstring> lines;
+    if (width > 0 && wrap) {
+      std::wstring line, word;
+      const auto flush_word = [&] {
+        if (word.empty()) return;
+        const std::wstring longer = line.empty() ? word : line + L" " + word;
+        if (line.empty() || wide(longer) <= float(width)) line = longer;
+        else lines.push_back(line), line = word;
+        word.clear();
+      };
+      for (const wchar_t c : s) {
+        if (c == L' ') flush_word();
+        else if (c == L'\n') flush_word(), lines.push_back(line), line.clear();
+        else word += c;
+      }
+      flush_word();
+      if (!line.empty()) lines.push_back(line);
+    } else {
+      std::wstring line = s;
+      if (width > 0 && wide(line) > float(width)) {
+        while (!line.empty() && wide(line + L"\u2026") > float(width)) line.pop_back();
+        line += L"\u2026";
+      }
+      lines.push_back(line);
+    }
+    const float spacing = env->CallFloatMethod(paint, env->GetMethodID(paint_class, "getFontSpacing", "()F"));
+    const float ascent = -env->CallFloatMethod(paint, env->GetMethodID(paint_class, "ascent", "()F"));
+    float widest = 0;
+    for (const auto& line : lines) widest = std::max(widest, wide(line));
+    l.w = width > 0 ? std::min(int(std::ceil(widest)), width) : int(std::ceil(widest));
+    l.h = int(std::ceil(spacing * float(lines.size())));
+    if (l.w > 0 && l.h > 0) {
+      const jclass config_class = env->FindClass("android/graphics/Bitmap$Config");
+      const jobject config = env->GetStaticObjectField(config_class, env->GetStaticFieldID(config_class, "ARGB_8888", "Landroid/graphics/Bitmap$Config;"));
+      const jclass bitmap_class = env->FindClass("android/graphics/Bitmap");
+      const jobject bitmap = env->CallStaticObjectMethod(bitmap_class, env->GetStaticMethodID(bitmap_class, "createBitmap", "(IILandroid/graphics/Bitmap$Config;)Landroid/graphics/Bitmap;"), jint(l.w), jint(l.h), config);
+      const jclass canvas_class = env->FindClass("android/graphics/Canvas");
+      const jobject canvas = env->NewObject(canvas_class, env->GetMethodID(canvas_class, "<init>", "(Landroid/graphics/Bitmap;)V"), bitmap);
+      const jmethodID draw = env->GetMethodID(canvas_class, "drawText", "(Ljava/lang/String;FFLandroid/graphics/Paint;)V");
+      for (size_t k = 0; k < lines.size(); ++k) {
+        const jstring j = env->NewStringUTF(narrow(lines[k]).c_str());
+        env->CallVoidMethod(canvas, draw, j, jfloat(0), jfloat(ascent + spacing * float(k)), paint);
+        env->DeleteLocalRef(j);
+      }
+      AndroidBitmapInfo info{};
+      void* bits = nullptr;
+      if (bitmap && AndroidBitmap_getInfo(env, bitmap, &info) == 0 && AndroidBitmap_lockPixels(env, bitmap, &bits) == 0) {
+        std::vector<uint32_t> pixels(size_t(l.w) * l.h);
+        for (int y = 0; y < l.h; ++y)
+          for (int x = 0; x < l.w; ++x) // white, its coverage in the alpha (the bitmap's bytes: R, G, B, A)
+            pixels[size_t(y) * l.w + x] = uint32_t(static_cast<const uint8_t*>(bits)[size_t(y) * info.stride + size_t(x) * 4 + 3]) << 24 | 0xFFFFFF;
+        AndroidBitmap_unlockPixels(env, bitmap);
+        l.texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC, l.w, l.h);
+        SDL_UpdateTexture(l.texture, nullptr, pixels.data(), l.w * 4);
+        SDL_SetTextureBlendMode(l.texture, SDL_BLENDMODE_BLEND);
+      }
+    }
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    env->PopLocalFrame(nullptr);
+    return l;
+  }
+};
+#endif
+
+#if defined(_WIN32)
 // ---- a game running: tools/ctrn.py in a job (its compilers and the host die with it), its output kept ----
 struct Run {
   HANDLE process = nullptr, job = nullptr;
@@ -326,8 +596,10 @@ struct Run {
   std::vector<std::wstring> recent; // the output's last lines
   std::string partial;              // a line not ended yet
   // the preparation's progress, from ctrn.py's and build_module.py's lines
-  enum Phase { STARTING, TRANSLATING, COMPILING, LINKING, SHADERS, PLAYING } phase = STARTING;
+  enum Phase { STARTING, TRANSLATING, COMPILING, LINKING, SHADERS, WARMING, PLAYING } phase = STARTING;
   int to_compile = 0, compiled = 0;
+  int warm_share = 0, warm_done = 0, warm_total = 0; // the GPU pipelines compiled ahead: percent, how many of how many
+  bool then_play = false; // a background preparation the player chose the game of: the game launched once it ends
   uint64_t phase_start = 0;
   bool built = false; // a translation happened in this run
   bool finished = false, window_seen = false, cancelled = false;
@@ -337,11 +609,16 @@ struct Run {
   void line(std::string text) { // under the lock
     if (!text.empty() && text.back() == '\r') text.pop_back();
     const auto set = [&](Phase p) { phase = p, phase_start = SDL_GetTicks(); };
-    int kept = 0, todo = 0;
+    int kept = 0, todo = 0, share = 0, done = 0, total = 0;
     if (text.find("translating the code") != std::string::npos) set(TRANSLATING), built = true;
     else if (std::sscanf(text.c_str(), "%d objects kept, %d to compile", &kept, &todo) == 2) set(COMPILING), to_compile = todo, compiled = 0;
     else if (text.starts_with("compiled ") && ++compiled >= to_compile && phase == COMPILING) set(LINKING);
     else if (text.find("[ctrn] compiled in") != std::string::npos || text.find("shader binaries") != std::string::npos) set(SHADERS);
+    else if (text.find("GPU pipelines compiled ahead") != std::string::npos) set(WARMING), built = true;
+    else if (std::sscanf(text.c_str(), "[ctrn] GPU pipelines %d%% (%d/%d)", &share, &done, &total) == 3) {
+      if (phase != WARMING) set(WARMING), built = true;
+      warm_share = share, warm_done = done, warm_total = total;
+    }
     else if (text.starts_with("[host]") && phase != PLAYING) set(PLAYING);
     // the compiled files, one line each, would push everything else out
     if (text.starts_with("compiled ") && !recent.empty() && recent.back().starts_with(L"compiled ")) recent.pop_back();
@@ -349,7 +626,8 @@ struct Run {
     if (recent.size() > 200) recent.erase(recent.begin(), recent.begin() + 100);
   }
 
-  bool begin(std::wstring command, const fs::path& folder) {
+  // low: below normal priority, its compilers too (a preparation in the background)
+  bool begin(std::wstring command, const fs::path& folder, bool low = false) {
     SECURITY_ATTRIBUTES inherit{sizeof inherit, nullptr, TRUE};
     HANDLE read = nullptr, write = nullptr;
     if (!CreatePipe(&read, &write, &inherit, 0)) return false;
@@ -367,7 +645,8 @@ struct Run {
     if (!started) return CloseHandle(read), false;
     job = CreateJobObjectW(nullptr, nullptr);
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | (low ? JOB_OBJECT_LIMIT_PRIORITY_CLASS : 0);
+    limits.BasicLimitInformation.PriorityClass = BELOW_NORMAL_PRIORITY_CLASS;
     SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof limits);
     AssignProcessToJobObject(job, pi.hProcess);
     ResumeThread(pi.hThread);
@@ -424,6 +703,32 @@ struct Run {
       // the files' rate so far; the first ones say little
       if (compiled >= 3) left = int(elapsed / compiled * (to_compile - compiled)) + 1;
     } else if (phase == LINKING) share = 1;
+    else if (phase == WARMING && warm_total > 0) {
+      share = warm_share / 100.f;
+      if (warm_share >= 3) left = int(elapsed / share * (1 - share)) + 1;
+    }
+  }
+  // the player waits for it now: back to normal priority, its compilers too
+  void hurry() {
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE; // the limit lifted
+    if (!job) return;
+    SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof limits);
+    // then python and all it started at normal priority: the Store's python puts its children in a job of its own,
+    // inside this one, which neither the limit nor the job's list reaches
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) return;
+    std::vector<std::pair<DWORD, DWORD>> parents; // pid, its parent's
+    PROCESSENTRY32W entry{sizeof entry};
+    for (BOOL more = Process32FirstW(snapshot, &entry); more; more = Process32NextW(snapshot, &entry))
+      parents.emplace_back(entry.th32ProcessID, entry.th32ParentProcessID);
+    CloseHandle(snapshot);
+    std::vector<DWORD> tree{GetProcessId(process)};
+    for (size_t i = 0; i < tree.size(); ++i)
+      for (const auto& [pid, parent] : parents)
+        if (parent == tree[i] && std::find(tree.begin(), tree.end(), pid) == tree.end()) tree.push_back(pid);
+    for (const DWORD pid : tree)
+      if (HANDLE h = OpenProcess(PROCESS_SET_INFORMATION, FALSE, pid)) SetPriorityClass(h, NORMAL_PRIORITY_CLASS), CloseHandle(h);
   }
   ~Run() {
     if (job) TerminateJobObject(job, 1);
@@ -432,6 +737,7 @@ struct Run {
     if (job) CloseHandle(job);
   }
 };
+#endif
 
 // ---- the window: the two screens in console pixels, scaled to the window ----
 enum Where { TOP, BOTTOM };
@@ -488,7 +794,7 @@ static void icon(Where s, const Game& g, float x, float y, float size) {
 static bool inside(float px, float py, float x, float y, float w, float h) { return px >= x && px < x + w && py >= y && py < y + h; }
 
 // ---- the screens ----
-enum class Page { Home, Settings, Cheats, Launch };
+enum class Page { Home, Settings, Cheats, Launch, Layout };
 static const uint32_t kAccent = 0x1E88E5, kInk = 0x26303B, kMuted = 0x66717E;
 static const int kColumns = 5, kRows = 3; // the grid on the bottom screen: cells of 60, from (10, 30)
 
@@ -497,7 +803,11 @@ static void status_bar() {
   static const wchar_t* months[] = {L"janv.", L"févr.", L"mars", L"avr.", L"mai", L"juin", L"juil.", L"août", L"sept.", L"oct.", L"nov.", L"déc."};
   const time_t now = time(nullptr);
   tm t{};
+#if defined(_WIN32)
   localtime_s(&t, &now);
+#else
+  localtime_r(&now, &t);
+#endif
   wchar_t clock[64], date[64];
   swprintf(clock, 64, L"%02d:%02d", t.tm_hour, t.tm_min);
   swprintf(date, 64, L"%ls %d %ls", days[t.tm_wday], t.tm_mday, months[t.tm_mon]);
@@ -537,14 +847,46 @@ static void game_card(const Game& g, float y) {
   text(TOP, 138, y + 110, g.publisher, {11.5f, kMuted}, 236);
 }
 
-int main(int argc, char** argv) {
+#if !defined(_WIN32)
+// the AYN Thor: the bottom screen's picture (RGBA bytes) on the second display, as large as it allows, centred: put in
+// a buffer of the window's shape (the system scales it to the window). Where it went, for its touches: the buffer's
+// size, the picture's corner in it, and its pixels per console pixel
+static struct { int bw = 0, bh = 0, ox = 0, oy = 0; float k = 1; } g_lower_at;
+static void show_lower(ANativeWindow* window, const SDL_Surface* picture, float k) {
+  const int ww = ANativeWindow_getWidth(window), wh = ANativeWindow_getHeight(window);
+  if (ww <= 0 || wh <= 0) return;
+  int bw = picture->w, bh = picture->h;
+  if (int64_t(bw) * wh > int64_t(bh) * ww) bh = int(int64_t(bw) * wh / ww);
+  else bw = int(int64_t(bh) * ww / wh);
+  ANativeWindow_setBuffersGeometry(window, bw, bh, AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM);
+  ANativeWindow_Buffer buffer;
+  if (ANativeWindow_lock(window, &buffer, nullptr) != 0) return;
+  uint32_t* to = static_cast<uint32_t*>(buffer.bits);
+  const int ox = std::max(0, (buffer.width - picture->w) / 2), oy = std::max(0, (buffer.height - picture->h) / 2);
+  for (int y = 0; y < buffer.height; ++y)
+    for (int x = 0; x < buffer.width; ++x) to[size_t(y) * buffer.stride + x] = 0xFF2D2723; // the menu's background
+  for (int y = 0; y < picture->h && oy + y < buffer.height; ++y)
+    std::memcpy(&to[size_t(oy + y) * buffer.stride + ox], static_cast<const uint8_t*>(picture->pixels) + size_t(y) * picture->pitch,
+                size_t(std::min(picture->w, buffer.width - ox)) * 4);
+  ANativeWindow_unlockAndPost(window);
+  g_lower_at = {buffer.width, buffer.height, ox, oy, k};
+}
+#endif
+
+// Android: the game chosen's name into *chosen (empty: the menu was left), the settings for it into *passed
+static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pair<std::string, std::string>>* passed) {
   Settings settings = load_settings();
+  take_chosen_layout(settings); // a game that ended without the menu seeing it
   std::vector<Game> games = find_games(settings.roms);
   bool list_only = false;
+  std::string first_page, shot;
   int at_x = SDL_WINDOWPOS_CENTERED, at_y = SDL_WINDOWPOS_CENTERED;
   for (int i = 1; i < argc; ++i) {
     if (!std::strcmp(argv[i], "--list")) list_only = true;
     if (!std::strcmp(argv[i], "--at") && i + 1 < argc) std::sscanf(argv[++i], "%d,%d", &at_x, &at_y);
+    // a test: the page shown first (settings, layout) and its picture saved (a .bmp) once drawn, the menu then left
+    if (!std::strcmp(argv[i], "--page") && i + 1 < argc) first_page = argv[++i];
+    if (!std::strcmp(argv[i], "--shot") && i + 1 < argc) shot = argv[++i];
   }
   if (list_only) {
     for (const Game& g : games)
@@ -558,9 +900,15 @@ int main(int argc, char** argv) {
   SDL_Rect usable{0, 0, 1280, 1000};
   SDL_GetDisplayUsableBounds(SDL_GetPrimaryDisplay(), &usable);
   const int height = std::clamp(usable.h - 60, 480, 960);
+#if defined(_WIN32)
   SDL_Window* window = SDL_CreateWindow("ctrnative", height * 400 / 480, height, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
   if (!window || !(g_renderer = SDL_CreateRenderer(window, nullptr))) return 1;
   SDL_SetWindowPosition(window, at_x, at_y);
+#else
+  (void)height, (void)at_x, (void)at_y;
+  SDL_Window* window = SDL_CreateWindow("ctrnative", 0, 0, SDL_WINDOW_FULLSCREEN);
+  if (!window || !(g_renderer = SDL_CreateRenderer(window, nullptr))) return 1;
+#endif
   SDL_SetRenderVSync(g_renderer, 1);
   SDL_SetRenderDrawBlendMode(g_renderer, SDL_BLENDMODE_BLEND);
   g_texts.renderer = g_renderer;
@@ -570,10 +918,19 @@ int main(int argc, char** argv) {
       SDL_UpdateTexture(g.texture, nullptr, g.icon.data(), 48 * 4);
     }
 
-  const fs::path root = CTRN_ROOT, here = SDL_GetBasePath();
-  Page page = Page::Home;
-  int selected = 0, top_row = 0, option = 0, games_count = int(games.size());
+#if defined(_WIN32)
+  const fs::path here = SDL_GetBasePath();
+  // the release's zip: tools/ beside the menu; else the repository it was built from
+  const fs::path root = fs::is_regular_file(here / "tools" / "ctrn.py") ? here : fs::path(CTRN_ROOT);
   std::unique_ptr<Run> run;
+  std::unique_ptr<Run> prep; // a game prepared in the background: ctrn.py --build-only
+  uint64_t prep_tid = 0, last_scan = 0;
+  std::map<fs::path, uintmax_t> sizes; // the ROM files' sizes at the last look: a file still being copied waits
+  std::set<fs::path> unreadable;       // not a game, or a second copy of one
+#endif
+  Page page = first_page == "settings" ? Page::Settings : first_page == "layout" ? Page::Layout : Page::Home;
+  int drawn = 0;
+  int selected = 0, top_row = 0, option = 0, games_count = int(games.size());
   int running = -1;
   uint64_t deaf_until = 0, last_window_check = 0;
   std::wstring error;
@@ -589,9 +946,9 @@ int main(int argc, char** argv) {
     const int row = selected / kColumns;
     top_row = std::clamp(top_row, std::max(0, row - kRows + 1), row);
   };
-  auto launch = [&](int i) {
-    const Game& g = games[i];
-    if (g.encrypted) return;
+#if defined(_WIN32)
+  // ctrn.py's command for a game, and what it needs from the environment
+  auto ctrn_command = [&](const Game& g) {
     fs::path host = here / "ctrnative.exe";
     std::wstring command = L"python -u \"" + (root / "tools" / "ctrn.py").wstring() + L"\" \"" + g.rom.wstring() + L"\"";
     if (fs::is_regular_file(host)) command += L" --host \"" + host.wstring() + L"\"";
@@ -603,13 +960,58 @@ int main(int argc, char** argv) {
           recomp = root.parent_path() / guess / "target" / "release" / "3dsrecomp.exe";
       if (!recomp.empty()) command += L" --3dsrecomp \"" + recomp.wstring() + L"\"";
     }
+    SetEnvironmentVariableW(L"PYTHONIOENCODING", L"utf-8");
+    if (fs::is_directory(L"C:\\Program Files\\LLVM\\bin")) { // clang, for the module's compilation
+      std::wstring path(32767, L'\0');
+      path.resize(GetEnvironmentVariableW(L"PATH", path.data(), DWORD(path.size())));
+      if (path.find(L"LLVM\\bin") == std::wstring::npos) SetEnvironmentVariableW(L"PATH", (L"C:\\Program Files\\LLVM\\bin;" + path).c_str());
+    }
+    return command;
+  };
+#endif
+  auto launch = [&](int i) {
+    const Game& g = games[i];
+    if (g.encrypted) return;
+#if defined(_WIN32)
+    if (prep && prep_tid == g.title_id && !prep->finished) { // its preparation goes on in front, its bar shown, the game after
+      run = std::move(prep);
+      run->hurry();
+      run->then_play = run->built = true;
+      running = i;
+      page = Page::Launch;
+      error.clear();
+      return;
+    }
+    if (prep) { // the game's compilers alone: the one in the background stops, to go on after the game
+      for (Game& o : games) if (o.title_id == prep_tid) o.tried = false;
+      prep.reset();
+    }
+    const std::wstring command = ctrn_command(g);
+#else
+    if (!g.ready) return; // its module is not in the app
+#endif
     // the settings, as the host and picanative read them; a setting off sets nothing (the game as it is)
+    take_chosen_layout(settings); // (a game's window may have changed it since)
     const int* c = settings.choice;
+#if defined(_WIN32)
     auto pass = [](const wchar_t* name, const std::string& value) {
       SetEnvironmentVariableW(name, value.empty() ? nullptr : widen(value).c_str());
     };
+#else
+    auto pass = [&](const wchar_t* name, const std::string& value) { passed->emplace_back(narrow(name), value); };
+#endif
     pass(L"CTRN_SCALE", kChoices_[SCALE].names[c[SCALE]]);
     pass(L"CTRN_LAYOUT", kChoices_[LAYOUT].names[c[LAYOUT]]);
+    {
+      float top[4], bottom[4];
+      arrange(settings, top, bottom);
+      char at[2][96] = {};
+      std::snprintf(at[0], sizeof at[0], "%g,%g,%g,%g", top[0], top[1], top[2], top[3]);
+      std::snprintf(at[1], sizeof at[1], "%g,%g,%g,%g", bottom[0], bottom[1], bottom[2], bottom[3]);
+      const bool custom = std::string(kChoices_[LAYOUT].names[c[LAYOUT]]) == "custom";
+      pass(L"CTRN_LAYOUT_TOP", custom ? at[0] : ""), pass(L"CTRN_LAYOUT_BOTTOM", custom ? at[1] : "");
+      pass(L"CTRN_LAYOUT_SAVE", narrow(chosen_layout_path().wstring()));
+    }
     pass(L"CTRN_FILTER", c[FILTER] ? kChoices_[FILTER].names[c[FILTER]] : "");
     std::string effects;
     for (int e : {FXAA, SHARPEN, LCD, SCANLINES})
@@ -621,25 +1023,85 @@ int main(int argc, char** argv) {
     char id[20];
     std::snprintf(id, sizeof id, "%016llX", static_cast<unsigned long long>(g.title_id));
     pass(L"PN_TEXTURE_PACK", c[PACK] ? narrow((cache_dir() / "textures" / id).wstring()) : "");
-    SetEnvironmentVariableW(L"PYTHONIOENCODING", L"utf-8");
-    if (fs::is_directory(L"C:\\Program Files\\LLVM\\bin")) { // clang, for the module's compilation
-      std::wstring path(32767, L'\0');
-      path.resize(GetEnvironmentVariableW(L"PATH", path.data(), DWORD(path.size())));
-      if (path.find(L"LLVM\\bin") == std::wstring::npos) SetEnvironmentVariableW(L"PATH", (L"C:\\Program Files\\LLVM\\bin;" + path).c_str());
-    }
+#if defined(_WIN32)
     run = std::make_unique<Run>();
-    run->built = !g.ready; // the preparation's screen at once
+    run->built = !g.ready || !g.warm; // the preparation's screen at once
     running = i;
     page = Page::Launch;
     error.clear();
     if (!run->begin(command, root)) error = L"Python introuvable : installez Python 3 et ajoutez-le au PATH.", run->finished = true;
+#else
+    *chosen = g.name;
+    quit = true;
+#endif
   };
+#if defined(_WIN32)
   auto back_home = [&] {
-    if (running >= 0) games[running].ready = is_ready(games[running].title_id);
+    take_chosen_layout(settings); // what the player chose in the game's window, shown here now
+    if (running >= 0) games[running].ready = is_ready(games[running].title_id), games[running].warm = games[running].ready && is_warm(games[running].title_id);
     run.reset();
     running = -1;
     page = Page::Home;
   };
+#endif
+
+#if defined(_WIN32)
+  // a ROM put in a folder since: shown, and prepared like the others (once its size has stopped changing)
+  auto look_for_new_games = [&] {
+    std::map<fs::path, uintmax_t> now;
+    std::wstringstream list(settings.roms);
+    for (std::wstring folder; std::getline(list, folder, L';');) {
+      std::error_code e;
+      for (const auto& entry : fs::directory_iterator(folder, e)) {
+        std::wstring ext = entry.path().extension().wstring();
+        for (auto& c : ext) c = towlower(c);
+        if (ext == L".3ds" || ext == L".cci") now[entry.path()] = entry.file_size(e);
+      }
+    }
+    const uint64_t chosen = games_count ? games[selected].title_id : 0;
+    bool added = false;
+    for (const auto& [path, size] : now) {
+      if (unreadable.count(path) || std::any_of(games.begin(), games.end(), [&](const Game& o) { return o.rom == path; })) continue;
+      if (const auto was = sizes.find(path); was == sizes.end() || was->second != size) continue; // still being copied
+      Game g;
+      if (!load_game(path, g) || std::any_of(games.begin(), games.end(), [&](const Game& o) { return o.title_id == g.title_id; })) {
+        unreadable.insert(path);
+        continue;
+      }
+      g.ready = is_ready(g.title_id), g.warm = g.ready && is_warm(g.title_id);
+      if (!g.icon.empty()) {
+        g.texture = SDL_CreateTexture(g_renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC, 48, 48);
+        SDL_UpdateTexture(g.texture, nullptr, g.icon.data(), 48 * 4);
+      }
+      games.push_back(std::move(g));
+      added = true;
+    }
+    sizes = std::move(now);
+    if (!added) return;
+    std::sort(games.begin(), games.end(), [](const Game& a, const Game& b) { return _wcsicmp(a.title.c_str(), b.title.c_str()) < 0; });
+    games_count = int(games.size());
+    for (int i = 0; i < games_count; ++i) if (games[i].title_id == chosen) selected = i;
+    keep_visible();
+  };
+  // where the background preparation is, for the home page
+  auto prep_status = [&]() -> std::wstring {
+    float share = -1;
+    int left = -1;
+    prep->progress(share, left);
+    Run::Phase phase;
+    {
+      std::lock_guard<std::mutex> hold(prep->lock);
+      phase = prep->phase;
+    }
+    wchar_t what[64];
+    if (phase == Run::COMPILING && share >= 0) swprintf(what, 64, L"compilation du code, %d %%", int(share * 100));
+    else if (phase == Run::WARMING && share >= 0) swprintf(what, 64, L"compilation des shaders, %d %%", int(share * 100));
+    else swprintf(what, 64, L"%ls", phase == Run::TRANSLATING ? L"traduction du code" : phase == Run::LINKING ? L"assemblage du module"
+                                     : phase == Run::SHADERS ? L"traduction des shaders" : phase == Run::WARMING ? L"compilation des shaders"
+                                     : L"démarrage");
+    return what;
+  };
+#endif
 
   enum Action { NONE, UP, DOWN, LEFT_, RIGHT_, A, B, X, Y, QUIT };
   auto act = [&](Action a) {
@@ -653,7 +1115,9 @@ int main(int argc, char** argv) {
       if (a == DOWN && selected / kColumns < (games_count - 1) / kColumns) selected = std::min(selected + kColumns, games_count - 1);
       if (a == A) launch(selected);
       if (a == Y) page = Page::Settings, option = 0;
+#if defined(_WIN32)
       if (a == X) page = Page::Cheats, has_cheats = load_cheats(games[selected].title_id, cheats), cheat = cheat_top = 0;
+#endif
       keep_visible();
     } else if (page == Page::Cheats) {
       const int n = int(cheats.size());
@@ -662,26 +1126,36 @@ int main(int argc, char** argv) {
       if (a == A && cheat < n) cheats[cheat].on = !cheats[cheat].on, save_cheats(games[selected].title_id, cheats);
       if (a == B || a == QUIT || a == X) page = Page::Home;
       cheat_top = std::clamp(cheat_top, std::max(0, cheat - kCheatRows + 1), cheat);
+    } else if (page == Page::Layout) { // the screens placed with the mouse
+      if (a == Y) settings.placed = false, save_settings(settings); // back to the small screen's four settings
+      if (a == A || a == B || a == X || a == QUIT) page = Page::Settings;
     } else if (page == Page::Settings) {
       if (a == UP && option > 0) --option;
       if (a == DOWN && option + 1 < kChoices) ++option;
       if (a == LEFT_ || a == RIGHT_ || a == A) {
         const int n = int(kChoices_[option].values.size());
         settings.choice[option] = (settings.choice[option] + (a == LEFT_ ? n - 1 : 1)) % n;
+        if (option >= SMALL_PLACE && option <= SWAP) settings.placed = false; // these say again where the screens go
         save_settings(settings);
       }
+      if (a == X) page = Page::Layout;
       if (a == B || a == QUIT || a == Y) page = Page::Home;
       option_top = std::clamp(option_top, std::max(0, option - kOptionRows + 1), option);
-    } else if (run) {
+    }
+#if defined(_WIN32)
+    else if (run) {
       if (!run->finished && (a == B || a == QUIT)) run->cancel();
       else if (run->finished && (a == A || a == B || a == QUIT)) back_home();
     } else if (a == A || a == B || a == QUIT) back_home(); // python could not start
+#endif
   };
   auto touch = [&](float x, float y) { // console pixels of the bottom screen
     if (SDL_GetTicks() < deaf_until) return;
     if (page == Page::Home) {
       if (inside(x, y, 236, 3, 78, 20)) return act(Y);
+#if defined(_WIN32)
       if (inside(x, y, 152, 3, 78, 20)) return act(X);
+#endif
       for (int i = top_row * kColumns; i < std::min(games_count, (top_row + kRows) * kColumns); ++i) {
         const float cx = 10 + i % kColumns * 60.f, cy = 32 + (i / kColumns - top_row) * 60.f;
         if (!inside(x, y, cx, cy, 60, 60)) continue;
@@ -689,8 +1163,11 @@ int main(int argc, char** argv) {
         selected = i;
         return;
       }
+    } else if (page == Page::Layout) {
+      if (inside(x, y, 236, 3, 78, 20)) return act(B);
     } else if (page == Page::Settings) {
       if (inside(x, y, 236, 3, 78, 20)) return act(B);
+      if (inside(x, y, 152, 3, 78, 20)) return act(X);
       const int i = option_top + int((y - 32) / 26);
       if (y >= 32 && y < 32 + kOptionRows * 26 && i < kChoices) {
         option = i;
@@ -700,14 +1177,91 @@ int main(int argc, char** argv) {
       if (inside(x, y, 236, 3, 78, 20)) return act(B);
       const int i = cheat_top + int((y - 32) / 30);
       if (y >= 32 && y < 32 + kCheatRows * 30 && i < int(cheats.size())) cheat = i, act(A);
-    } else act(run && !run->finished ? B : A);
+    }
+#if defined(_WIN32)
+    else act(run && !run->finished ? B : A);
+#endif
   };
 
+  // the layout page: the two screens drawn in the bottom screen's room (10, 34, 300 x 172) at `view` (scale, then
+  // the corner), the one held by the mouse (-1 none) and where in it, or by its lower right corner (sized)
+  float view[3] = {1, 0, 0};
+  int held = -1;
+  bool sizing = false;
+  float held_x = 0, held_y = 0;
+  auto look = [&] { // the scale and corner that show both screens whole
+    float t[4], b[4];
+    arrange(settings, t, b);
+    const float x0 = std::min(t[0], b[0]), y0 = std::min(t[1], b[1]);
+    const float x1 = std::max(t[0] + t[2], b[0] + b[2]), y1 = std::max(t[1] + t[3], b[1] + b[3]);
+    view[0] = std::min(300 / std::max(1.f, x1 - x0), 172 / std::max(1.f, y1 - y0)) * 0.8f; // room left to move in
+    view[1] = 160 - (x0 + x1) / 2 * view[0], view[2] = 120 - (y0 + y1) / 2 * view[0];
+  };
+  auto grab = [&](float x, float y) {
+    if (y < 30 || y >= 212) return;
+    look();
+    if (!settings.placed) arrange(settings, settings.top, settings.bottom), settings.placed = true;
+    for (int i = 0; i < kChoices_[LAYOUT].names.size() && i < 8; ++i)
+      if (std::string(kChoices_[LAYOUT].names[i]) == "custom") settings.choice[LAYOUT] = i;
+    // the smaller one first: over the other where they overlap
+    const int order[2] = {settings.top[2] <= settings.bottom[2] ? 0 : 1, settings.top[2] <= settings.bottom[2] ? 1 : 0};
+    for (int i : order) {
+      const float* r = i ? settings.bottom : settings.top;
+      const float rx = view[1] + r[0] * view[0], ry = view[2] + r[1] * view[0], rw = r[2] * view[0], rh = r[3] * view[0];
+      if (!inside(x, y, rx, ry, rw, rh)) continue;
+      held = i, sizing = x >= rx + rw - 9 && y >= ry + rh - 9, held_x = x - rx, held_y = y - ry;
+      return;
+    }
+  };
+  auto drag = [&](float x, float y) {
+    if (held < 0) return;
+    float* r = held ? settings.bottom : settings.top;
+    const float native = held ? 320.f : 400.f;
+    if (sizing) {
+      r[2] = std::clamp((x - view[1]) / view[0] - r[0], native / 8, native * 2);
+      r[3] = r[2] * 240 / native; // its own shape kept
+    } else {
+      r[0] = std::round((x - held_x - view[1]) / view[0]), r[1] = std::round((y - held_y - view[2]) / view[0]);
+    }
+  };
   SDL_Gamepad* pads[8] = {};
   int stick[2] = {}; // the left stick's last direction per axis (-1, 0, 1): one step per push
+#if defined(_WIN32)
+  const bool on_lower = false;
+#else
+  bool on_lower = false, lower_down = false; // the bottom screen drawn on the second display; touched there
+  unsigned lower_presses = 0;
+  {
+    float u, v, pu, pv;
+    ctrn_lower_touch(u, v, lower_presses, pu, pv);
+  }
+#endif
   while (!quit) {
     SDL_Event e;
-    if (SDL_WaitEventTimeout(&e, page == Page::Launch ? 50 : 250)) do {
+#if !defined(_WIN32)
+    // the second display's touches come apart from SDL's events: looked at between them, as a mouse on the bottom screen
+    if (on_lower) {
+      float u = 0, v = 0, pu = 0, pv = 0;
+      unsigned presses = 0;
+      const bool down = ctrn_lower_touch(u, v, presses, pu, pv);
+      const auto at = [](float uu, float vv) {
+        return std::pair<float, float>{(uu * g_lower_at.bw - g_lower_at.ox) / g_lower_at.k, (vv * g_lower_at.bh - g_lower_at.oy) / g_lower_at.k};
+      };
+      const auto [x, y] = at(u, v);
+      if (presses != lower_presses) { // a new press (perhaps already over): where it began
+        lower_presses = presses;
+        const auto [px, py] = at(pu, pv);
+        touch(px, py);
+        if (page == Page::Layout && down) grab(px, py);
+      } else if (down && held >= 0) {
+        drag(x, y);
+      } else if (!down && lower_down && held >= 0) {
+        held = -1, save_settings(settings);
+      }
+      lower_down = down;
+    }
+#endif
+    if (SDL_WaitEventTimeout(&e, page == Page::Launch ? 50 : on_lower ? 30 : 250)) do {
       if (e.type == SDL_EVENT_QUIT) act(QUIT), quit = true;
       if (e.type == SDL_EVENT_KEY_DOWN) {
         const SDL_Keycode k = e.key.key;
@@ -717,7 +1271,7 @@ int main(int argc, char** argv) {
             : k == SDLK_RIGHT || k == SDLK_D ? RIGHT_ : k == SDLK_RETURN || k == SDLK_KP_ENTER || k == SDLK_SPACE || k == SDLK_X || k == SDLK_J ? A
             : k == SDLK_BACKSPACE || k == SDLK_C || k == SDLK_K || k == SDLK_LSHIFT ? B : k == SDLK_TAB || k == SDLK_V || k == SDLK_I ? Y
             : k == SDLK_F2 || k == SDLK_U ? X
-            : k == SDLK_ESCAPE ? (page == Page::Home ? QUIT : B) : NONE);
+            : k == SDLK_ESCAPE || k == SDLK_AC_BACK ? (page == Page::Home ? QUIT : B) : NONE);
       }
       if (e.type == SDL_EVENT_GAMEPAD_ADDED)
         for (auto& p : pads) if (!p) { p = SDL_OpenGamepad(e.gdevice.which); break; }
@@ -725,7 +1279,13 @@ int main(int argc, char** argv) {
         const int b = e.gbutton.button; // the console's layout, as picanative maps it: A east, B south
         act(b == SDL_GAMEPAD_BUTTON_DPAD_UP ? UP : b == SDL_GAMEPAD_BUTTON_DPAD_DOWN ? DOWN : b == SDL_GAMEPAD_BUTTON_DPAD_LEFT ? LEFT_
             : b == SDL_GAMEPAD_BUTTON_DPAD_RIGHT ? RIGHT_ : b == SDL_GAMEPAD_BUTTON_EAST || b == SDL_GAMEPAD_BUTTON_START ? A
-            : b == SDL_GAMEPAD_BUTTON_SOUTH ? B : b == SDL_GAMEPAD_BUTTON_WEST || b == SDL_GAMEPAD_BUTTON_BACK ? Y
+            : b == SDL_GAMEPAD_BUTTON_SOUTH ? B : b == SDL_GAMEPAD_BUTTON_WEST ? Y
+#if defined(_WIN32)
+            : b == SDL_GAMEPAD_BUTTON_BACK ? Y
+#else
+            // the AYN Thor's pad gives its Back key (and Select) as this button: Back, as the page says
+            : b == SDL_GAMEPAD_BUTTON_BACK ? (page == Page::Home ? QUIT : B)
+#endif
             : b == SDL_GAMEPAD_BUTTON_NORTH ? X : NONE);
       }
       if (e.type == SDL_EVENT_GAMEPAD_AXIS_MOTION && e.gaxis.axis <= SDL_GAMEPAD_AXIS_LEFTY) {
@@ -733,13 +1293,21 @@ int main(int argc, char** argv) {
         if (now && now != stick[axis]) act(axis == SDL_GAMEPAD_AXIS_LEFTX ? (now < 0 ? LEFT_ : RIGHT_) : (now < 0 ? UP : DOWN));
         stick[axis] = now;
       }
+      if (on_lower && (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_MOTION)) continue; // this display: the top screen only
       if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && e.button.button == SDL_BUTTON_LEFT) {
         SDL_ConvertEventToRenderCoordinates(g_renderer, &e);
         touch((e.button.x - g_x[BOTTOM]) / g_k, (e.button.y - g_y[BOTTOM]) / g_k);
+        if (page == Page::Layout) grab((e.button.x - g_x[BOTTOM]) / g_k, (e.button.y - g_y[BOTTOM]) / g_k);
       }
+      if (e.type == SDL_EVENT_MOUSE_MOTION && held >= 0) {
+        SDL_ConvertEventToRenderCoordinates(g_renderer, &e);
+        drag((e.motion.x - g_x[BOTTOM]) / g_k, (e.motion.y - g_y[BOTTOM]) / g_k);
+      }
+      if (e.type == SDL_EVENT_MOUSE_BUTTON_UP && held >= 0) held = -1, save_settings(settings);
       if (e.type == SDL_EVENT_MOUSE_WHEEL && (page == Page::Home || page == Page::Cheats)) act(e.wheel.y > 0 ? UP : e.wheel.y < 0 ? DOWN : NONE);
     } while (!quit && SDL_PollEvent(&e));
 
+#if defined(_WIN32)
     // the game: its window found, the menu steps aside; the launcher stopped, it comes back
     if (run && page == Page::Launch) {
       if (!run->finished && SDL_GetTicks() - last_window_check > 250) {
@@ -754,12 +1322,49 @@ int main(int argc, char** argv) {
         SDL_RaiseWindow(window);
         deaf_until = SDL_GetTicks() + 400; // the key that closed the game
       }
-      if (run->finished && (run->cancelled || (run->window_seen && run->code == 0))) back_home();
+      if (run->finished && run->then_play && !run->cancelled && run->code == 0) {
+        games[running].ready = is_ready(games[running].title_id), games[running].warm = games[running].ready && is_warm(games[running].title_id);
+        launch(running); // prepared: the game itself now
+      } else if (run->finished && (run->cancelled || (run->window_seen && run->code == 0))) back_home();
     }
+    // the games not ready yet, prepared one at a time while the menu waits: the module built and the GPU pipelines
+    // compiled, as at a first launch, so that the game starts at once when chosen. Stopped while a game runs.
+    if (prep && prep->poll()) {
+      for (Game& g : games)
+        if (g.title_id == prep_tid) g.ready = is_ready(g.title_id), g.warm = g.ready && is_warm(g.title_id);
+      prep.reset();
+    }
+    if (!run && SDL_GetTicks() - last_scan > 3000) last_scan = SDL_GetTicks(), look_for_new_games();
+    if (!run && !prep)
+      for (Game& g : games)
+        if (!g.encrypted && !g.tried && (!g.ready || !g.warm)) {
+          g.tried = true, prep_tid = g.title_id;
+          prep = std::make_unique<Run>();
+          if (!prep->begin(ctrn_command(g) + L" --build-only", root, true)) prep.reset();
+          break;
+        }
+#endif
     if (SDL_GetWindowFlags(window) & SDL_WINDOW_HIDDEN) continue;
 
     int w = 0, h = 0;
     SDL_GetCurrentRenderOutputSize(g_renderer, &w, &h);
+#if !defined(_WIN32)
+    // the AYN Thor: the bottom screen on the second display, as in the games, and the top one alone on this one. Both
+    // drawn as ever into a picture of the two (the top one at this display's size), then shared out
+    ANativeWindow* lower = ctrn_lower_window();
+    static SDL_Texture* both = nullptr;
+    if (lower) {
+      const float kt = std::min(w / 400.f, h / 240.f);
+      const int bw = int(400 * kt), bh = int(480 * kt);
+      if (!both || both->w != bw || both->h != bh) {
+        if (both) SDL_DestroyTexture(both);
+        both = SDL_CreateTexture(g_renderer, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_TARGET, bw, bh);
+      }
+      if (both && SDL_SetRenderTarget(g_renderer, both)) w = bw, h = bh;
+      else ANativeWindow_release(lower), lower = nullptr;
+    }
+    on_lower = lower != nullptr;
+#endif
     const float k = std::min(w / 400.f, h / 480.f);
     if (k != g_k) g_texts.clear(), g_k = k;
     g_x[TOP] = (w - 400 * k) / 2, g_x[BOTTOM] = (w - 320 * k) / 2;
@@ -777,14 +1382,32 @@ int main(int argc, char** argv) {
         const Game& g = games[selected];
         game_card(g, 34);
         if (g.encrypted) chip(180, 0xD32F2F, L"ROM chiffrée : déchiffrez-la d'abord pour la jouer.");
+#if defined(_WIN32)
+        else if (prep && prep_tid == g.title_id) chip(180, 0x1E88E5, L"Préparation en arrière-plan : " + prep_status());
+        else if (g.ready && g.warm) chip(180, 0x2E9D4A, L"Prêt à jouer");
+        else if (g.tried) chip(180, 0xD32F2F, L"La préparation a échoué : lancez-le pour en voir la raison.");
+        else if (g.ready) chip(180, 0xEF8A17, L"Shaders à compiler : préparation en arrière-plan bientôt.");
+        else chip(180, 0xEF8A17, L"Pas encore préparé : traduction et compilation en arrière-plan bientôt.");
+#else
         else if (g.ready) chip(180, 0x2E9D4A, L"Prêt à jouer");
-        else chip(180, 0xEF8A17, L"Premier lancement : traduction et compilation, quelques minutes.");
+        else chip(180, 0xD32F2F, L"Le module de ce jeu n'est pas dans l'application.");
+#endif
         text(TOP, 26, 200, g.rom.filename().wstring(), {10, kMuted}, 356);
+#if defined(_WIN32)
+        if (prep && prep_tid != g.title_id)
+          for (const Game& o : games)
+            if (o.title_id == prep_tid) text(TOP, 26, 216, L"En arrière-plan : " + o.title + L", " + prep_status(), {10, kMuted}, 356);
+#endif
       }
       wchar_t heading[64];
       swprintf(heading, 64, L"Jeux (%d)", games_count);
+#if defined(_WIN32)
       bottom_bars(heading, L"Réglages", L"A / Entrée : jouer     X / F2 : codes     Y / Tab : réglages     Échap : quitter");
       if (games_count) {
+#else
+      bottom_bars(heading, L"Réglages", L"A : jouer     Y : réglages     Retour : quitter");
+      if (false) {
+#endif
         fill(BOTTOM, 152, 3, 78, 20, 0xFFFFFF);
         frame(BOTTOM, 152, 3, 78, 20, 1, 0xAEB8C4);
         text(BOTTOM, 191, 5, L"Codes", {12, kInk, false, false, false, CENTER});
@@ -806,9 +1429,18 @@ int main(int argc, char** argv) {
       fill(TOP, 16, 62, 368, 112, 0xFFFFFF);
       text(TOP, 28, 72, kChoices_[option].label, {14, kInk, true});
       text(TOP, 28, 94, kChoices_[option].about, {12, 0x3B4552, false, false, true}, 344);
+#if defined(_WIN32)
       text(TOP, 22, 186, L"Pris en compte au prochain lancement d'un jeu ; en jeu, F1 ouvre ces réglages. Tout désactivé : "
                          L"le jeu tel qu'il est sur la console.", {11, kMuted, false, false, true}, 356);
       bottom_bars(L"Réglages", L"Retour", L"↑ ↓ : choisir      ← → : changer      B / Échap : retour");
+#else
+      text(TOP, 22, 186, L"Pris en compte au prochain lancement d'un jeu. Tout désactivé : le jeu tel qu'il est sur la console.",
+           {11, kMuted, false, false, true}, 356);
+      bottom_bars(L"Réglages", L"Retour", L"↑ ↓ : choisir      ← → : changer      B : retour");
+#endif
+      fill(BOTTOM, 152, 3, 78, 20, 0xFFFFFF);
+      frame(BOTTOM, 152, 3, 78, 20, 1, 0xAEB8C4);
+      text(BOTTOM, 191, 5, L"Placer", {12, kInk, false, false, false, CENTER});
       for (int i = option_top; i < std::min<int>(kChoices, option_top + kOptionRows); ++i) {
         const float y = 32 + (i - option_top) * 26.f;
         fill(BOTTOM, 6, y, 306, 24, 0xFFFFFF);
@@ -821,6 +1453,30 @@ int main(int argc, char** argv) {
       }
       fill(BOTTOM, 315, 32, 2, 180, 0xC9D0D8);
       fill(BOTTOM, 315, 32 + 180.f * option_top / int(kChoices), 2, 180.f * kOptionRows / int(kChoices), 0x8A96A3);
+    } else if (page == Page::Layout) {
+      text(TOP, 22, 28, L"Disposition personnalisée", {20, kInk, true});
+      fill(TOP, 16, 62, 368, 112, 0xFFFFFF);
+      text(TOP, 28, 72, L"Placer les écrans à la souris", {14, kInk, true});
+      text(TOP, 28, 94, L"Glissez un écran pour le déplacer ; tirez son coin en bas à droite pour changer sa taille. "
+                        L"Seule compte leur place l'un par rapport à l'autre : en jeu, l'ensemble remplit la fenêtre.",
+           {12, 0x3B4552, false, false, true}, 344);
+      text(TOP, 22, 186, settings.placed ? L"Placés à la souris. Y : revenir aux quatre réglages du petit écran."
+                                         : L"Pas encore placés à la souris : ce sont les quatre réglages du petit écran.",
+           {11, kMuted, false, false, true}, 356);
+      bottom_bars(L"Placement", L"Retour", L"Glisser : déplacer     coin : taille     Y : réinitialiser     B : retour");
+      if (held < 0) look();
+      float rects[2][4];
+      arrange(settings, rects[0], rects[1]);
+      const int first = rects[0][2] <= rects[1][2] ? 1 : 0; // the larger one below
+      for (int n = 0; n < 2; ++n) {
+        const int i = n ? 1 - first : first;
+        const float x = view[1] + rects[i][0] * view[0], y = view[2] + rects[i][1] * view[0];
+        const float w = rects[i][2] * view[0], h = rects[i][3] * view[0];
+        fill(BOTTOM, x, y, w, h, i ? 0xF2B766 : 0x7DB7EE);
+        frame(BOTTOM, x, y, w, h, i == held ? 2.f : 1.f, i == held ? kAccent : kInk);
+        fill(BOTTOM, x + w - 7, y + h - 7, 7, 7, kInk);
+        text(BOTTOM, x + w / 2, y + h / 2 - 7, i ? L"Bas" : L"Haut", {11, kInk, true, false, false, CENTER});
+      }
     } else if (page == Page::Cheats) {
       const Game& g = games[selected];
       game_card(g, 30);
@@ -856,7 +1512,9 @@ int main(int argc, char** argv) {
         fill(BOTTOM, 316, 32, 2, 180, 0xC9D0D8);
         fill(BOTTOM, 316, 32 + 180.f * cheat_top / cheats.size(), 2, 180.f * kCheatRows / cheats.size(), 0x8A96A3);
       }
-    } else if (running >= 0) {
+    }
+#if defined(_WIN32)
+    else if (running >= 0) {
       const Game& g = games[running];
       game_card(g, 30);
       std::vector<std::wstring> lines;
@@ -876,7 +1534,8 @@ int main(int argc, char** argv) {
       } else if (built && phase != Run::PLAYING) {
         // the preparation (a first launch, or a module out of date): its step, a bar, the time left
         static const wchar_t* steps[] = {L"Lecture du code du jeu", L"Traduction du code du jeu en C (1/3)", L"Compilation du jeu (2/3)",
-                                         L"Édition des liens (2/3)", L"Traduction des shaders (3/3)"};
+                                         L"Édition des liens (2/3)", L"Traduction des shaders (3/3)",
+                                         L"Compilation des shaders pour la carte graphique (3/3)"};
         chip(170, 0xEF8A17, steps[phase]);
         swprintf(t, 200, L"%llu:%02llu", s / 60, s % 60);
         text(TOP, 374, 170, t, {12, kMuted, false, false, false, RIGHT});
@@ -896,7 +1555,19 @@ int main(int argc, char** argv) {
             swprintf(t, 200, left >= 60 ? L"  ·  reste environ %d min %02d s" : L"  ·  reste environ %d s", left >= 60 ? left / 60 : left, left % 60);
             detail += t;
           } else detail += L"  ·  estimation du temps restant…";
-        } else if (phase == Run::LINKING) detail = L"Presque fini : assemblage du module.";
+        } else if (phase == Run::WARMING && share >= 0) {
+          int done = 0, total = 0;
+          {
+            std::lock_guard<std::mutex> hold(run->lock);
+            done = run->warm_done, total = run->warm_total;
+          }
+          swprintf(t, 200, L"%d %%  ·  %d / %d pipelines", int(share * 100), done, total), detail = t;
+          if (left >= 0) {
+            swprintf(t, 200, left >= 60 ? L"  ·  reste environ %d min %02d s" : L"  ·  reste environ %d s", left >= 60 ? left / 60 : left, left % 60);
+            detail += t;
+          } else detail += L"  ·  estimation du temps restant…";
+        } else if (phase == Run::WARMING) detail = L"Une fois par jeu : les lancements suivants sont immédiats.";
+        else if (phase == Run::LINKING) detail = L"Presque fini : assemblage du module.";
         else if (phase == Run::TRANSLATING) detail = L"En général moins d'une minute ; la compilation suit (quelques minutes).";
         else detail = L"Quelques minutes la première fois ; les lancements suivants sont immédiats.";
         text(TOP, 26, 205, detail, {11, kMuted}, 348);
@@ -912,10 +1583,56 @@ int main(int argc, char** argv) {
       text(BOTTOM, 160, 220, run && !run->finished && error.empty() ? L"B / Échap : annuler" : L"A / B : retour au menu",
            {10.5f, 0xAEB8C4, false, false, false, CENTER});
     }
+#endif
+#if !defined(_WIN32)
+    if (lower) { // shared out: the bottom part to the second display, the top part to this one
+      const SDL_Rect part{int(g_x[BOTTOM] + 0.5f), int(g_y[BOTTOM] + 0.5f), int(320 * g_k), int(240 * g_k)};
+      if (SDL_Surface* got = SDL_RenderReadPixels(g_renderer, &part)) {
+        if (SDL_Surface* rgba = SDL_ConvertSurface(got, SDL_PIXELFORMAT_RGBA32)) show_lower(lower, rgba, g_k), SDL_DestroySurface(rgba);
+        SDL_DestroySurface(got);
+      }
+      ANativeWindow_release(lower);
+      SDL_SetRenderTarget(g_renderer, nullptr);
+      int ww = 0, wh = 0;
+      SDL_GetCurrentRenderOutputSize(g_renderer, &ww, &wh);
+      SDL_SetRenderDrawColor(g_renderer, 0x23, 0x27, 0x2D, 255);
+      SDL_RenderClear(g_renderer);
+      const SDL_FRect from{g_x[TOP], g_y[TOP], 400 * g_k, 240 * g_k}, to{(ww - 400 * g_k) / 2, (wh - 240 * g_k) / 2, 400 * g_k, 240 * g_k};
+      SDL_RenderTexture(g_renderer, both, &from, &to);
+    }
+#endif
+    if (!shot.empty() && ++drawn == 3) { // (the first pictures: the texts made)
+      if (SDL_Surface* picture = SDL_RenderReadPixels(g_renderer, nullptr)) SDL_SaveBMP(picture, shot.c_str()), SDL_DestroySurface(picture);
+      quit = true;
+    }
     SDL_RenderPresent(g_renderer);
   }
+#if defined(_WIN32)
+  (void)chosen, (void)passed;
   run.reset();
   g_texts.clear();
   SDL_Quit();
+#else
+  // the window is left to the game: the host makes its own (SDL stays started)
+  (void)running;
+  g_texts.clear();
+  for (Game& g : games) SDL_DestroyTexture(g.texture);
+  for (auto& pad : pads) if (pad) SDL_CloseGamepad(pad);
+  SDL_DestroyRenderer(g_renderer);
+  SDL_DestroyWindow(window);
+  SDL_PumpEvents();
+  SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+#endif
   return 0;
 }
+
+#if defined(_WIN32)
+int main(int argc, char** argv) { return menu(argc, argv, nullptr, nullptr); }
+#else
+std::string ctrn_menu(const std::string& base, std::vector<std::pair<std::string, std::string>>& passed) {
+  g_base = base;
+  std::string chosen;
+  menu(0, nullptr, &chosen, &passed);
+  return chosen;
+}
+#endif

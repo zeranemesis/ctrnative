@@ -35,6 +35,8 @@ private:
   void (*finish_)() = nullptr;
   const Entry* entries_ = nullptr;
   uint32_t count_ = 0;
+  std::vector<Code> dense_; // entries_ by address - dense_base_, null where none (load)
+  uint32_t dense_base_ = 0;
   const ::Module* modules_ = nullptr; // the CRO modules' code, by name (3dsrecomp's recomp_modules)
   uint32_t module_count_ = 0;
   struct Placed {
