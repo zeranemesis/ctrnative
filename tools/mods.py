@@ -101,8 +101,23 @@ def extract(archive, into):
                 if not target.is_relative_to(into.resolve()):
                     raise ValueError(tr("chemin hors de l'archive : {name}", name=item.filename))
             z.extractall(into)
-    else:
-        subprocess.run(["tar", "-xf", str(archive), "-C", str(into)], check=True, capture_output=True)
+    else:  # Windows' own tar, not another one first in the PATH (Git's cannot read 7z); -C needs the folder made
+        into.mkdir(parents=True, exist_ok=True)
+        tar = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "tar.exe"
+        subprocess.run([str(tar) if tar.is_file() else "tar", "-xf", str(archive), "-C", str(into)], check=True,
+                       capture_output=True)
+
+
+def child(folder, name):
+    """folder's entry of that name whatever its case (« ROMFS », « RomFS »), else folder / name"""
+    if folder.is_dir():
+        for p in folder.iterdir():
+            if p.name.lower() == name:
+                return p
+    return folder / name
+
+
+PC_FILES = (".exe", ".dll", ".bat", ".cmd", ".ps1", ".vbs", ".com", ".scr", ".msi", ".jar", ".sh")
 
 
 def mod_folders(top, title_id):
@@ -110,7 +125,7 @@ def mod_folders(top, title_id):
     title ID its path names (luma/titles/<id>/, <id>/), or None"""
     found = []
     for d in [top, *[p for p in top.rglob("*") if p.is_dir()]]:
-        if (d / "romfs").is_dir() or (d / "code.ips").is_file() or (d / "exefs" / "code.ips").is_file():
+        if child(d, "romfs").is_dir() or child(d, "code.ips").is_file() or child(child(d, "exefs"), "code.ips").is_file():
             named = next((p.name.upper() for p in [d, *d.parents] if re.fullmatch(r"[0-9A-Fa-f]{16}", p.name)), None)
             found.append((d, named))
     # the folder for this game first (a mod for several regions has one each)
@@ -182,6 +197,9 @@ def installe(title_id, mod_id):
             return 1
         extract(archive, temp / "x")
         folders = mod_folders(temp / "x", title_id)
+        if not folders and any((temp / "x").rglob("*.chpack")):
+            print("[mods] " + tr("refusé : c'est un pack de personnage de CTGP-7 (.chpack), qui ne marche qu'avec CTGP-7"), flush=True)
+            return 1
         if not folders:
             print("[mods] " + tr("refusé : rien dans l'archive n'est rangé comme un mod 3DS (romfs/ ou code.ips)"), flush=True)
             return 1
@@ -191,9 +209,15 @@ def installe(title_id, mod_id):
         if target.exists():
             shutil.rmtree(target)  # the same mod again: its new version in place of the old
         target.mkdir(parents=True)
-        if (source / "romfs").is_dir():
-            shutil.copytree(source / "romfs", target / "romfs")
-        ips = source / "code.ips" if (source / "code.ips").is_file() else source / "exefs" / "code.ips"
+        romfs = child(source, "romfs")
+        if romfs.is_dir():
+            # a PC program shipped with it (a patcher to run by hand) is not the game's data: left out, never run
+            pc = [p for p in romfs.rglob("*") if p.is_file() and p.suffix.lower() in PC_FILES]
+            shutil.copytree(romfs, target / "romfs", ignore=lambda d, names: [n for n in names if Path(n).suffix.lower() in PC_FILES])
+            if pc and not any(p.name.lower() == "ccntpatch.xml" for p in romfs.rglob("*")):  # that patcher: ctrn.py does it
+                print("[mods] " + tr("{count} programme(s) pour PC laissé(s) de côté ({names}) : ce mod demande peut-être de les lancer à la main",
+                                     count=len(pc), names=", ".join(p.name for p in pc[:3])), flush=True)
+        ips = child(source, "code.ips") if child(source, "code.ips").is_file() else child(child(source, "exefs"), "code.ips")
         code_kept = ips.is_file() and named in (None, title_id)
         if code_kept:
             shutil.copy2(ips, target / "code.ips")

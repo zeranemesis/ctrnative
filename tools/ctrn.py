@@ -14,6 +14,7 @@ from pathlib import Path
 
 import cheats  # cheats that patch the code (tools/cheats.py)
 import romfs  # a mod's RomFS (tools/romfs.py)
+import ccnt  # a mod's CCNTpatch.xml (tools/ccnt.py)
 
 HERE = Path(__file__).resolve().parent
 
@@ -961,6 +962,7 @@ ENGINE_PROFILES = {
     0x0004000000185A00: ("rumble_world_144hz.c", 30),  # Pokemon Rumble World (EUR)
     0x0004000000137800: ("pdz_144hz.c",       30),  # Puzzle & Dragons Z + Super Mario Bros. Edition (EUR)
     0x00040000000D0900: ("art_academy_144hz.c", 60),  # Pokemon Art Academy (EUR)
+    0x0004000000167800: ("ykw1_144hz.c",      30),  # Yo-kai Watch (EUR)
 }
 
 
@@ -1177,7 +1179,22 @@ def main():
         at, _ = romfs.level3(rom)
         tree = romfs.read_tree(str(rom), at)
         count = sum(romfs.overlay(tree, str(d)) for d in romfs_dirs)
+        # a mod's SystemData/CCNTpatch.xml: its rows put into the table of the classes making a level's objects, which
+        # its Windows patcher would do by hand (Super Mario 3D Land's new map parts)
+        system, table = tree.dirs.get("SystemData"), game / f"ccnt-{mod_digest}.szs"
+        for d in romfs_dirs:
+            xml = d / "SystemData" / "CCNTpatch.xml"
+            if system and xml.is_file() and "CreatorClassNameTable.szs" in system.files:
+                path, offset, size = system.files["CreatorClassNameTable.szs"]
+                with open(path, "rb") as f:
+                    f.seek(offset)
+                    szs, added = ccnt.patch(f.read(size), xml.read_bytes(), unpacked)
+                table.write_bytes(szs)
+                system.files["CreatorClassNameTable.szs"] = (str(table), 0, len(szs))
+                system.files.pop("CCNTpatch.xml", None)
+                print(f"[ctrn] {d.parent.name}: {added} rows added to CreatorClassNameTable", flush=True)
         romfs.write(tree, str(mod_romfs))
+        table.unlink(missing_ok=True)
         print(f"[ctrn] the mod's RomFS: {count} files over the game's, built in {time.monotonic() - start:.0f} s",
               flush=True)
     hints.touch()  # 3dsrecomp refuses a missing --hints file, and a game may have none
