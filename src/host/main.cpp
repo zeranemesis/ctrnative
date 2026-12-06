@@ -45,6 +45,7 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #endif
+#include "../tr.hpp"
 
 namespace {
 
@@ -640,6 +641,7 @@ int main(int argc, char** argv) {
   host::Services services;
   services.module = &module;
   services.program_id = program_id;
+  services.language = console_language(rom.regions); // the player's language, as a console of the game's region has it
   host::Gsp gsp(kernel, engine);
   host::EngineInterp engine_interp(memory);
   gfx_natives.set_engine_interp(&engine_interp);

@@ -70,7 +70,7 @@ pc = OUT / "ctrnative-windows-x64.zip"
 fichiers = {n: B / n for n in ["ctrnative.exe", "picanative_engine.dll", "webgpu_dawn.dll", "dxcompiler.dll", "dxil.dll",
                                "SDL3.dll", "pn_shaders.exe"]}
 fichiers.update({"ctrnative_menu.exe": C / "build-menu" / "ctrnative_menu.exe",
-                 "3dsrecomp.exe": X / "target" / "release" / "3dsrecomp.exe", "LISEZ-MOI.txt": ICI / "LISEZ-MOI.txt",
+                 "3dsrecomp.exe": X / "target" / "release" / "3dsrecomp.exe", "LISEZ-MOI.txt": ICI / "LISEZ-MOI.txt", "README.txt": ICI / "README.txt",
                  "jeux/LISEZ-MOI.txt": ICI / "jeux-LISEZ-MOI.txt"})
 # the launcher and what it runs (tools/ctrn.py: build_module, mii_setup, cheats... and engine_overrides/)
 fichiers.update({"tools/" + f.relative_to(C / "tools").as_posix(): f for f in (C / "tools").rglob("*")

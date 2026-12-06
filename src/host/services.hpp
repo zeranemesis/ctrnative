@@ -88,7 +88,10 @@ private:
   void camera_picture(Kernel& kernel, unsigned port);
 
   // the console's settings (as the runtime had them for Zakuro)
-  static constexpr uint8_t kRegionEurope = 2, kLanguage = 2; // French
+  static constexpr uint8_t kRegionEurope = 2;
+public:
+  uint8_t language = 2; // CFG's: 2 French; set by main from the player's (console_language in tr.hpp)
+private:
   // StreetPass: idle, two events the service keeps
   uint32_t cecd_state_ = 1, fs_priority_ = 0;
   // HID: its shared block, which vblank fills with each frame's inputs, and its events

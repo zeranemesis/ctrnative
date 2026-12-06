@@ -9,8 +9,9 @@
 #include <algorithm>
 #include <cstring>
 #include <string>
+#include "../tr.hpp"
 
-// the menu's rows: the same on Windows and Android
+// the menu's rows (in French: tr() gives them in the player's language): the same on Windows and Android
 namespace host {
 namespace {
 
@@ -136,7 +137,7 @@ void paint(HWND w, HDC out) {
     DrawTextW(dc, s.c_str(), -1, &t, flags | DT_NOPREFIX);
   };
   const int m = int(10 * u);
-  say(title, RGB(240, 243, 246), px + m, py + int(4 * u), px + pw - m, py + int(22 * u), L"Réglages  ·  jeu en pause",
+  say(title, RGB(240, 243, 246), px + m, py + int(4 * u), px + pw - m, py + int(22 * u), tr(L"Réglages  ·  jeu en pause"),
       DT_SINGLELINE | DT_VCENTER);
   g.row_top = py + 23 * u, g.row_h = 12.6f * u;
   for (int i = 0; i < kCount; ++i) {
@@ -144,15 +145,15 @@ void paint(HWND w, HDC out) {
     const bool on = i == g.selected;
     if (on) box(px + m / 2, y, pw - m, h, RGB(30, 136, 229));
     const int v = get(*g.look, i);
-    say(on ? bold : normal, RGB(230, 234, 238), px + m, y, px + pw / 2 + m, y + h, kRows[i].label, DT_SINGLELINE | DT_VCENTER);
+    say(on ? bold : normal, RGB(230, 234, 238), px + m, y, px + pw / 2 + m, y + h, tr(kRows[i].label), DT_SINGLELINE | DT_VCENTER);
     say(on ? bold : normal, v ? (on ? RGB(255, 255, 255) : RGB(110, 180, 245)) : RGB(170, 180, 190), px + pw / 2, y,
-        px + pw - m, y + h, (on ? L"‹  " : L"") + std::wstring(kRows[i].values[v]) + (on ? L"  ›" : L""),
+        px + pw - m, y + h, (on ? L"‹  " : L"") + std::wstring(tr(kRows[i].values[v])) + (on ? L"  ›" : L""),
         DT_SINGLELINE | DT_VCENTER | DT_CENTER);
   }
   const int about_y = int(g.row_top + kCount * g.row_h + 4 * u);
-  say(small, RGB(200, 207, 214), px + m, about_y, px + pw - m, py + ph - int(18 * u), kRows[g.selected].about, DT_WORDBREAK);
+  say(small, RGB(200, 207, 214), px + m, about_y, px + pw - m, py + ph - int(18 * u), tr(kRows[g.selected].about), DT_WORDBREAK);
   say(small, RGB(140, 150, 160), px + m, py + ph - int(17 * u), px + pw - m, py + ph - int(3 * u),
-      L"↑ ↓ choisir    ← → / Entrée changer    F1 / Échap reprendre", DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+      tr(L"↑ ↓ choisir    ← → / Entrée changer    F1 / Échap reprendre"), DT_SINGLELINE | DT_CENTER | DT_VCENTER);
   BitBlt(out, 0, 0, cw, ch, dc, 0, 0, SRCCOPY);
   for (HFONT f : {title, normal, bold, small}) DeleteObject(f);
   SelectObject(dc, old_bitmap);
@@ -236,7 +237,7 @@ bool overlay_run(Look& look, const std::function<void(const Look&)>& apply, cons
   };
   RECT at;
   place(at);
-  HWND w = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW, L"ctrnative_settings", L"Réglages", WS_POPUP, at.left, at.top,
+  HWND w = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW, L"ctrnative_settings", tr(L"Réglages"), WS_POPUP, at.left, at.top,
                            at.right - at.left, at.bottom - at.top, game, nullptr, GetModuleHandleW(nullptr), nullptr);
   if (!w) return true;
   g_overlay = w;
@@ -333,8 +334,10 @@ LRESULT CALLBACK keyboard_proc(HWND w, UINT message, WPARAM wp, LPARAM lp) {
     SelectObject(dc, kb.title);
     SetTextColor(dc, RGB(240, 243, 246));
     const std::u16string& hint = kb.ask->hint;
-    std::wstring head = hint.empty() ? L"Clavier" : std::wstring(hint.begin(), hint.end());
-    if (kb.ask->max_length) head += L"   (" + std::to_wstring(kb.ask->max_length) + L" caractères au plus)";
+    std::wstring head = hint.empty() ? tr(L"Clavier") : std::wstring(hint.begin(), hint.end());
+    wchar_t most[64];
+    std::swprintf(most, 64, tr(L"(%d caractères au plus)"), int(kb.ask->max_length));
+    if (kb.ask->max_length) head += std::wstring(L"   ") + most;
     RECT t{12, 6, r.right - 12, 30};
     DrawTextW(dc, head.c_str(), -1, &t, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
     EndPaint(w, &ps);
@@ -369,7 +372,7 @@ bool keyboard_run(const KeyboardAsk& ask, std::u16string& text, int& button, con
   const int w = int(300 * u), line = int(18 * u), edit_h = ask.multiline ? line * 4 : line, button_h = int(20 * u);
   const int h = 34 + edit_h + 14 + button_h + 12;
   const int x = (at.left + at.right) / 2 - w / 2, y = at.top + (at.bottom - at.top) * 3 / 4 - h / 2;
-  HWND panel = CreateWindowExW(WS_EX_TOOLWINDOW, L"ctrnative_keyboard", L"Clavier", WS_POPUP | WS_BORDER, x, y, w, h, game,
+  HWND panel = CreateWindowExW(WS_EX_TOOLWINDOW, L"ctrnative_keyboard", tr(L"Clavier"), WS_POPUP | WS_BORDER, x, y, w, h, game,
                                nullptr, GetModuleHandleW(nullptr), nullptr);
   if (!panel) return true;
   auto font = [&](float size, bool bold) {
@@ -469,23 +472,23 @@ void paint(const Look& look, int selected, std::vector<uint8_t>& out) {
       env->DeleteLocalRef(j);
     };
     box(0, 0, 320, 240, 0x1D2228);
-    say(L"Réglages  ·  jeu en pause", 13, true, 0xF0F3F6, 8, 14, false);
+    say(tr(L"Réglages  ·  jeu en pause"), 13, true, 0xF0F3F6, 8, 14, false);
     const float top = 20, row = 12.5f;
     for (int i = 0; i <= kCount; ++i) {
       const int y = int(top + i * row);
       const bool on = i == selected;
       if (on) box(4, y, 312, int(row) - 1, 0x1E88E5);
       if (i == kCount) {
-        say(L"Retour au choix des jeux", 10, on, 0xE6EAEE, 8, y + 9.5f, false);
+        say(tr(L"Retour au choix des jeux"), 10, on, 0xE6EAEE, 8, y + 9.5f, false);
         break;
       }
       const int v = get(look, i);
-      say(kRows[i].label, 10, on, 0xE6EAEE, 8, y + 9.5f, false);
-      say((on ? L"‹  " : L"") + std::wstring(kRows[i].values[v]) + (on ? L"  ›" : L""), 10, on,
+      say(tr(kRows[i].label), 10, on, 0xE6EAEE, 8, y + 9.5f, false);
+      say((on ? L"‹  " : L"") + std::wstring(tr(kRows[i].values[v])) + (on ? L"  ›" : L""), 10, on,
           v ? (on ? 0xFFFFFF : 0x6EB4F5) : 0xAAB4BE, 240, y + 9.5f, true);
     }
     // what the row does: wrapped at spaces to the screen's width
-    const std::wstring about_w = selected < kCount ? kRows[selected].about : L"Arrête le jeu et revient à la liste des jeux. La partie non sauvegardée est perdue.";
+    const std::wstring about_w = selected < kCount ? tr(kRows[selected].about) : tr(L"Arrête le jeu et revient à la liste des jeux. La partie non sauvegardée est perdue.");
     env->CallVoidMethod(paint, set_size, jfloat(9));
     env->CallVoidMethod(paint, set_bold, jboolean(false));
     std::u16string rest(about_w.begin(), about_w.end());
@@ -499,7 +502,7 @@ void paint(const Look& look, int selected, std::vector<uint8_t>& out) {
       say(std::wstring(line.begin(), line.end()), 9, false, 0xC8CFD6, 8, y, false);
       rest.erase(0, std::min(rest.size(), n + (n < rest.size() && rest[n] == u' ')));
     }
-    say(L"↑ ↓ choisir    ← → / A changer    B / Start reprendre", 9, false, 0x8C96A0, 160, 235, true);
+    say(tr(L"↑ ↓ choisir    ← → / A changer    B / Start reprendre"), 9, false, 0x8C96A0, 160, 235, true);
     AndroidBitmapInfo info{};
     void* bits = nullptr;
     if (AndroidBitmap_getInfo(env, bitmap, &info) == 0 && AndroidBitmap_lockPixels(env, bitmap, &bits) == 0) {

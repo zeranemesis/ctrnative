@@ -2,6 +2,7 @@ r"""mods.py : les mods d'un jeu sur GameBanana, pour le menu (une ligne « mod�
 mod, séparée par des tabulations ; « [mods] ... » sinon).
 
   mods.py liste <title id> <titre anglais> [page]   les mods du jeu, les plus téléchargés d'abord
+  mods.py apercu <id du mod>                        sa première image (dans <mods>/apercus/) et sa description
   mods.py installe <title id> <id du mod>           son fichier téléchargé, vérifié, rangé dans <mods>/<title id>/
 
 Un mod installé est un dossier <mods>/<title id>/<id> <nom>/ : romfs/ (fichiers en place de ceux du jeu) et code.ips
@@ -9,6 +10,7 @@ Un mod installé est un dossier <mods>/<title id>/<id> <nom>/ : romfs/ (fichiers
 <mods> : CTRN_MODS_DIR, sinon %LOCALAPPDATA%\ctrnative\mods (ce que lit ctrn.py)."""
 import hashlib, json, os, re, shutil, subprocess, sys, tempfile, urllib.parse, urllib.request, zipfile
 from pathlib import Path
+from tr import tr  # the words in the player's language (CTRN_LANG)
 
 API = "https://gamebanana.com/apiv11"
 ARCHIVES = (".zip", ".7z", ".rar")
@@ -68,7 +70,7 @@ def game_id(title_id, title):
 def liste(title_id, title, page=1):
     gid = game_id(title_id, title)
     if gid is None:
-        print(f"[mods] « {title} » n'est pas sur GameBanana sous ce nom", flush=True)
+        print("[mods] " + tr("« {title} » n'est pas sur GameBanana sous ce nom", title=title), flush=True)
         return
     query = urllib.parse.urlencode({"_nPage": page, "_nPerpage": 30, "_aFilters[Generic_Game]": gid,
                                     "_sSort": "Generic_MostDownloaded"})
@@ -79,7 +81,7 @@ def liste(title_id, title, page=1):
         fields = [r["_idRow"], r["_sName"], (r.get("_aRootCategory") or {}).get("_sName", ""), r.get("_nLikeCount", 0),
                   (r.get("_aSubmitter") or {}).get("_sName", "")]
         print("\t".join(["mod", *(re.sub(r"\s", " ", str(f)) for f in fields)]), flush=True)
-    print(f"[mods] {data['_aMetadata']['_nRecordCount']} mods pour ce jeu sur GameBanana", flush=True)
+    print("[mods] " + tr("{count} mods pour ce jeu sur GameBanana", count=data['_aMetadata']['_nRecordCount']), flush=True)
 
 
 def extract(archive, into):
@@ -89,7 +91,7 @@ def extract(archive, into):
             for item in z.infolist():
                 target = (into / item.filename).resolve()
                 if not target.is_relative_to(into.resolve()):
-                    raise ValueError(f"chemin hors de l'archive : {item.filename}")
+                    raise ValueError(tr("chemin hors de l'archive : {name}", name=item.filename))
             z.extractall(into)
     else:
         subprocess.run(["tar", "-xf", str(archive), "-C", str(into)], check=True, capture_output=True)
@@ -108,19 +110,59 @@ def mod_folders(top, title_id):
     return found
 
 
+PICTURES = (".webp", ".jpg", ".jpeg", ".png", ".gif")
+
+
+def plain(html_text):
+    """GameBanana's HTML description as lines of plain text"""
+    import html
+    text = re.sub(r"(?i)<br\s*/?>|</p>|</li>|</h\d>|</div>", "\n", html_text or "")
+    text = re.sub(r"(?i)<li[^>]*>", "• ", text)
+    text = html.unescape(re.sub(r"<[^>]+>", "", text)).replace("\xa0", " ")
+    return [re.sub(r"\s+", " ", line).strip() for line in text.split("\n") if line.strip()]
+
+
+def apercu(mod_id):
+    """a mod's first picture, kept in <mods>/apercus/ (« image<tab>path »), its summary and description (« resume »,
+    « texte » lines), for the menu"""
+    info = get(f"{API}/Mod/{mod_id}?_csvProperties=_sDescription,_sText,_aPreviewMedia")
+    images = (info.get("_aPreviewMedia") or {}).get("_aImages") or []
+    if images:
+        first = images[0]
+        url = first.get("_sBaseUrl", "") + "/" + (first.get("_sFile530") or first.get("_sFile", ""))
+        ext = Path(urllib.parse.urlparse(url).path).suffix.lower()
+        # only GameBanana's own pictures, of a picture's kind and size
+        if url.startswith("https://images.gamebanana.com/") and ext in PICTURES:
+            picture = mods_root() / "apercus" / f"{mod_id}{ext}"
+            if not picture.is_file():
+                picture.parent.mkdir(parents=True, exist_ok=True)
+                request = urllib.request.Request(url, headers={"User-Agent": "ctrnative"})
+                with urllib.request.urlopen(request, timeout=30) as r:
+                    data = r.read((4 << 20) + 1)
+                if len(data) <= 4 << 20:
+                    picture.write_bytes(data)
+            if picture.is_file():
+                print(f"image\t{picture}", flush=True)
+    if info.get("_sDescription"):
+        print("resume\t" + re.sub(r"\s+", " ", info["_sDescription"]).strip(), flush=True)
+    for line in plain(info.get("_sText"))[:30]:
+        print("texte\t" + line[:400], flush=True)
+    return 0
+
+
 def installe(title_id, mod_id):
     page = get(f"{API}/Mod/{mod_id}/DownloadPage")
     files = [f for f in page.get("_aFiles", []) if f.get("_sAnalysisResult") == "ok" and not f.get("_bContainsExe")
              and Path(f["_sFile"]).suffix.lower() in ARCHIVES]
     if not files:
-        print("[mods] refusé : aucun fichier de ce mod n'est une archive vérifiée par GameBanana (sans exécutable)", flush=True)
+        print("[mods] " + tr("refusé : aucun fichier de ce mod n'est une archive vérifiée par GameBanana (sans exécutable)"), flush=True)
         return 1
     info = get(f"{API}/Mod/{mod_id}?_csvProperties=_sName,_sVersion,_aSubmitter")
     chosen = files[0]  # shortcut: the first file GameBanana lists; a mod of several files (variants) gets a choice later
     with tempfile.TemporaryDirectory(prefix="ctrnative-mod-") as temp:
         temp = Path(temp)
         archive = temp / ("mod" + Path(chosen["_sFile"]).suffix.lower())
-        print(f"[mods] téléchargement de {chosen['_sFile']} ({chosen['_nFilesize'] >> 10} Kio)", flush=True)
+        print("[mods] " + tr("téléchargement de {file} ({size} Kio)", file=chosen['_sFile'], size=chosen['_nFilesize'] >> 10), flush=True)
         request = urllib.request.Request(chosen["_sDownloadUrl"], headers={"User-Agent": "ctrnative"})
         md5 = hashlib.md5()
         with urllib.request.urlopen(request, timeout=60) as r, archive.open("wb") as out:
@@ -128,12 +170,12 @@ def installe(title_id, mod_id):
                 out.write(block)
                 md5.update(block)
         if archive.stat().st_size != chosen["_nFilesize"] or md5.hexdigest() != chosen.get("_sMd5Checksum", md5.hexdigest()):
-            print("[mods] refusé : le fichier reçu n'est pas celui annoncé (taille ou MD5)", flush=True)
+            print("[mods] " + tr("refusé : le fichier reçu n'est pas celui annoncé (taille ou MD5)"), flush=True)
             return 1
         extract(archive, temp / "x")
         folders = mod_folders(temp / "x", title_id)
         if not folders:
-            print("[mods] refusé : rien dans l'archive n'est rangé comme un mod 3DS (romfs/ ou code.ips)", flush=True)
+            print("[mods] " + tr("refusé : rien dans l'archive n'est rangé comme un mod 3DS (romfs/ ou code.ips)"), flush=True)
             return 1
         source, named = folders[0]
         name = re.sub(r'[<>:"/\\|?*]', "", info.get("_sName", str(mod_id))).strip()[:60]
@@ -148,16 +190,16 @@ def installe(title_id, mod_id):
         if code_kept:
             shutil.copy2(ips, target / "code.ips")
         elif ips.is_file():  # its code patch is for another version of the game: its addresses are not this one's
-            print(f"[mods] son code.ips est fait pour {named}, pas ce jeu ({title_id}) : laissé de côté", flush=True)
+            print("[mods] " + tr("son code.ips est fait pour {named}, pas ce jeu ({title_id}) : laissé de côté", named=named, title_id=title_id), flush=True)
         if not code_kept and not (target / "romfs").is_dir():
             shutil.rmtree(target)
-            print(f"[mods] refusé : ce mod ne change que le code d'une autre version du jeu ({named})", flush=True)
+            print("[mods] " + tr("refusé : ce mod ne change que le code d'une autre version du jeu ({named})", named=named), flush=True)
             return 1
         (target / "mod.json").write_text(json.dumps({
             "gamebanana": mod_id, "nom": info.get("_sName"), "version": info.get("_sVersion", ""),
             "auteur": (info.get("_aSubmitter") or {}).get("_sName", ""), "fichier": chosen["_sFile"],
             "code": code_kept}, ensure_ascii=False, indent=1), encoding="utf-8")
-        print(f"[mods] installé : {target}", flush=True)
+        print("[mods] " + tr("installé : {target}", target=target), flush=True)
     return 0
 
 
@@ -167,8 +209,10 @@ if __name__ == "__main__":
     try:
         if command == "liste":
             liste(title_id, sys.argv[3], int(sys.argv[4]) if len(sys.argv) > 4 else 1)
+        elif command == "apercu":
+            sys.exit(apercu(int(sys.argv[2])))
         elif command == "installe":
             sys.exit(installe(title_id, int(sys.argv[3])))
     except Exception as e:  # the network, GameBanana's answer: said to the menu, not a trace
-        print(f"[mods] échec : {e}", flush=True)
+        print("[mods] " + tr("échec : {error}", error=e), flush=True)
         sys.exit(1)
