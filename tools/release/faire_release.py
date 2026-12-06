@@ -74,7 +74,7 @@ fichiers.update({"ctrnative_menu.exe": C / "build-menu" / "ctrnative_menu.exe",
                  "jeux/LISEZ-MOI.txt": ICI / "jeux-LISEZ-MOI.txt"})
 # the launcher and what it runs (tools/ctrn.py: build_module, mii_setup, cheats... and engine_overrides/)
 fichiers.update({"tools/" + f.relative_to(C / "tools").as_posix(): f for f in (C / "tools").rglob("*")
-                 if f.is_file() and "release" not in f.parts and "__pycache__" not in f.parts})
+                 if f.is_file() and not {"release", "__pycache__"} & set(f.relative_to(C / "tools").parts)})
 fichiers.update({"maj.ps1": ICI / "maj.ps1", "LICENSE": C / "LICENSE", "README.md": C / "README.md",
                  "licences/picanative-LICENSE": P / "LICENSE",
                  "licences/SDL3-LICENSE.txt": Path(SDL3_PC).parent / "LICENSE.txt"})
@@ -124,6 +124,7 @@ subprocess.run(["cmd", "/c", str(TOOLS / "apksigner.bat"), "sign", "--ks", str(c
 (OUT / (android.name + ".idsig")).unlink(missing_ok=True)
 noms = zipfile.ZipFile(android).namelist()
 assert not any(n.endswith("_aot.so") for n in noms) and "classes2.dex" in noms, noms
+assert "ctrnative/tools/ctrn.py" in zipfile.ZipFile(pc).namelist()
 print("prêts :", pc, pc.stat().st_size >> 20, "Mo ;", android, android.stat().st_size >> 20, "Mo ; versionCode", code)
 
 # 4. publication
