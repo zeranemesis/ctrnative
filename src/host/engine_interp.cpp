@@ -1000,6 +1000,13 @@ void EngineInterp::cpu_ptcl_end(uint32_t cmd_end) {
   PendingCpuPtclCall call = std::move(pending_cpu_ptcl_.back());
   pending_cpu_ptcl_.pop_back();
   if (call.items.empty() || cmd_end <= call.cmd_start || cmd_end - call.cmd_start > 262144u) return;
+  // the world place as drawn: the draw's emitter callback places the particles first (Mario Kart 7's exhaust follows
+  // the kart), what was read before it was the previous draw's
+  for (auto& it : call.items) {
+    float w[3];
+    memory_.read(it.ptr + 0x0Cu, w, sizeof w);
+    it.px = w[0], it.py = w[1], it.pz = w[2];
+  }
 
   const uint32_t nbytes = cmd_end - call.cmd_start;
   std::vector<uint32_t> words(nbytes / 4u);

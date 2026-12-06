@@ -1,4 +1,17 @@
 #include "overrides.h"
+#include <stdlib.h>
+
+/* The bottom screen drawn at every image (zero judder: the map's karts and the places moved 60 times a second);
+ * CTRN_BAS_PAR_PAS=1, and on Android, at the step's last image only, as before (the GPU's cost) */
+static int ctrn_bottom_every(void) {
+    static int every = -1;
+#if defined(__ANDROID__)
+    if (every < 0) every = getenv("CTRN_BAS_PAR_PAS") ? atoi(getenv("CTRN_BAS_PAR_PAS")) == 0 : 0;
+#else
+    if (every < 0) every = !(getenv("CTRN_BAS_PAR_PAS") && atoi(getenv("CTRN_BAS_PAR_PAS")) != 0);
+#endif
+    return every;
+}
 
 /*
  * Mario Kart 7 (EUR Rev 1, 0004000000030700) — the game draws every image itself
@@ -137,10 +150,11 @@ RECOMP_OVERRIDE(0x0044EC40) {
         SVC(0x0044EC40u, 0xF0u);
         const uint32_t is_last = ctx->r[1];
 
-        /* The bottom screen once a step, at the step's last image: 60 pictures a second, the most it is to show
-         * (the game draws it at one frame in two, 30 a second on the console: its flag at +0x2108 turned over at each
-         * frame when +0x2107 says so). The host shows the last one made whatever buffer is swapped to (native 75). */
-        if (mem_read8_in(FASTMEM(ctx), fw + 0x2107u)) mem_write8_in(FASTMEM(ctx), fw2k + 0x108u, is_last ? 1u : 0u);
+        /* The bottom screen at every image (ctrn_bottom_every; else once a step, at the step's last image). The game
+         * draws it at one frame in two, 30 a second on the console: its flag at +0x2108 turned over at each frame
+         * when +0x2107 says so. The host shows the last one made whatever buffer is swapped to (native 75). */
+        if (mem_read8_in(FASTMEM(ctx), fw + 0x2107u))
+            mem_write8_in(FASTMEM(ctx), fw2k + 0x108u, is_last || ctrn_bottom_every() ? 1u : 0u);
         ctx->r[12] = 75u;
         SVC(0x0044EC40u, 0xF0u);
         mk7_engine_draws = 1u;
