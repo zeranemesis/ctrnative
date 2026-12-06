@@ -313,6 +313,98 @@ static int mldt_image_shown(Context *ctx, uint32_t flags, uint32_t is_last, uint
     return 1;
 }
 
+/* The fades: a black quad (4 vertices, a colour of four bytes each) whose alpha the step's update writes once a step
+ * into its vertex array (0x17461860 in the intro's scenes, -0x11 a step): each image of the step had the step's.
+ * The byte fields (colours) of the small arrays drawn (8 vertices at most, not indexed) are placed here at the
+ * image's time, from the step before's last image's, and put back once the image has run. */
+enum { MLDT_QUADS = 32, MLDT_QUAD_BYTES = 128 };
+typedef struct { uint32_t va, n; uint8_t b[MLDT_QUAD_BYTES], ub[MLDT_QUAD_BYTES]; } MldtQuad;
+static MldtQuad g_mldt_quad_prev[MLDT_QUADS], g_mldt_quad_cur[MLDT_QUADS], g_mldt_quad_kept[MLDT_QUADS];
+static uint32_t g_mldt_quad_prev_n = 0u, g_mldt_quad_kept_n = 0u;
+
+static void mldt_quads(Context *ctx, uint32_t alpha_bits, uint32_t is_last) {
+    const uint32_t cl = mem_read32(ctx, MLDT_G_NNGX + 0x9Cu);
+    const uint32_t count = cl ? mem_read32(ctx, cl + 0x20u) : 0u, req_arr = cl ? mem_read32(ctx, cl + 0x18u) : 0u;
+    uint32_t cur_n = 0u;
+    g_mldt_quad_kept_n = 0u;
+    for (uint32_t q = 0; q < count && q < MLDT_REQS && req_arr; ++q) {
+        if ((mem_read32(ctx, req_arr + q * MLDT_REQ_WORDS * 4u) & 0xFFu) != 1u) continue; /* a list run */
+        uint32_t base = mem_read32(ctx, req_arr + (q * MLDT_REQ_WORDS + 1u) * 4u);
+        uint32_t words = (mem_read32(ctx, req_arr + (q * MLDT_REQ_WORDS + 2u) * 4u) & ~3u) / 4u;
+        for (uint32_t hop = 0; hop < 4u && base; ++hop) { /* the list, then the one it jumps to (a world's commands) */
+            uint32_t vr[0x30] = {0}, jsz = 0u, jad = 0u, next = 0u, next_words = 0u;
+            for (uint32_t i = 0; i + 2u <= words;) {
+                const uint32_t first = mem_read32(ctx, base + i * 4u), hdr = mem_read32(ctx, base + (i + 1u) * 4u);
+                const uint32_t reg = hdr & 0x3FFu, extra = (hdr >> 20) & 0xFFu;
+                if (i + 2u + extra > words) break;
+                for (uint32_t e = 0; e <= extra; ++e) {
+                    const uint32_t r = (hdr >> 31) ? reg + e : reg, v = e ? mem_read32(ctx, base + (i + 1u + e) * 4u) : first;
+                    if (r >= 0x200u && r < 0x230u) vr[r - 0x200u] = v;
+                    else if (r == 0x238u || r == 0x239u) jsz = v;
+                    else if (r == 0x23Au || r == 0x23Bu) jad = v;
+                    else if ((r == 0x23Cu || r == 0x23Du) && jad && jsz && jsz < 0x10000u)
+                        next = (jad << 3) - 0x0C000000u, next_words = jsz * 2u; /* FCRAM: the linear heap */
+                    if (r != 0x22Eu || vr[0x28] > 8u) continue; /* a draw of 8 vertices at most, not indexed */
+                    const uint64_t formats = vr[0x01] | (uint64_t)vr[0x02] << 32;
+                    for (uint32_t l = 0; l < 12u; ++l) {
+                        const uint32_t lo = vr[0x04u + l * 3u], hi = vr[0x05u + l * 3u], ncomp = hi >> 28, stride = (hi >> 16) & 0xFFu;
+                        const uint32_t pa = ((vr[0x00] & 0x0FFFFFFFu) << 3) + (vr[0x03u + l * 3u] & 0x0FFFFFFFu) + vr[0x2Au] * stride;
+                        const uint32_t nbytes = vr[0x28] * stride;
+                        if (!ncomp || !stride || !nbytes || nbytes > MLDT_QUAD_BYTES || pa < 0x20000000u || pa >= 0x28000000u) continue;
+                        const uint32_t va = pa - 0x0C000000u;
+                        uint32_t k = 0;
+                        while (k < cur_n && g_mldt_quad_cur[k].va != va) ++k;
+                        if (k < cur_n || cur_n == MLDT_QUADS) continue; /* drawn twice: once */
+                        MldtQuad *c = &g_mldt_quad_cur[cur_n++];
+                        c->va = va, c->n = nbytes;
+                        memset(c->ub, 0, sizeof c->ub);
+                        const uint64_t comps = lo | (uint64_t)(hi & 0xFFFFu) << 32;
+                        uint32_t at = 0u;
+                        for (uint32_t slot = 0; slot < ncomp && slot < 12u; ++slot) { /* which bytes are unsigned bytes */
+                            const uint32_t id = (comps >> (slot * 4u)) & 0xFu;
+                            if (id >= 12u) { at = (at + 3u) / 4u * 4u + (id - 11u) * 4u; continue; }
+                            const uint32_t nib = (formats >> (id * 4u)) & 0xFu, type = nib & 3u, nc = (nib >> 2) + 1u;
+                            const uint32_t csize = type <= 1u ? 1u : type == 2u ? 2u : 4u;
+                            at = (at + csize - 1u) / csize * csize;
+                            for (uint32_t vtx = 0; type == 1u && vtx < vr[0x28]; ++vtx)
+                                for (uint32_t b = 0; b < nc && vtx * stride + at + b < nbytes; ++b) c->ub[vtx * stride + at + b] = 1u;
+                            at += csize * nc;
+                        }
+                        for (uint32_t b = 0; b < nbytes; ++b) c->b[b] = mem_read8(ctx, va + b);
+                    }
+                }
+                i += 2u + extra;
+                i += i & 1u;
+            }
+            base = next, words = next_words;
+        }
+    }
+    if (is_last) { /* the step's own, kept for the next step's images */
+        memcpy(g_mldt_quad_prev, g_mldt_quad_cur, sizeof(MldtQuad) * cur_n);
+        g_mldt_quad_prev_n = cur_n;
+        return;
+    }
+    float alpha;
+    memcpy(&alpha, &alpha_bits, 4);
+    for (uint32_t k = 0; k < cur_n; ++k) {
+        const MldtQuad *c = &g_mldt_quad_cur[k];
+        const MldtQuad *p = 0;
+        for (uint32_t j = 0; j < g_mldt_quad_prev_n && !p; ++j)
+            if (g_mldt_quad_prev[j].va == c->va && g_mldt_quad_prev[j].n == c->n) p = &g_mldt_quad_prev[j];
+        if (!p || !memcmp(p->b, c->b, c->n) || memcmp(p->ub, c->ub, c->n)) continue;
+        g_mldt_quad_kept[g_mldt_quad_kept_n++] = *c; /* put back after the image */
+        for (uint32_t b = 0; b < c->n; ++b)
+            if (c->ub[b] && p->b[b] != c->b[b])
+                mem_write8(ctx, c->va + b, (uint8_t)(p->b[b] + ((int)c->b[b] - (int)p->b[b]) * alpha + 0.5f));
+    }
+}
+
+static void mldt_quads_back(Context *ctx) {
+    for (uint32_t k = 0; k < g_mldt_quad_kept_n; ++k)
+        for (uint32_t b = 0; b < g_mldt_quad_kept[k].n; ++b) mem_write8(ctx, g_mldt_quad_kept[k].va + b, g_mldt_quad_kept[k].b[b]);
+    g_mldt_quad_kept_n = 0u;
+}
+
 /* The field's steady step, f_001F31EC(fw): see the top of the file. */
 static void mldt_step(Context *ctx) {
     const uint32_t fw = ctx->r[0], saved_lr = ctx->r[14], saved_sp = ctx->r[13];
@@ -368,7 +460,7 @@ static void mldt_step(Context *ctx) {
         ctx->r[1] = sub_count;
         ctx->r[12] = 52u;
         SVC(0x001F31ECu, 0xF0u);
-        const uint32_t is_last = ctx->r[1];
+        const uint32_t is_last = ctx->r[1], alpha_bits = ctx->r[0];
 
         ok = 1;
         if (sub) ok = mldt_call(ctx, MLDT_BIND, list) && mldt_call_arm(ctx, MLDT_CLEAR); /* f_001F2010 emptied the first */
@@ -381,7 +473,10 @@ static void mldt_step(Context *ctx) {
             ok = mldt_call_arm(ctx, MLDT_DRAW);
             g_mldt_draw = 0u;
         }
-        if (ok) ok = mldt_call(ctx, MLDT_BIND, list) && mldt_call_arm(ctx, MLDT_FLUSH) && mldt_image_shown(ctx, flags, is_last, byte_18);
+        if (ok) ok = mldt_call(ctx, MLDT_BIND, list) && mldt_call_arm(ctx, MLDT_FLUSH);
+        if (ok) mldt_quads(ctx, alpha_bits, is_last);
+        if (ok) ok = mldt_image_shown(ctx, flags, is_last, byte_18);
+        mldt_quads_back(ctx);
         ctx->r[12] = 53u; /* subframe_end */
         SVC(0x001F31ECu, 0xF0u);
         if (!ok) return;

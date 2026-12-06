@@ -184,9 +184,30 @@ void EngineInterp::interp_mtx34(const Mtx34& a, const Mtx34& b, float alpha, flo
   const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
   const float mag = std::max({100.0f, std::fabs(a.m[0][3]), std::fabs(a.m[1][3]), std::fabs(a.m[2][3]),
                               std::fabs(b.m[0][3]), std::fabs(b.m[1][3]), std::fabs(b.m[2][3])});
-  if (!std::isfinite(dist) || dist > std::max(500.0f, 0.35f * mag)) {
-    std::memcpy(out, b.m, sizeof a.m);
-    return;
+  // a far jump of the translation alone is no teleport if the point the matrix keeps still (a view's eye: -M3^-1 t)
+  // stayed, at the same scale: a camera far from the origin turning fast (Majora's Mask 3D's town) moves its view's
+  // translation as much (an object grown 200 times over a step around the same point, Dream Team's white fade, is no camera)
+  const auto pivot = [](const float (*m)[4], float e[3], float& det) {
+    const float c00 = m[1][1] * m[2][2] - m[1][2] * m[2][1], c01 = m[1][2] * m[2][0] - m[1][0] * m[2][2],
+                c02 = m[1][0] * m[2][1] - m[1][1] * m[2][0];
+    det = m[0][0] * c00 + m[0][1] * c01 + m[0][2] * c02;
+    if (!std::isfinite(det) || std::fabs(det) < 1e-12f) return false;
+    const float inv[3][3] = {{c00, m[0][2] * m[2][1] - m[0][1] * m[2][2], m[0][1] * m[1][2] - m[0][2] * m[1][1]},
+                             {c01, m[0][0] * m[2][2] - m[0][2] * m[2][0], m[0][2] * m[1][0] - m[0][0] * m[1][2]},
+                             {c02, m[0][1] * m[2][0] - m[0][0] * m[2][1], m[0][0] * m[1][1] - m[0][1] * m[1][0]}};
+    for (int i = 0; i < 3; ++i) e[i] = -(inv[i][0] * m[0][3] + inv[i][1] * m[1][3] + inv[i][2] * m[2][3]) / det;
+    return true;
+  };
+  const auto too_far = [](float d, float mg) { return !std::isfinite(d) || d > std::max(500.0f, 0.35f * mg); };
+  if (too_far(dist, mag)) {
+    float ea[3], eb[3], da = 0, db = 0;
+    const bool still = pivot(a.m, ea, da) && pivot(b.m, eb, db) && std::fabs(da / db - 1.0f) < 0.25f &&
+                       !too_far(std::sqrt((eb[0] - ea[0]) * (eb[0] - ea[0]) + (eb[1] - ea[1]) * (eb[1] - ea[1]) + (eb[2] - ea[2]) * (eb[2] - ea[2])),
+                            std::max({100.0f, std::fabs(ea[0]), std::fabs(ea[1]), std::fabs(ea[2]), std::fabs(eb[0]), std::fabs(eb[1]), std::fabs(eb[2])}));
+    if (!still) {
+      std::memcpy(out, b.m, sizeof a.m);
+      return;
+    }
   }
   if (a.rigid && b.rigid && a.mirrored == b.mirrored) {
     float dotq = std::fabs(a.q.x * b.q.x + a.q.y * b.q.y + a.q.z * b.q.z + a.q.w * b.q.w);
