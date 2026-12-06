@@ -74,6 +74,19 @@ static inline int nsmb2_bind_cur(Context *ctx, uint32_t fw) {
 #define NSMB2_LOCK_GFX 0x0047A474u
 #define NSMB2_UNLOCK_GFX 0x0047A4D8u
 #define NSMB2_CURSOR 0x005F1DC0u /* where nngx keeps the next command's place */
+#define NSMB2_SCENE 0x005E6318u /* the 3D scene singleton: +0x18 and +0x1c, two objects (a, b) */
+
+/* The step binds two pointers (a+0xC, b+0x1C: this frame's parameter blocks); the 3D pass of the draw (0x00137DFC) is
+ * made only while both are set (0x00137E98..0x00137EA8: it records the scene's list and adds the jump to it), and the
+ * bottom screen's draw (0x00137B84, at its end) clears them. Nothing binds them again between two images of a step
+ * (the map, a 30 Hz scene: the step runs twice, one draw), so the image after the first had no 3D scene. */
+static inline void nsmb2_scene_slots(Context *ctx, uint32_t *a, uint32_t *b) {
+    const uint32_t scene = mem_read32_in(FASTMEM(ctx), NSMB2_SCENE);
+    const uint32_t oa = scene ? mem_read32_in(FASTMEM(ctx), scene + 0x18u) : 0u;
+    const uint32_t ob = scene ? mem_read32_in(FASTMEM(ctx), scene + 0x1Cu) : 0u;
+    *a = oa ? oa + 0xCu : 0u;
+    *b = ob ? ob + 0x1Cu : 0u;
+}
 
 /* procFrame_(r0 = this) */
 RECOMP_OVERRIDE(0x0013A364) {
@@ -114,6 +127,7 @@ RECOMP_OVERRIDE(0x0013A364) {
     const uint32_t sub_count = ctx->r[0] ? ctx->r[0] : 1u;
     const uint32_t g_nngx_swap = mem_read32(ctx, 0x00541520u);
 
+    uint32_t bound_a = 0, bound_b = 0; /* the step's two values, put back before each image after the first */
     for (uint32_t sub = 0; sub < sub_count; ++sub) {
         if (sub > 0) {
             if (!nsmb2_lock(ctx, NSMB2_LOCK_GFX)) return;
@@ -134,6 +148,15 @@ RECOMP_OVERRIDE(0x0013A364) {
          * scene left out (the bottom screen between two steps, the right eye with the 3D slider at 0) had the next
          * step enter the same objects again, the list closed on itself and the game's thread never left it
          * (0x0047C520, from 0x00255458). */
+        uint32_t slot_a, slot_b;
+        nsmb2_scene_slots(ctx, &slot_a, &slot_b);
+        if (sub == 0) {
+            bound_a = slot_a ? mem_read32_in(FASTMEM(ctx), slot_a) : 0u;
+            bound_b = slot_b ? mem_read32_in(FASTMEM(ctx), slot_b) : 0u;
+        } else {
+            if (slot_a && bound_a && !mem_read32_in(FASTMEM(ctx), slot_a)) mem_write32_in(FASTMEM(ctx), slot_a, bound_a);
+            if (slot_b && bound_b && !mem_read32_in(FASTMEM(ctx), slot_b)) mem_write32_in(FASTMEM(ctx), slot_b, bound_b);
+        }
         if (!nsmb2_virtual(ctx, fw, 0x64u)) return;
 
         ctx->r[12] = 53u;
