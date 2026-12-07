@@ -21,6 +21,7 @@
 #elif defined(__ANDROID__)
 #include <media/NdkMediaCodec.h>
 #include <media/NdkMediaFormat.h>
+#include <thread>
 #endif
 
 namespace host {
@@ -140,16 +141,30 @@ struct Aac::Decoder {
   }
 };
 #elif defined(__ANDROID__)
-// Android's AAC decoder (MediaCodec), fed whole ADTS frames, giving 16-bit PCM
+// Android's AAC decoder (MediaCodec), fed whole ADTS frames, giving 16-bit PCM. Each call made on a thread of its
+// own: the game's threads run on stacks of the host's making, which Android's Java side cannot be reached from (the
+// microphone's permission, asked from one, ended the app: 2026-12-07)
 struct Aac::Decoder {
   AMediaCodec* codec = nullptr;
   uint32_t rate = 0, channels = 0;
   int64_t fed = 0;
   ~Decoder() {
-    if (codec) AMediaCodec_stop(codec), AMediaCodec_delete(codec);
+    std::thread([this] {
+      if (codec) AMediaCodec_stop(codec), AMediaCodec_delete(codec);
+    }).join();
+  }
+  bool open(uint32_t sample_rate, uint32_t channel_count) {
+    bool ok = false;
+    std::thread([&] { ok = open_here(sample_rate, channel_count); }).join();
+    return ok;
+  }
+  bool decode(const uint8_t* frame, size_t size, std::vector<int16_t>& pcm) {
+    bool ok = false;
+    std::thread([&] { ok = decode_here(frame, size, pcm); }).join();
+    return ok;
   }
 
-  bool open(uint32_t sample_rate, uint32_t channel_count) {
+  bool open_here(uint32_t sample_rate, uint32_t channel_count) {
     rate = sample_rate, channels = channel_count;
     codec = AMediaCodec_createDecoderByType("audio/mp4a-latm");
     if (!codec) return false;
@@ -169,7 +184,7 @@ struct Aac::Decoder {
     return ok;
   }
 
-  bool decode(const uint8_t* frame, size_t size, std::vector<int16_t>& pcm) {
+  bool decode_here(const uint8_t* frame, size_t size, std::vector<int16_t>& pcm) {
     const ssize_t in = AMediaCodec_dequeueInputBuffer(codec, 100000);
     size_t room = 0;
     uint8_t* buffer = in >= 0 ? AMediaCodec_getInputBuffer(codec, static_cast<size_t>(in), &room) : nullptr;

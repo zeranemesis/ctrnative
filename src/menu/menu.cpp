@@ -1939,7 +1939,14 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
       if (!has_cheats) {
         chip(170, 0xEF8A17, tr(L"Aucun fichier de codes pour ce jeu. Placez-le ici :"));
         const fs::path p = cheats_path(g.title_id, "txt"); // folder and name apart: a path has no space to wrap at
+#if defined(__ANDROID__)
+        // as a file manager shows it (without the storage's own root, which made the line too long to read whole)
+        std::wstring folder = p.parent_path().wstring() + L"/";
+        if (const std::wstring root = L"/storage/emulated/0/"; folder.rfind(root, 0) == 0) folder.erase(0, root.size());
+        text(TOP, 40, 186, folder, {10.5f, kInk, false, true}, 344);
+#else
         text(TOP, 40, 186, p.parent_path().wstring() + L"\\", {10.5f, kInk, false, true}, 344);
+#endif
         text(TOP, 40, 200, p.filename().wstring(), {10.5f, kInk, true, true}, 344);
         text(TOP, 40, 217, tr(L"Format Luma3DS : [Nom du code] puis des lignes XXXXXXXX YYYYYYYY"), {10, kMuted}, 344);
       } else {

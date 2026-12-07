@@ -112,31 +112,39 @@ namespace host::pc_mic {
 namespace {
 constexpr int kRate = 32000;
 std::mutex mu;
-SDL_AudioStream* stream = nullptr; // the device's recording, handed out at the rate the game last asked
+std::atomic<SDL_AudioStream*> opened{nullptr}; // the device's recording, handed out at the rate the game last asked
 double out_rate = 0;
+bool wanted = false;
+std::thread opener;
 } // namespace
 
 // Android: the device's microphone through SDL, which asks the player's permission the first time (RECORD_AUDIO in
-// the manifest); refused or none: silence
+// the manifest); refused or none: silence. Opened and closed on a thread of its own: SDL asks through Java, and a
+// game's thread (run on a stack of the host's making) cannot be attached to it (the app was ended: 2026-12-07)
 void run(bool on) {
   std::lock_guard lock(mu);
-  if (on == (stream != nullptr)) return;
-  if (!on) {
-    SDL_DestroyAudioStream(stream);
-    stream = nullptr;
-    return;
-  }
-  const SDL_AudioSpec spec{SDL_AUDIO_S16, 1, kRate};
-  if (SDL_InitSubSystem(SDL_INIT_AUDIO)) stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_RECORDING, &spec, nullptr, nullptr);
-  out_rate = kRate;
-  if (stream) SDL_ResumeAudioStreamDevice(stream);
-  std::printf("[mic] %s%c", stream ? "the device's microphone on" : "no microphone (or not allowed): silence", 10);
+  if (on == wanted) return;
+  wanted = on;
+  if (opener.joinable()) opener.join();
+  opener = std::thread([on] {
+    if (!on) {
+      SDL_DestroyAudioStream(opened.exchange(nullptr));
+      return;
+    }
+    const SDL_AudioSpec spec{SDL_AUDIO_S16, 1, kRate};
+    SDL_AudioStream* made = SDL_InitSubSystem(SDL_INIT_AUDIO) ? SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_RECORDING, &spec, nullptr, nullptr) : nullptr;
+    if (made) SDL_ResumeAudioStreamDevice(made);
+    std::printf("[mic] %s%c", made ? "the device's microphone on" : "no microphone (or not allowed): silence", 10);
+    opened = made;
+  });
+  if (on) out_rate = kRate;
+  else opener.join(); // off: closed before the game goes on (take reads it under this lock)
 }
 
 void take(int16_t* out, uint32_t count, double rate) {
   std::lock_guard lock(mu);
   int got = 0;
-  if (stream) {
+  if (SDL_AudioStream* stream = opened.load()) {
     if (rate != out_rate && rate >= 1000) { // SDL resamples to the game's rate
       const SDL_AudioSpec to{SDL_AUDIO_S16, 1, static_cast<int>(rate)};
       SDL_SetAudioStreamFormat(stream, nullptr, &to);
