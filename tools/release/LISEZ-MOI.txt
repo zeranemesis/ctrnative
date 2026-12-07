@@ -6,9 +6,10 @@ Il faut, une seule fois :
   - LLVM (clang), dans C:\Program Files\LLVM : https://github.com/llvm/llvm-project/releases
 
 Puis :
-  1. Posez vos ROM déchiffrées (.3ds ou .cci) dans le dossier « jeux », à côté de ce fichier.
-     Seulement des copies de cartouches que vous possédez : rien d'un jeu n'est fourni ici.
-  2. Lancez ctrnative_menu.exe.
+  1. Lancez ctrnative_menu.exe. Au premier lancement, il demande le dossier de vos ROM déchiffrées (.3ds ou .cci),
+     ou garde le dossier « jeux » à côté de ce fichier. Seulement des copies de cartouches que vous possédez : rien
+     d'un jeu n'est fourni ici. Le dossier se change ensuite dans les réglages (bouton « Dossier ROM », L / F3).
+  2. Choisissez un jeu.
      Chaque jeu se prépare tout seul en arrière-plan, une fois pour toutes : traduction du code, compilation,
      puis shaders (quelques minutes par jeu). Un jeu lancé avant la fin montre une barre de chargement et
      démarre tout seul après.
@@ -23,7 +24,8 @@ d'abord, chacun avec son image et sa description : A en installe un (archive vé
 exécutable), puis l'active ou le désactive.
 Ils sont rangés dans %LOCALAPPDATA%\ctrnative\mods\<id du jeu>\, appliqués dans l'ordre de leurs noms.
 
-Autres dossiers : réglage « roms » de %LOCALAPPDATA%\ctrnative\menu.json (dossiers séparés par « ; »).
+Plusieurs dossiers : réglage « roms » de %LOCALAPPDATA%\ctrnative\menu.json (dossiers séparés par « ; »).
 Les jeux construits et les sauvegardes sont dans %LOCALAPPDATA%\ctrnative.
-Mises à jour : automatiques (maj.ps1, journal maj.log), appliquées une fois le menu fermé.
+Mises à jour : quand une nouvelle version sort, le menu montre ses nouveautés dans votre langue et ne l'installe
+que si vous choisissez « Installer » (le menu se ferme puis se rouvre tout seul). Journal : maj.log.
 Source : https://github.com/zeranemesis/ctrnative

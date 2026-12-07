@@ -6,9 +6,10 @@ Needed, once:
   - LLVM (clang), in C:\Program Files\LLVM: https://github.com/llvm/llvm-project/releases
 
 Then:
-  1. Put your decrypted ROMs (.3ds or .cci) in the "jeux" folder, beside this file.
-     Only copies of cartridges you own: nothing from any game is provided here.
-  2. Run ctrnative_menu.exe.
+  1. Run ctrnative_menu.exe. On the first launch it asks for the folder holding your decrypted ROMs (.3ds or .cci),
+     or keeps the "jeux" folder beside this file. Only copies of cartridges you own: nothing from any game is
+     provided here. The folder can be changed later in the settings ("ROM folder" button, L / F3).
+  2. Choose a game.
      Each game prepares itself in the background, once and for all: code translation, compilation, then shaders
      (a few minutes per game). A game launched before the end shows a loading bar and starts by itself afterwards.
 
@@ -28,7 +29,8 @@ No Visual Studio needed either: without it, games are compiled against Windows' 
 A game that stops: its whole output is in %LOCALAPPDATA%\ctrnative\logs\<game id>.log. Please attach that file to a
 bug report (https://github.com/zeranemesis/ctrnative/issues), with the game's name and region.
 
-Other folders: "roms" setting of %LOCALAPPDATA%\ctrnative\menu.json (folders separated by ";").
+Several folders: "roms" setting of %LOCALAPPDATA%\ctrnative\menu.json (folders separated by ";").
 Built games and saves are in %LOCALAPPDATA%\ctrnative.
-Updates: automatic (maj.ps1, log maj.log), applied once the menu is closed.
+Updates: when a newer release is out, the menu shows what's new in your language and installs it only if you
+choose "Install" (the menu closes, then opens again by itself). Log: maj.log.
 Source: https://github.com/zeranemesis/ctrnative

@@ -41,7 +41,8 @@ else ()
 endif ()
 target_include_directories(ctrnative PRIVATE "${RECOMP_DIR}" "${PICANATIVE_DIR}/include")
 # CTRN_VERSION: the release's tag (v2026.12.06), given only for a published build (tools/release): it then updates
-# itself from GitHub's releases (tools/release/maj.ps1 on PC, Maj.java on Android). Empty: never
+# itself from GitHub's releases (on PC the menu offers them: src/menu, tools/release/maj.ps1; Maj.java on Android).
+# Empty: never
 set(CTRN_VERSION "" CACHE STRING "the release's tag, for a published build that updates itself")
 if (CTRN_VERSION)
   target_compile_definitions(ctrnative PRIVATE CTRN_VERSION="${CTRN_VERSION}")
