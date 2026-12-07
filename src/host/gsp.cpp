@@ -186,6 +186,11 @@ struct TimedEngine {
 };
 } // namespace
 
+// CTRN_GPU_THREAD_LOG: a request's way, in ns. trip_[0] asked to started, [1] ended (worker idle) to its interrupts
+// given, [2] interrupts given to the next request asked (the game's own time between two)
+static std::atomic<int64_t> trip_[3], trip_asked_, trip_idle_, trip_given_;
+static int64_t trip_now() { return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
 void Gsp::post(Interrupt id) {
   if (quiet_) return;
   if (std::this_thread::get_id() != worker_.get_id()) return interrupt(id);
@@ -203,6 +208,7 @@ void Gsp::deliver() {
     has_ended_.store(false, std::memory_order_relaxed);
     ended.swap(ended_);
   }
+  if (const int64_t idle = trip_idle_.exchange(0)) trip_[1] += trip_now() - idle, trip_given_ = trip_now();
   for (Interrupt id : ended) interrupt(id);
 }
 
@@ -256,7 +262,17 @@ void Gsp::work() {
     {
       // the next request follows the last one's interrupt within a fraction of a millisecond: looked for a while
       // before sleeping (a sleeping thread's wake cost more than the wait)
-      for (const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(300);
+      // CTRN_GPU_WORKER_LOOK_US=n: looked for n microseconds. 2500 on Android: a game's requests of one image come
+      // 1 to 2 ms apart, and the worker, asleep at each, started 0.1 to 0.3 ms late seven times a step. Measured on
+      // the AYN Thor, Mario Kart 7's title races, 60 s each: a step's work 12.1, 12.5 and 13.1 ms with 300 for 11.6 and
+      // 10.9 with 2500, the images given up 5.3 to 5.9 % of the steps for 2.7 to 3.0; this thread 41 % of a core for 75.
+#if defined(__ANDROID__)
+      constexpr int usual_look_us = 2500;
+#else
+      constexpr int usual_look_us = 300;
+#endif
+      static const int look_us = std::getenv("CTRN_GPU_WORKER_LOOK_US") ? std::atoi(std::getenv("CTRN_GPU_WORKER_LOOK_US")) : usual_look_us;
+      for (const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(look_us);
            pending_.load(std::memory_order_relaxed) == 0 && std::chrono::steady_clock::now() < until;)
         std::this_thread::yield();
       std::unique_lock<std::mutex> hold(jobs_mutex_);
@@ -267,6 +283,7 @@ void Gsp::work() {
       --pending_;
       working_ = true;
     }
+    if (const int64_t asked = trip_asked_.exchange(0)) trip_[0] += trip_now() - asked;
     // CTRN_GPU_THREAD_LOG=1: every 480 command lists, the worker's time a list (with its fills and transfers) and
     // the share of the time it was at work (near 100 %: it is what holds the game back)
     static const bool log = std::getenv("CTRN_GPU_THREAD_LOG") != nullptr;
@@ -300,6 +317,8 @@ void Gsp::work() {
         const double wall = std::chrono::duration<double>(ended - since).count();
         std::fprintf(stderr, "[gsp-worker] %.2f ms a list (of it %.2f waiting for the engine's lock), at work %.0f %% of the time, %.1f lists a second%c",
                      1000 * busy / lists, 1000 * waited / lists, 100 * busy / wall, lists / wall, 10);
+        std::fprintf(stderr, "[gsp-worker] ms a list: asked to started %.3f, ended to interrupts given %.3f, given to the next asked %.3f%c",
+                     trip_[0].exchange(0) / 1e6 / lists, trip_[1].exchange(0) / 1e6 / lists, trip_[2].exchange(0) / 1e6 / lists, 10);
         busy = 0, waited = 0, lists = 0, since = ended;
       }
     }
@@ -310,6 +329,7 @@ void Gsp::work() {
       idle = jobs_.empty();
     }
     if (idle) {
+      trip_idle_ = trip_now();
       jobs_idle_.notify_all();
       // its interrupts go out at the kernel's next pass (on_pass), which wake() asks for. Trying for the kernel's lock
       // from here did not do: measured on the Thor, this thread spent 84 % of its time trying, the game waiting
@@ -496,6 +516,8 @@ void Gsp::run_ring() {
         std::lock_guard<std::mutex> hold(jobs_mutex_);
         jobs_.push_back(job), ++pending_;
       }
+      if (!trip_asked_.load()) trip_asked_ = trip_now();
+      if (const int64_t given = trip_given_.exchange(0)) trip_[2] += trip_now() - given;
       jobs_wake_.notify_one();
     }
   }

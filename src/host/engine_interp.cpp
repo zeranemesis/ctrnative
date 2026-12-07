@@ -842,7 +842,9 @@ uint64_t EngineInterp::subframe_pace(bool& skip_to_last, bool by_first_refresh) 
   // Adaptive time-budget guard: reserve enough time for the final sub-frame (is_last, alpha=1.0)
   // so game physics & audio ALWAYS stay locked at exact 30.0 Hz even in heavy 3D levels!
   const double elapsed_s = std::chrono::duration<double>(now - tick_time_).count();
-  const double max_reserve = std::min(0.014, tick_period_s_ * 0.45);
+  // CTRN_ENGINE_RESERVE_MS=n: n ms kept back for the step's last image at most, instead of 0.45 of the step
+  static const double reserve_ms = std::getenv("CTRN_ENGINE_RESERVE_MS") ? std::atof(std::getenv("CTRN_ENGINE_RESERVE_MS")) : 0.0;
+  const double max_reserve = reserve_ms > 0 ? reserve_ms / 1000 : std::min(0.014, tick_period_s_ * 0.45);
   const double reserve_s = std::clamp(ema_sub_s_ * 1.25 + 0.0012, 0.0020, max_reserve);
   // the images left, at the usual time each, would end the step over 2.5 ms late (the refresh waits 3 for a step
   // just ending): the ones between are given up now. Waiting to see cost the whole step: measured on the AYN
