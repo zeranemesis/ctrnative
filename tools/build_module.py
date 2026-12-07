@@ -2,10 +2,22 @@
 usage: python tools/build_module.py <recomp dir> <module.dll|.so> [--compiler clang] [--jobs n]
 Objects are kept next to the module and rebuilt only when their C file, the headers holding code it includes or the
 flags change."""
-import argparse, concurrent.futures, hashlib, json, os, re, subprocess, sys
+import argparse, concurrent.futures, hashlib, json, os, re, shutil, subprocess, sys
 from pathlib import Path
 
 FLAGS = ["-O2", "-ffp-contract=off", "-fno-math-errno", "-w"]  # the game's float results, bit for bit
+LIBC = Path(__file__).resolve().parent / "libc"
+
+
+def standalone(compiler):
+    """True on a Windows PC with LLVM but without Visual Studio's C library (its headers, link.exe, its runtime): the
+    module is then built against tools/libc and linked by lld to Windows' own ucrtbase.dll (issue #4: the release
+    asks for LLVM alone). CTRN_LIBC=standalone forces it, to try it on a PC that has Visual Studio"""
+    if os.environ.get("CTRN_LIBC") == "standalone":
+        return True
+    test = subprocess.run([compiler, "-fsyntax-only", "-x", "c", "-"], input=b"#include <string.h>\n#include <math.h>\n",
+                          capture_output=True)
+    return test.returncode != 0
 
 
 def digest(path, include, seen=None):
@@ -40,6 +52,10 @@ def main():
     objects = module.parent / (module.stem + "-objects")
     objects.mkdir(parents=True, exist_ok=True)
     flags = FLAGS + (["-fPIC"] if module.suffix == ".so" else []) + args.flags.split()  # -fPIC: a shared library on Linux and Android
+    alone = module.suffix == ".dll" and standalone(args.compiler)
+    if alone:
+        print("Visual Studio's C library not found: the game is built with tools/libc and Windows' ucrtbase.dll", flush=True)
+        flags += ["-nostdlibinc", "-isystem", str(LIBC)]
     key = hashlib.sha256(json.dumps([args.compiler, flags, hashlib.sha256((recomp / "recomp.h").read_bytes()).hexdigest()]).encode()).hexdigest()
     cache_path = objects / "cache.json"
     cache = json.loads(cache_path.read_text()) if cache_path.exists() else {}
@@ -73,12 +89,21 @@ def main():
             except subprocess.CalledProcessError as error:
                 failed.append(Path(error.cmd[-3]).name)
     cache_path.write_text(json.dumps({"key": key, "files": files}, indent=1))  # what compiled is kept
-    if failed:
-        sys.exit("failed (see the .log next to each object): " + " ".join(failed))
+    if failed:  # the first one's errors shown: a report then says why (often the same for every file)
+        print((objects / (Path(failed[0]).stem + ".log")).read_text(encoding="utf-8", errors="replace")[:3000], flush=True)
+        sys.exit(f"{len(failed)} files failed to compile (see the .log next to each object in {objects}): "
+                 + " ".join(sorted(failed)[:10]) + (" ..." if len(failed) > 10 else ""))
     rsp = objects / "objects.rsp"
     rsp.write_text("\n".join('"' + (objects / (s.stem + ".o")).as_posix() + '"' for s in sources))
     temporary = module.with_name("pending-" + module.name)
-    subprocess.run([args.compiler, *flags, "-shared", "-o", str(temporary), "@" + str(rsp)], check=True)
+    link = []
+    if alone:  # lld (LLVM's), no C runtime: tools/libc/crt.c and an import library of ucrtbase.dll made by llvm-dlltool
+        tools = Path(shutil.which(args.compiler) or args.compiler).parent
+        subprocess.run([args.compiler, *flags, "-c", str(LIBC / "crt.c"), "-o", str(objects / "crt.o")], check=True)
+        subprocess.run([str(tools / "llvm-dlltool"), "-m", "i386:x86-64", "-d", str(LIBC / "ucrtbase.def"),
+                        "-l", str(objects / "ucrtbase.lib")], check=True)
+        link = ["-fuse-ld=lld", "-nostdlib", "-Wl,/noentry", str(objects / "crt.o"), str(objects / "ucrtbase.lib")]
+    subprocess.run([args.compiler, *flags, "-shared", "-o", str(temporary), "@" + str(rsp), *link], check=True)
     os.replace(temporary, module)  # a module in use stays whole: the new one only lands complete
     print("built", module)
 

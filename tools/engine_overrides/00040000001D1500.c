@@ -1,17 +1,4 @@
 #include "overrides.h"
-#include <stdlib.h>
-
-/* The bottom screen drawn at every image (zero judder: its maps, menus and scrolling backgrounds moved 30 times a
- * second); CTRN_BAS_PAR_PAS=1, and on Android, at the step's last image only, as before (the GPU's cost) */
-static int ctrn_bottom_every(void) {
-    static int every = -1;
-#if defined(__ANDROID__)
-    if (every < 0) every = getenv("CTRN_BAS_PAR_PAS") ? atoi(getenv("CTRN_BAS_PAR_PAS")) == 0 : 0;
-#else
-    if (every < 0) every = !(getenv("CTRN_BAS_PAR_PAS") && atoi(getenv("CTRN_BAS_PAR_PAS")) != 0);
-#endif
-    return every;
-}
 
 /*
  * Mario & Luigi: Superstar Saga + Bowser's Minions (EUR, 00040000001B9000) - engine mode: the step's list replayed
@@ -253,9 +240,8 @@ static int mlss_image(Context *ctx, uint32_t self, uint32_t stereo, uint32_t is_
         if (!mlss_screen_end(ctx, self, list, 0x410u, index)) return 0;
     }
     if (!mlss_virtual(ctx, self, 0x30u, list, 0u)) return 0;
-    /* the bottom screen: at every image, its matrices placed like the top's (ctrn_bottom_every); else at the step's last
-     * image only (native 75: the host shows the last one made) */
-    if (is_last || ctrn_bottom_every()) {
+    /* the bottom screen, at the step's last image only (native 75: the host shows the last one made) */
+    if (is_last) {
         if (!mlss_screen_begin(ctx, self, list, 0x401u, mem_read8(ctx, self + 0x40u))) return 0;
         if (!mlss_virtual(ctx, self, 0x34u, list, 0u)) return 0;
         if (!mlss_screen_end(ctx, self, list, 0x401u, index)) return 0;
@@ -406,10 +392,7 @@ RECOMP_OVERRIDE(0x0013DC00) {
  * the override draws, the host writes it where the matrix read from that address is at the image's time */
 RECOMP_OVERRIDE(0x0026C160) {
     if (g_mlss_draw) {
-        /* the bottom screen's nodes send their matrix from a copy on the stack (0x002F90BC: this+0x20 copied; the
-         * sprites' loop at 0x0032E6xx: the object in r4): followed under the object's name, which the copy lacks */
-        const uint32_t lr = ctx->r[14];
-        const uint32_t key = lr == 0x002F912Cu ? ctx->r[5] + 0x20u : lr == 0x0032E8D4u ? ctx->r[4] : 0u;
+        const uint32_t key = 0u;
         ctx->r[3] = key;
         ctx->r[12] = key ? 77u : 71u;
         SVC(0x0026C160u, 0xF0u);
@@ -511,7 +494,6 @@ RECOMP_OVERRIDE(0x0028780C) {
         ctx->r[12] = 75u;
         SVC(0x0028780Cu, 0xF0u);
     }
-    if (ctrn_bottom_every()) bot_from = bot_to = 0u; /* the host still shows the last bottom made: this image's */
 
     ctx->r[0] = 3u; /* a replayed list, one image per refresh of the display */
     ctx->r[12] = 51u;

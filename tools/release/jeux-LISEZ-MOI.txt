@@ -1,2 +1,5 @@
 Posez ici vos ROM Nintendo 3DS déchiffrées (.3ds ou .cci), copies de vos propres cartouches.
 Le menu (ctrnative_menu.exe) les voit en quelques secondes et les prépare tout seul.
+
+Put your decrypted Nintendo 3DS ROMs (.3ds or .cci) here, copies of your own cartridges.
+The menu (ctrnative_menu.exe) sees them within seconds and prepares them by itself.

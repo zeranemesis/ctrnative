@@ -8,6 +8,7 @@ Writes <user folder>/mii.bin (the 0x5C bytes of a Mii, as 3dbrew lays them out),
 Not read from a QR code: those are encrypted with a key of the console's."""
 import struct, sys
 from pathlib import Path
+from tr import tr  # the words in the player's language (CTRN_LANG)
 
 SIZE = 0x5C
 
@@ -59,7 +60,7 @@ def set_field(m, field, value):
     _, at, size, bit, bits, values = field
     count = values if isinstance(values, int) else len(values)
     if not 0 <= value < count:
-        raise ValueError(f"{field[0]}: {value} hors de 0..{count - 1}")
+        raise ValueError(tr("{field}: {value} hors de 0..{top}", field=tr(field[0]), value=value, top=count - 1))
     mask = ((1 << bits) - 1) << bit
     word = struct.unpack_from(FORMATS[size], m, at)[0]
     struct.pack_into(FORMATS[size], m, at, word & ~mask | value << bit)
@@ -71,11 +72,11 @@ def imported(data):
             m = data[8 + i * SIZE:8 + (i + 1) * SIZE]
             if len(m) == SIZE and m[0] == 3 and any(m[0x1A:0x2E]):
                 return bytearray(m)
-        raise ValueError("ce CFL_DB.dat ne contient aucun Mii")
+        raise ValueError(tr("ce CFL_DB.dat ne contient aucun Mii"))
     if len(data) not in (SIZE, 0x60):
-        raise ValueError(f"{len(data)} octets : un fichier de Mii en fait 92 ou 96")
+        raise ValueError(tr("{size} octets : un fichier de Mii en fait 92 ou 96", size=len(data)))
     if data[0] != 3:
-        raise ValueError("ce n'est pas un Mii de 3DS (version %d)" % data[0])
+        raise ValueError(tr("ce n'est pas un Mii de 3DS (version {version})", version=data[0]))
     return bytearray(data[:SIZE])
 
 def save(folder, m):
@@ -89,12 +90,12 @@ def ask(folder):
     m = generic()
     set_name(m, "")
     root = tk.Tk()
-    root.title("Votre Mii")
-    ttk.Label(root, text="Créez le Mii du propriétaire de la console, comme au premier allumage d'une 3DS.\n"
-                         "Sans aperçu 3D ; il se modifie plus tard en relançant tools\\mii_setup.py.",
+    root.title(tr("Votre Mii"))
+    ttk.Label(root, text=tr("Créez le Mii du propriétaire de la console, comme au premier allumage d'une 3DS.\n"
+                            "Sans aperçu 3D ; il se modifie plus tard en relançant tools\\mii_setup.py."),
               justify="left").grid(row=0, column=0, columnspan=4, padx=12, pady=(12, 6), sticky="w")
     name = tk.StringVar()
-    ttk.Label(root, text="Nom (10 caractères)").grid(row=1, column=0, padx=12, sticky="w")
+    ttk.Label(root, text=tr("Nom (10 caractères)")).grid(row=1, column=0, padx=12, sticky="w")
     entry = ttk.Entry(root, textvariable=name, width=16)
     entry.grid(row=1, column=1, sticky="w")
     entry.focus()
@@ -105,46 +106,46 @@ def ask(folder):
         for field, variable in widgets:
             values = field[5]
             value = get_field(m, field)
-            variable.set(value if isinstance(values, int) else values[min(value, len(values) - 1)])
+            variable.set(value if isinstance(values, int) else tr(values[min(value, len(values) - 1)]))
 
     for i, field in enumerate(FIELDS):
         row, column = 2 + i // 2, i % 2 * 2
-        ttk.Label(root, text=field[0]).grid(row=row, column=column, padx=12, pady=2, sticky="w")
+        ttk.Label(root, text=tr(field[0])).grid(row=row, column=column, padx=12, pady=2, sticky="w")
         values = field[5]
         if isinstance(values, int):
             variable = tk.IntVar()
             widget = ttk.Spinbox(root, from_=0, to=values - 1, textvariable=variable, width=6)
         else:
             variable = tk.StringVar()
-            widget = ttk.Combobox(root, values=values, textvariable=variable, state="readonly", width=12)
+            widget = ttk.Combobox(root, values=[tr(v) for v in values], textvariable=variable, state="readonly", width=12)
         widget.grid(row=row, column=column + 1, padx=(0, 12), sticky="w")
         widgets.append((field, variable))
     show()
 
     def bring():
         nonlocal m
-        path = filedialog.askopenfilename(title="Un Mii de votre 3DS", filetypes=[("Mii ou CFL_DB.dat", "*.*")])
+        path = filedialog.askopenfilename(title=tr("Un Mii de votre 3DS"), filetypes=[(tr("Mii ou CFL_DB.dat"), "*.*")])
         if not path:
             return
         try:
             m = imported(Path(path).read_bytes())
         except (OSError, ValueError) as error:
-            messagebox.showerror("Import impossible", str(error))
+            messagebox.showerror(tr("Import impossible"), str(error))
             return
         show()
 
     def done():
         if not name.get().strip():
-            messagebox.showerror("Nom manquant", "Donnez un nom à votre Mii.")
+            messagebox.showerror(tr("Nom manquant"), tr("Donnez un nom à votre Mii."))
             return
         try:
             for field, variable in widgets:
                 values = field[5]
-                value = int(variable.get()) if isinstance(values, int) else values.index(variable.get())
+                value = int(variable.get()) if isinstance(values, int) else [tr(v) for v in values].index(variable.get())
                 if value != get_field(m, field):  # one left as it came is kept, even past what the editor offers
                     set_field(m, field, value)
         except (ValueError, tk.TclError) as error:
-            messagebox.showerror("Valeur refusée", str(error))
+            messagebox.showerror(tr("Valeur refusée"), str(error))
             return
         set_name(m, name.get().strip())
         save(folder, m)
@@ -157,9 +158,9 @@ def ask(folder):
 
     buttons = ttk.Frame(root)
     buttons.grid(row=3 + len(FIELDS) // 2, column=0, columnspan=4, pady=12)
-    ttk.Button(buttons, text="Importer de ma 3DS…", command=bring).pack(side="left", padx=6)
-    ttk.Button(buttons, text="Valider", command=done).pack(side="left", padx=6)
-    ttk.Button(buttons, text="Passer (Mii générique)", command=skip).pack(side="left", padx=6)
+    ttk.Button(buttons, text=tr("Importer de ma 3DS…"), command=bring).pack(side="left", padx=6)
+    ttk.Button(buttons, text=tr("Valider"), command=done).pack(side="left", padx=6)
+    ttk.Button(buttons, text=tr("Passer (Mii générique)"), command=skip).pack(side="left", padx=6)
     root.protocol("WM_DELETE_WINDOW", root.destroy)  # closed: asked again next time
     if "--test" in sys.argv:
         root.after(300, root.destroy)

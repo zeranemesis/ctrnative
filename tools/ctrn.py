@@ -14,6 +14,7 @@ from pathlib import Path
 
 import cheats  # cheats that patch the code (tools/cheats.py)
 import romfs  # a mod's RomFS (tools/romfs.py)
+import ccnt  # a mod's CCNTpatch.xml (tools/ccnt.py)
 
 HERE = Path(__file__).resolve().parent
 
@@ -71,6 +72,9 @@ def read_code(rom):
 def decompress(data):
     """the ExeFS code's backwards LZ (as the host's rom.cpp): the footer gives where it starts and ends"""
     bounds, extra = struct.unpack_from("<II", data, len(data) - 8)
+    if extra > 1 << 26 or bounds >> 24 > len(data) or bounds & 0xFFFFFF > len(data):  # its footer reads as noise
+        sys.exit("the ExeFS code is still encrypted (a dump decrypted only in part: its header and icon, not its code, "
+                 "which uses the NCCH's second key): decrypt the ROM again")
     out = bytearray(data) + bytearray(extra)
     source, stop, target = len(data) - (bounds >> 24), len(data) - (bounds & 0xFFFFFF), len(out)
     while source > stop:
@@ -958,6 +962,7 @@ ENGINE_PROFILES = {
     0x0004000000185A00: ("rumble_world_144hz.c", 30),  # Pokemon Rumble World (EUR)
     0x0004000000137800: ("pdz_144hz.c",       30),  # Puzzle & Dragons Z + Super Mario Bros. Edition (EUR)
     0x00040000000D0900: ("art_academy_144hz.c", 60),  # Pokemon Art Academy (EUR)
+    0x0004000000167800: ("ykw1_144hz.c",      30),  # Yo-kai Watch (EUR)
 }
 
 
@@ -995,6 +1000,11 @@ def warm_progress(hosts):
         t.start()
     for t in threads:
         t.join()
+
+
+def code_ips(mod):
+    """a mod's code patch: code.ips at its top (Luma3DS), or in exefs/ (Citra); None"""
+    return next((p for p in (mod / "code.ips", mod / "exefs" / "code.ips") if p.is_file()), None)
 
 
 def default_cache():
@@ -1038,23 +1048,35 @@ def main():
     args = parser.parse_args()
     rom = args.rom.resolve()
     title_id, digest = game_identity(rom)
-    # a mod, as Luma3DS has them: <mods>/luma/titles/<id>/ (or <mods>/<id>/), its romfs folder and its code.ips;
-    # <mods> is CTRN_MODS_DIR or %LOCALAPPDATA%/ctrnative/mods; CTRN_NO_MODS=1 plays the game as it is
-    mod_dir, mod_digest = None, ""
+    # mods, as Luma3DS has them: <mods>/luma/titles/<id>/ (or <mods>/<id>/), its romfs folder and its code.ips
+    # (or exefs/code.ips, as Citra has it); or several, each a folder of <mods>/<id>/ (tools/mods.py installs them
+    # from GameBanana), applied in their names' order, a later one's files over an earlier one's, those holding a
+    # « desactive » file left out. <mods> is CTRN_MODS_DIR or %LOCALAPPDATA%/ctrnative/mods; CTRN_NO_MODS=1 plays
+    # the game as it is
+    is_mod = lambda d: (d / "romfs").is_dir() or code_ips(d) is not None
+    mod_dirs, mod_digest = [], ""
     if not os.environ.get("CTRN_NO_MODS"):
         mods_root = Path(os.environ.get("CTRN_MODS_DIR") or default_cache() / "mods")
         for candidate in (mods_root / "luma" / "titles" / f"{title_id:016X}", mods_root / f"{title_id:016X}"):
-            if (candidate / "romfs").is_dir() or (candidate / "code.ips").is_file():
-                mod_dir = candidate
+            if is_mod(candidate):
+                mod_dirs = [candidate]
+            elif candidate.is_dir():
+                mod_dirs = [d for d in sorted(candidate.iterdir())
+                            if d.is_dir() and is_mod(d) and not (d / "desactive").exists()]
+            if mod_dirs:
                 break
-    if mod_dir:
+    if mod_dirs:
         h = hashlib.sha256()
-        for p in sorted(mod_dir.rglob("*")):
-            if p.is_file():
-                h.update(str(p.relative_to(mod_dir)).encode() + b"\0" + str(p.stat().st_size).encode() + b"\0" +
-                         str(p.stat().st_mtime_ns).encode())
+        for mod in mod_dirs:
+            h.update(mod.name.encode() + b"\0")
+            for p in sorted(mod.rglob("*")):
+                if p.is_file():
+                    h.update(str(p.relative_to(mod)).encode() + b"\0" + str(p.stat().st_size).encode() + b"\0" +
+                             str(p.stat().st_mtime_ns).encode())
         mod_digest = h.hexdigest()[:8]
-        print(f"[ctrn] mod {mod_dir} ({mod_digest})", flush=True)
+        print(f"[ctrn] mods: {', '.join(d.name for d in mod_dirs)} ({mod_digest})", flush=True)
+    ips_files = [p for p in map(code_ips, mod_dirs) if p]
+    romfs_dirs = [d / "romfs" for d in mod_dirs if (d / "romfs").is_dir()]
     # the cheats on (the codes named in <cheats>/<title ID>.on, or CTRN_CHEATS_ON): what they write into the code
     # without a condition is patched in before translation (the code runs translated: written as the game runs,
     # it would change nothing); their writes to data the host makes each frame
@@ -1082,8 +1104,8 @@ def main():
             cheat_digest = hashlib.sha256(repr(cheat_writes).encode()).hexdigest()[:8]
             print(f"[ctrn] cheats patch the code in {len(cheat_writes)} places ({cheat_digest})", flush=True)
     # a mod that changes code (code.ips, modules) has a cache of its own; one of data files shares the game's
-    code_mod = bool(mod_dir) and ((mod_dir / "code.ips").is_file() or any(
-        p.suffix.lower() in (".cro", ".crs", ".crr") for p in (mod_dir / "romfs").rglob("*")))
+    has_modules = lambda d: any(p.suffix.lower() in (".cro", ".crs", ".crr") for p in d.rglob("*"))
+    code_mod = bool(ips_files) or any(map(has_modules, romfs_dirs))
     game = args.cache / "games" / (f"{title_id:016X}-{digest[:12]}" + (f"-mod{mod_digest}" if code_mod else "") +
                                    (f"-asm{cheat_digest}" if cheat_writes else ""))
     module = game / ("module.dll" if os.name == "nt" else "module.so")
@@ -1109,8 +1131,9 @@ def main():
         mod_args = []
         if (code_mod or cheat_writes) and (game / "mod-code.bin").is_file():
             mod_args += ["--code", str(game / "mod-code.bin")]
-        if code_mod and (mod_dir / "romfs").is_dir():
-            mod_args += ["--romfs-dir", str(mod_dir / "romfs")]
+        # shortcut: the modules of one mod only (the last that has some); several mods changing modules, merged later
+        if code_mod and (modules_mod := next((d for d in reversed(romfs_dirs) if has_modules(d)), None)):
+            mod_args += ["--romfs-dir", str(modules_mod)]
         generate = [recomp, "generate", str(rom), str(game / "recomp"), "--hints", str(hints), *overrides, *modules,
                     *mod_args]
         subprocess.run(generate, check=True)
@@ -1144,19 +1167,34 @@ def main():
     game.mkdir(parents=True, exist_ok=True)
     # the mod's code: its IPS patch over the game's (decompressed, as Luma patches it); its RomFS: the game's with
     # the mod's files in place, built once into the cache
-    if mod_dir and (mod_dir / "code.ips").is_file():
-        code = romfs.apply_ips(code, (mod_dir / "code.ips").read_bytes())
+    for ips in ips_files:
+        code = romfs.apply_ips(code, ips.read_bytes())
     if cheat_writes:
         code = cheats.patch(code, text_start, cheat_writes)
-    if (mod_dir and (mod_dir / "code.ips").is_file()) or cheat_writes:
+    if ips_files or cheat_writes:
         (game / "mod-code.bin").write_bytes(code)
     mod_romfs = game / f"romfs-{mod_digest}.bin"
-    if mod_dir and (mod_dir / "romfs").is_dir() and not mod_romfs.is_file():
+    if romfs_dirs and not mod_romfs.is_file():
         start = time.monotonic()
         at, _ = romfs.level3(rom)
         tree = romfs.read_tree(str(rom), at)
-        count = romfs.overlay(tree, str(mod_dir / "romfs"))
+        count = sum(romfs.overlay(tree, str(d)) for d in romfs_dirs)
+        # a mod's SystemData/CCNTpatch.xml: its rows put into the table of the classes making a level's objects, which
+        # its Windows patcher would do by hand (Super Mario 3D Land's new map parts)
+        system, table = tree.dirs.get("SystemData"), game / f"ccnt-{mod_digest}.szs"
+        for d in romfs_dirs:
+            xml = d / "SystemData" / "CCNTpatch.xml"
+            if system and xml.is_file() and "CreatorClassNameTable.szs" in system.files:
+                path, offset, size = system.files["CreatorClassNameTable.szs"]
+                with open(path, "rb") as f:
+                    f.seek(offset)
+                    szs, added = ccnt.patch(f.read(size), xml.read_bytes(), unpacked)
+                table.write_bytes(szs)
+                system.files["CreatorClassNameTable.szs"] = (str(table), 0, len(szs))
+                system.files.pop("CCNTpatch.xml", None)
+                print(f"[ctrn] {d.parent.name}: {added} rows added to CreatorClassNameTable", flush=True)
         romfs.write(tree, str(mod_romfs))
+        table.unlink(missing_ok=True)
         print(f"[ctrn] the mod's RomFS: {count} files over the game's, built in {time.monotonic() - start:.0f} s",
               flush=True)
     hints.touch()  # 3dsrecomp refuses a missing --hints file, and a game may have none
@@ -1316,7 +1354,7 @@ def main():
         env["CTRN_CHEATS"] = str(cheats_file)
         if "CTRN_CHEATS_ON" not in env and cheats_on:
             env["CTRN_CHEATS_ON"] = ";".join(cheats_on)
-    if mod_dir and mod_romfs.is_file():
+    if romfs_dirs and mod_romfs.is_file():
         env["CTRN_ROMFS"] = str(mod_romfs)  # the host serves it in place of the ROM's
     # a run that reaches code 3dsrecomp did not find (a call through a computed address) stops there:
     # that address becomes a hint, the module is rebuilt (only what changed) and the game starts again

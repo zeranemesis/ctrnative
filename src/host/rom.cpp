@@ -84,7 +84,8 @@ bool Rom::load(const std::string& path, std::string& error) {
       if (!read_at(in, exefs + 0x200 + offset, code.data(), size)) return error = "truncated code", false;
       if (compressed && !decompress_code(code)) return error = "the code's compression is malformed", false;
     } else if (std::strncmp(name, "icon", 8) == 0 && size >= 0x2000) {
-      // SMDH: per language 0x200 bytes from 0x8, the short title first (UTF-16); 1 is English
+      // SMDH: per language 0x200 bytes from 0x8, the short title first (UTF-16); 1 is English; the regions at 0x2018
+      if (size >= 0x201C) read_at(in, exefs + 0x200 + offset + 0x2018, &regions, sizeof regions);
       uint16_t short_title[0x40] = {};
       if (read_at(in, exefs + 0x200 + offset + 0x8 + 0x200, short_title, sizeof short_title) && short_title[0]) {
         std::string utf8;

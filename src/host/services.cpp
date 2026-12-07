@@ -688,6 +688,7 @@ bool Services::handle(Kernel& kernel, Thread& thread, const std::string& service
       reply(c, command);
       return true;
     }
+    case 0x0830: // CreateExtSaveData before 4.x (media, id low, id high, icon size, directories, files, <icon>)
     case 0x0851: { // CreateExtSaveData(media, id low, id high, _, directories, files, size x2, icon size, <icon>)
       const std::filesystem::path root = extdata_root(false, c[2] | uint64_t{c[3]} << 32);
       std::error_code ignored;
@@ -749,7 +750,7 @@ bool Services::handle(Kernel& kernel, Thread& thread, const std::string& service
     switch (command) {
     case 0x0001: case 0x0002: reply(c, command, {0}); return true;       // HasLoggedIn, IsOnline: no
     case 0x0005: reply(c, command, {0, 0, 0, 0}); return true;          // GetMyFriendKey: never registered online
-    case 0x0007: reply(c, command, {kRegionEurope | 110u << 8 | uint32_t{kLanguage} << 24, 1}); return true; // GetMyProfile: region, country (UK), area, language; platform
+    case 0x0007: reply(c, command, {kRegionEurope | 110u << 8 | uint32_t{language} << 24, 1}); return true; // GetMyProfile: region, country (UK), area, language; platform
     case 0x0008: case 0x0011: { // GetMyPresence, GetFriendKeyList(_, count): an empty presence, no friend
       static_buffer(kernel, thread, 0, address, capacity);
       const uint32_t size = std::min(command == 0x0008 ? 0x12Cu : c[2] * 16, capacity);
@@ -1165,7 +1166,10 @@ bool Services::ldr_ro(Kernel& kernel, uint32_t* c) {
   }
   case 0x0005: { // UnloadCRO(address, 0, buffer, <process>)
     const uint32_t base = c[1];
-    if (const Cro::Module* gone = cro_->module_at(base); gone && module) module->place(gone->name, 0);
+    if (const Cro::Module* gone = cro_->module_at(base); gone && module) {
+      if (std::getenv("CTRN_LOG_CRO")) std::printf("[host] ldr:ro: module %s unloaded from %08x\n", gone->name.c_str(), base);
+      module->place(gone->name, 0);
+    }
     cro_->unload(base);
     if (auto found = cro_copies_.find(base); found != cro_copies_.end()) {
       // back into the buffer, what fixing left of it, as ldr:ro left it; its memory goes
@@ -1390,7 +1394,7 @@ bool Services::cfg(Kernel& kernel, uint32_t* c) {
       break;
     }
     case 0x000A0001: put(0, 1), put(1, 1); break; // birthday
-    case 0x000A0002: put(0, kLanguage); break;
+    case 0x000A0002: put(0, language); break;
     case 0x000B0000:
     case 0x000B0001: put(3, 110); break; // country: United Kingdom
     case 0x000D0000: put(0, 1), put(1, 1); break; // EULA version
@@ -1598,8 +1602,9 @@ bool Services::section_in_rom(uint32_t kind, const char* name, HostFile& out) {
     std::memcpy(&v, h + at, 4);
     return v;
   };
-  if (!in.read(reinterpret_cast<char*>(h), 0x200) || std::memcmp(h + 0x100, "NCSD", 4)) return false;
-  const uint64_t ncch = uint64_t{u32(0x120)} * 0x200;
+  if (!in.read(reinterpret_cast<char*>(h), 0x200)) return false;
+  // a cartridge (NCSD: the game in its partition 0), or the game's NCCH alone (an eShop title's dump, as rom.cpp reads)
+  const uint64_t ncch = std::memcmp(h + 0x100, "NCSD", 4) == 0 ? uint64_t{u32(0x120)} * 0x200 : 0;
   // an encrypted ROM fails below (no readable ExeFS name, no IVFC): the NoCrypto flag is not asked for, as some
   // tools decrypt and leave it unset (NSMB2 and OoT 3D, « Decrypted » dumps)
   if (!in.seekg(static_cast<std::streamoff>(ncch)).read(reinterpret_cast<char*>(h), 0x200) || std::memcmp(h + 0x100, "NCCH", 4))

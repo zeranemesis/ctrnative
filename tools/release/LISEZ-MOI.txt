@@ -13,6 +13,16 @@ Puis :
      puis shaders (quelques minutes par jeu). Un jeu lancé avant la fin montre une barre de chargement et
      démarre tout seul après.
 
+Langue : Réglages (Y ou Tab), première ligne. Automatique : celle de Windows. Les douze langues de la 3DS
+(français, anglais, espagnol, allemand, italien, japonais, chinois simplifié et traditionnel, coréen, néerlandais,
+portugais, russe), pour le menu, les réglages en jeu (F1) et les jeux eux-mêmes (dans les langues qu'a une console
+de leur région). English: README.txt.
+
+Mods : touche L (manette) ou F3 dans le menu. Les mods du jeu choisi sur GameBanana, les plus téléchargés
+d'abord, chacun avec son image et sa description : A en installe un (archive vérifiée par GameBanana, sans
+exécutable), puis l'active ou le désactive.
+Ils sont rangés dans %LOCALAPPDATA%\ctrnative\mods\<id du jeu>\, appliqués dans l'ordre de leurs noms.
+
 Autres dossiers : réglage « roms » de %LOCALAPPDATA%\ctrnative\menu.json (dossiers séparés par « ; »).
 Les jeux construits et les sauvegardes sont dans %LOCALAPPDATA%\ctrnative.
 Mises à jour : automatiques (maj.ps1, journal maj.log), appliquées une fois le menu fermé.
