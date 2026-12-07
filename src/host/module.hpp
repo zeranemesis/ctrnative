@@ -51,7 +51,9 @@ private:
   // native function starts with their guest address, sorted; built again when a module is placed
   mutable std::vector<std::pair<uintptr_t, uint32_t>> natives_;
   mutable bool natives_stale_ = true;
-  std::vector<std::unique_ptr<Module>> added_;
+  // by where each starts: code added again there (the game wrote it anew) takes the place of the old
+  // shortcut: replaced while other threads may look up, upgrade if code is written anew once threads run it
+  std::vector<std::pair<uint32_t, std::unique_ptr<Module>>> added_;
 };
 
 } // namespace host

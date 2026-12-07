@@ -1505,8 +1505,10 @@ def main():
             continue
         # code reached in what was translated apart, at an entry not known yet: a hint of that code's, built again
         if missing is not None and not text_start <= missing < text_start + text_pages * 0x1000:
-            owner = next((p for p in modules_dir.glob("*.bin") if re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{16}", p.stem)
-                          and 0 <= missing - int(p.stem[:8], 16) < p.stat().st_size), None)
+            # the newest of them there: code written anew is saved under a new name
+            owner = max((p for p in modules_dir.glob("*.bin") if re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{16}", p.stem)
+                         and 0 <= missing - int(p.stem[:8], 16) < p.stat().st_size),
+                        key=lambda p: p.stat().st_mtime, default=None)
             if owner is not None:
                 hints_file = owner.with_suffix(".hints")
                 if missing in [int(word, 16) for word in hints_file.read_text().split()]:

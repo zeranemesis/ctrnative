@@ -412,10 +412,34 @@ void Kernel::load(const Image& image) {
   create_thread(image.text_address, 0x10000000, 0, image.priority); // the main thread: no handle, as Zakuro
 }
 
-void Kernel::run_first(uint32_t function, uint32_t r0) {
+void Kernel::run_first(uint32_t function) {
   Context& c = threads_.front()->ctx;
   first_ = c;
-  c.r[0] = r0, c.r[14] = kFirstMagic, c.r[15] = function & ~1u, c.thumb = function & 1;
+  // Luma's hook (rosalina's gamePatchFunc, from the user's boot.firm): the two words it overwrote at the game's entry
+  // kept in its g_savedGameInstr, which it runs from at its physical address | 0x80000000 (where Luma's kernel maps
+  // the physical memory, as load_plugin does); pushes the game's r0-r12, its CPSR, then that address, in r0 too
+  uint32_t saved = 0;
+  if (SystemModule* m = system_module(0x21)) {
+    uint8_t* image = memory_.physical(m->physical, m->span);
+    auto word = [&](uint32_t at) { uint32_t v; std::memcpy(&v, image + at, 4); return v; };
+    for (uint32_t at = 0; at + 16 <= m->span && !saved; at += 4) {
+      // push {r0-r12}; mrs r0, cpsr; push {r0}; adr r0, g_savedGameInstr
+      if (word(at) != 0xE92D1FFF || word(at + 4) != 0xE10F0000 || word(at + 8) != 0xE92D0001 ||
+          (word(at + 12) & 0xFFFFFF00) != 0xE28F0000)
+        continue;
+      const uint32_t offset = at + 12 + 8 + (word(at + 12) & 0xFF);
+      if (offset + 8 > m->span) break;
+      const uint32_t game[2] = {memory_.read32(0x00100000), memory_.read32(0x00100004)};
+      std::memcpy(image + offset, game, sizeof game);
+      saved = (m->physical + offset) | 0x80000000u;
+    }
+  }
+  const uint32_t sp = c.r[13] - 15 * 4;
+  for (int i = 0; i < 13; ++i) memory_.write32(sp + 8 + i * 4, c.r[i]);
+  memory_.write32(sp + 4, (c.n ? 1u << 31 : 0) | (c.z ? 1u << 30 : 0) | (c.c ? 1u << 29 : 0) | (c.v ? 1u << 28 : 0) | 0x10);
+  memory_.write32(sp, saved);
+  c.r[0] = saved, c.r[1] = 0x00100000, c.r[2] = memory_.read32(0x00100004), c.r[5] = function, c.r[13] = sp;
+  c.r[14] = kFirstMagic, c.r[15] = function & ~1u, c.thumb = function & 1; // the flags the game's, as the hook sets none
 }
 
 bool Kernel::call(uint32_t function, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t& result) {
@@ -1123,6 +1147,7 @@ void Kernel::thread_main(Thread* self) {
       continue;
     }
     Code code = module_.lookup(pc);
+    if (!code && on_missing_code && on_missing_code(pc)) code = module_.lookup(pc);
     if (!code) {
       // where it came from: the last dispatch of this thread, the registers, code-like words on its stack
       fprintf(stderr, "[kernel] bad pc %08x, last dispatch %08x, lr %08x sp %08x r0-r3 %08x %08x %08x %08x prio %d, stack:",
@@ -2017,7 +2042,9 @@ void Kernel::svc(Thread& self, uint32_t number) {
       auto o = resolve(h);
       return o && o->kind == Object::Kind::Process ? static_cast<int>(static_cast<Simple&>(*o).pid) : -1;
     };
-    if (pid_of(r[0]) < 0 || pid_of(r[2]) < 0) {
+    // Luma 13's call: r0 0xFFFFFFF2, the dst process in r6 (its flags in r5); older ones: the dst process in r0
+    const uint32_t dst = r[0] == 0xFFFFFFF2u ? r[6] : r[0];
+    if (pid_of(dst) < 0 || pid_of(r[2]) < 0) {
       r[0] = 0xD8E007F7; // not a process handle
       break;
     }
@@ -2028,7 +2055,7 @@ void Kernel::svc(Thread& self, uint32_t number) {
       // MapProcessMemoryEx maps whole pages, the size cut down to them); anywhere else nothing is mapped
       const SystemModule* module = system_module(pid_of(r[2]));
       const uint32_t size = r[4] & ~0xFFFu, from = r[3] - (module ? module->image.text_address : 0);
-      if (pid_of(r[0]) == 0x22 && module && !(r[3] & 0xFFF) && !(r[1] & 0xFFF) && size && from < module->span &&
+      if (pid_of(dst) == 0x22 && module && !(r[3] & 0xFFF) && !(r[1] & 0xFFF) && size && from < module->span &&
           size <= module->span - from && !memory_.host(r[1])) {
         memory_.map(r[1], module->physical + from, size, true);
         r[0] = kOk;
@@ -2037,9 +2064,21 @@ void Kernel::svc(Thread& self, uint32_t number) {
       r[0] = 0xE0A01BF5;
       break;
     }
+    if (pid_of(dst) == 0x22) { // the game's own pages at a second address (CTGP-7's plugin), each where it is
+      const uint32_t size = r[4] & ~0xFFFu;
+      bool free = size && !(r[1] & 0xFFF) && !(r[3] & 0xFFF);
+      for (uint32_t p = 0; p < size && free; p += 0x1000) free = memory_.to_physical(r[3] + p) && !memory_.host(r[1] + p);
+      if (!free) {
+        r[0] = 0xE0A01BF5;
+        break;
+      }
+      for (uint32_t p = 0; p < size; p += 0x1000) memory_.map(r[1] + p, memory_.to_physical(r[3] + p), 0x1000, true);
+      r[0] = kOk;
+      break;
+    }
     char why[160];
     std::snprintf(why, sizeof why, "svc a0 (MapProcessMemoryEx) dst pid %d at %08x, src pid %d at %08x, size %x: not native yet",
-                  pid_of(r[0]), r[1], pid_of(r[2]), r[3], r[4]);
+                  pid_of(dst), r[1], pid_of(r[2]), r[3], r[4]);
     stop(why);
     c.exit = EXIT_UNWIND;
     return;
@@ -2067,7 +2106,8 @@ void Kernel::svc(Thread& self, uint32_t number) {
         r[15] = r[14] & ~1u, c.thumb = r[14] & 1;
         continue;
       }
-      const Code code = module_.lookup(r[15] | (c.thumb ? 1u : 0u));
+      Code code = module_.lookup(r[15] | (c.thumb ? 1u : 0u));
+      if (!code && on_missing_code && on_missing_code(r[15] | (c.thumb ? 1u : 0u))) code = module_.lookup(r[15] | (c.thumb ? 1u : 0u));
       if (!code) {
         std::fprintf(stderr, "[kernel] kernel-mode code (CustomBackdoor of %08x) went to %08x from %08x, lr %08x\n",
                      function, r[15], last, r[14]);

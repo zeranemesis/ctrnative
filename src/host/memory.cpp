@@ -170,6 +170,20 @@ void Memory::map(uint32_t virtual_address, uint32_t physical_address, uint32_t s
   }
 }
 
+void Memory::all_writable() {
+  // runs of read-only pages contiguous in both address spaces, mapped again writable
+  for (uint32_t page = 0; page < (1u << 20);) {
+    if (!reads_[page] || writes_[page]) {
+      ++page;
+      continue;
+    }
+    uint32_t end = page + 1;
+    while (end < (1u << 20) && reads_[end] && !writes_[end] && physical_[end] == physical_[page] + (end - page) * 0x1000u) ++end;
+    map(page << 12, physical_[page], (end - page) << 12, true);
+    page = end;
+  }
+}
+
 void Memory::unmap(uint32_t virtual_address, uint32_t size) {
   for (uint32_t offset = 0; offset < size; offset += 0x1000) {
     const uint32_t index = (virtual_address + offset) >> 12;

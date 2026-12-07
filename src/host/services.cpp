@@ -2605,6 +2605,12 @@ void Services::load_plugin(Kernel& kernel) {
   app_memory -= block;
   std::memcpy(config + 0x40, &app_memory, 4);
   const uint32_t heap = 0x06000000 | ((physical + exe) & 0xFFFFF), heap_size = block - exe;
+  kernel.memory().all_writable(); // Luma's TryToLoadPlugin: the game's pages RWX first (the plugin patches its code)
+  // Luma's kernel maps the physical memory at its address | 0x80000000 in every process (its hook runs there, the
+  // plugin writes through it)
+  for (const auto [at, size] : {std::pair{Memory::kFcram, Memory::kFcramSize}, std::pair{Memory::kVram, Memory::kVramSize},
+                                std::pair{Memory::kDspRam, Memory::kDspRamSize}, std::pair{Memory::kAxi, Memory::kAxiSize}})
+    kernel.memory().map(at | 0x80000000u, at, size, true);
   kernel.memory().map(0x07000000, physical, exe, true);
   kernel.memory().map(heap, physical + exe, heap_size, true);
   std::memset(kernel.memory().physical(physical, block), 0, block);
@@ -2643,8 +2649,14 @@ void Services::load_plugin(Kernel& kernel) {
   std::snprintf(plg_.plugin_path, sizeof plg_.plugin_path, "/%s", std::filesystem::relative(path, sd).generic_string().c_str());
   const uint8_t* exe_bytes = kernel.memory().physical(physical, exe);
   if (!add_code(kernel, 0x07000000, std::vector<uint8_t>(exe_bytes, exe_bytes + exe), 0x07000100)) return;
-  // Luma's hook at the game's entry: r0 the saved instructions' address in its own stub, nothing the plugin reads
-  kernel.run_first(0x07000100, 0);
+  // Luma's hook at the game's entry calls the plugin's
+  kernel.run_first(0x07000100);
+  // the plugin unpacks more of itself over its code: what is there then translated, its old translation dropped
+  kernel.on_missing_code = [this, &kernel, exe](uint32_t address) {
+    if (address - 0x07000000 >= exe) return false;
+    const uint8_t* now = kernel.memory().physical(kernel.memory().to_physical(0x07000000), exe);
+    return now && add_code(kernel, 0x07000000, std::vector<uint8_t>(now, now + exe), address & ~1u);
+  };
   std::printf("[host] plugin %s loaded (checksum %08x): its entry runs before the game's\n", path.string().c_str(), sum);
 }
 

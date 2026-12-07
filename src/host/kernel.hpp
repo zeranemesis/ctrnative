@@ -148,6 +148,9 @@ public:
   // true when one took the call (its results in the registers), false to run the game's own function
   using NativeHandler = std::function<bool(Thread&, uint32_t which)>;
   void set_natives(NativeHandler handler) { natives_ = std::move(handler); }
+  // code reached that has no translation: true when the host has it now (code the game wrote at run time, translated
+  // again from what is there), the thread then goes on
+  std::function<bool(uint32_t address)> on_missing_code;
   // what the game asked of the 3DS system: svcs by number and return address,
   // service requests by service and command (what is left to make native)
   void report() const;
@@ -203,9 +206,9 @@ public:
   // the percentage of the system core the application's threads may have (APT SetAppCpuTimeLimit), with the lock
   uint32_t core1_limit = 0;
   std::string exit_note; // why the run stops when the title exits, when not just that (a jump to another title)
-  // before the game's first instruction, the main thread first runs function(r0) then the game, its registers as
-  // they were (Luma's plugin loader: its hook at the game's entry calls the plugin's)
-  void run_first(uint32_t function, uint32_t r0);
+  // before the game's first instruction, the main thread first runs function then the game, its registers as they
+  // were (Luma's plugin loader: its hook at the game's entry calls the plugin's, as that hook does)
+  void run_first(uint32_t function);
   // runs guest code that calls no svc to its return, on the host's thread, in the game's memory (Rosalina's code
   // Luma runs in its own process: the function unpacking a plugin); false when it cannot (no code, an svc)
   bool call(uint32_t function, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t& result);

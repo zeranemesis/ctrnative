@@ -28,6 +28,8 @@ public:
   // maps virtual pages onto physical memory; writable or read-only
   void map(uint32_t virtual_address, uint32_t physical_address, uint32_t size, bool writable);
   void unmap(uint32_t virtual_address, uint32_t size);
+  // every read-only page writable too (Luma's ControlProcess MMU to RWX, done for a plugin)
+  void all_writable();
   // the physical address behind a virtual one, or 0 when unmapped
   uint32_t to_physical(uint32_t virtual_address) const;
 
