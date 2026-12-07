@@ -10,6 +10,9 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#elif defined(__ANDROID__)
+#include <SDL3/SDL_locale.h>
+#include <SDL3/SDL_stdinc.h>
 #endif
 #include <cstdint>
 #include <cstdio>
@@ -41,8 +44,22 @@ inline int tr_system() {
     case LANG_RUSSIAN: return RU;
     default: return EN;
   }
+#elif defined(__ANDROID__)
+  // Android's first language (SDL reads it from the system): English when it is none of the twelve
+  int count = 0, found = EN;
+  SDL_Locale** locales = SDL_GetPreferredLocales(&count);
+  if (locales && count > 0 && locales[0]->language) {
+    const char* l = locales[0]->language;
+    const char* c = locales[0]->country ? locales[0]->country : "";
+    if (!std::strcmp(l, "zh")) found = !std::strcmp(c, "TW") || !std::strcmp(c, "HK") || !std::strcmp(c, "MO") ? ZH_TW : ZH;
+    else
+      for (int k = 0; k < kLangs; ++k)
+        if (!std::strcmp(l, kLangCodes[k])) found = k;
+  }
+  SDL_free(locales);
+  return found;
 #else
-  return FR; // shortcut: Android (the AYN Thor) stays French; its locale through JNI when the menu there gets it
+  return EN;
 #endif
 }
 // the language in use: CTRN_LANG (one of kLangCodes: the menu's setting, passed to the game), else the system's
@@ -100,6 +117,25 @@ inline const wchar_t* const kTr[][kLangs] = {
    L"O idioma deste menu, dos ajustes durante o jogo e dos próprios jogos (os que o têm). Automático: o "
    L"do Windows.",
    L"Язык этого меню, внутриигровых настроек и самих игр (где он есть). Автоматически: язык Windows."},
+  {L"La langue de ce menu, des réglages en jeu et des jeux eux-mêmes (ceux qui l'ont). Automatique : "
+   L"celle d'Android.",
+   L"The language of this menu, of the in-game settings and of the games themselves (those that have "
+   L"it). Automatic: Android's language.",
+   L"El idioma de este menú, de los ajustes en el juego y de los propios juegos (los que lo tienen). "
+   L"Automático: el de Android.",
+   L"Die Sprache dieses Menüs, der Einstellungen im Spiel und der Spiele selbst (sofern vorhanden). "
+   L"Automatisch: die von Android.",
+   L"La lingua di questo menu, delle impostazioni in gioco e dei giochi stessi (quelli che la hanno). "
+   L"Automatica: quella di Android.",
+   L"このメニュー、ゲーム内設定、対応しているゲーム本体の言語です。自動: Androidの言語になります。",
+   L"本菜单、游戏内设置以及游戏本身（支持的游戏）使用的语言。自动：跟随 Android 的语言。",
+   L"此選單、遊戲內設定以及遊戲本身（支援的遊戲）所使用的語言。自動：使用 Android 的語言。",
+   L"이 메뉴, 게임 내 설정, 그리고 (지원하는) 게임 자체의 언어입니다. 자동: Android의 언어.",
+   L"De taal van dit menu, van de instellingen in het spel en van de spellen zelf (die het "
+   L"ondersteunen). Automatisch: de taal van Android.",
+   L"O idioma deste menu, dos ajustes durante o jogo e dos próprios jogos (os que o têm). Automático: o "
+   L"do Android.",
+   L"Язык этого меню, внутриигровых настроек и самих игр (где он есть). Автоматически: язык Android."},
   {L"Échelle de rendu",
    L"Render scale",
    L"Escala de renderizado",
@@ -1098,6 +1134,18 @@ inline const wchar_t* const kTr[][kLangs] = {
    L"A: spelen     Y: instellingen     Terug: afsluiten",
    L"A: jogar     Y: ajustes     Voltar: sair",
    L"A: играть     Y: настройки     Назад: выход"},
+  {L"A : jouer     X : codes     Y : réglages     Retour : quitter",
+   L"A: play     X: cheats     Y: settings     Back: quit",
+   L"A: jugar     X: trucos     Y: ajustes     Atrás: salir",
+   L"A: spielen     X: Cheats     Y: Einstellungen     Zurück: beenden",
+   L"A: gioca     X: trucchi     Y: impostazioni     Indietro: esci",
+   L"A: プレイ     X: チート     Y: 設定     Back: 終了",
+   L"A：游玩     X：金手指     Y：设置     返回：退出",
+   L"A：遊玩     X：作弊碼     Y：設定     Back：離開",
+   L"A: 플레이     X: 치트     Y: 설정     Back: 종료",
+   L"A: spelen     X: codes     Y: instellingen     Terug: afsluiten",
+   L"A: jogar     X: códigos     Y: ajustes     Voltar: sair",
+   L"A: играть     X: коды     Y: настройки     Назад: выход"},
   {L"Codes", L"Cheats", L"Trucos", L"Cheats", L"Trucchi", L"チート", L"金手指", L"作弊碼", L"치트", L"Codes", L"Códigos", L"Коды"},
   {L"Pris en compte au prochain lancement d'un jeu ; en jeu, F1 ouvre ces réglages. Tout désactivé : le "
    L"jeu tel qu'il est sur la console.",
@@ -1747,6 +1795,18 @@ inline const wchar_t* const kTr[][kLangs] = {
    L"amiibo auflegen (.bin-Datei)", L"Posiziona un amiibo (file .bin)", L"amiiboをタッチ（.binファイル）",
    L"放置 amiibo（.bin 文件）", L"放置 amiibo（.bin 檔案）", L"amiibo 올리기 (.bin 파일)",
    L"Een amiibo plaatsen (.bin-bestand)", L"Colocar um amiibo (arquivo .bin)", L"Положить amiibo (файл .bin)"},
+  {L"Pose un amiibo sur le lecteur de la console : ← → parcourent les fichiers .bin du dossier « amiibo » de l'application.",
+   L"Places an amiibo on the console's reader: ← → go through the .bin files of the app's “amiibo” folder.",
+   L"Coloca un amiibo en el lector de la consola: ← → recorren los archivos .bin de la carpeta «amiibo» de la aplicación.",
+   L"Legt ein amiibo auf das Lesegerät der Konsole: ← → blättern durch die .bin-Dateien im Ordner „amiibo“ der App.",
+   L"Posiziona un amiibo sul lettore della console: ← → scorrono i file .bin della cartella «amiibo» dell'app.",
+   L"本体のリーダーにamiiboをタッチします：← → でアプリの「amiibo」フォルダの.binファイルを切り替えます。",
+   L"把 amiibo 放到主机的读取器上：← → 在应用的“amiibo”文件夹的 .bin 文件间切换。",
+   L"把 amiibo 放到主機的讀取器上：← → 在應用程式「amiibo」資料夾的 .bin 檔案間切換。",
+   L"본체의 리더에 amiibo를 올립니다: ← → 로 앱의 “amiibo” 폴더에 있는 .bin 파일을 넘깁니다.",
+   L"Plaatst een amiibo op de lezer van de console: ← → bladeren door de .bin-bestanden in de map “amiibo” van de app.",
+   L"Coloca um amiibo no leitor do console: ← → percorrem os arquivos .bin da pasta “amiibo” do aplicativo.",
+   L"Кладёт amiibo на считыватель консоли: ← → перебирают файлы .bin из папки «amiibo» приложения."},
   {L"Pose un amiibo sur le lecteur de la console : Entrée choisit son fichier (.bin), ← le retire.",
    L"Places an amiibo on the console's reader: Enter chooses its file (.bin), ← removes it.",
    L"Coloca un amiibo en el lector de la consola: Intro elige su archivo (.bin), ← lo retira.",

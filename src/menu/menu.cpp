@@ -241,7 +241,8 @@ static std::vector<Game> find_games(const std::wstring&) {
     if (!load_game(folder / "rom.3ds", g)) return;
     g.name = name;
     if (g.title == L"rom") g.title = widen(name); // no title in the ROM
-    g.ready = fs::is_regular_file(libraries / ("lib" + name + "_aot.so"), e);
+    // its module: among the app's libraries (the development APK), or beside its files (the published one carries none)
+    g.ready = fs::is_regular_file(libraries / ("lib" + name + "_aot.so"), e) || fs::is_regular_file(folder / ("lib" + name + "_aot.so"), e);
     games.push_back(std::move(g));
   };
   add(g_base, "sm3dl");
@@ -265,9 +266,18 @@ struct Choice {
 };
 static const Choice kChoices_[kChoices] = {
   {"language", L"Langue", {"auto", "fr", "en", "es", "de", "it", "ja", "zh", "zh-tw", "ko", "nl", "pt", "ru"},
-   {L"Auto (Windows)", L"Français", L"English", L"Español", L"Deutsch", L"Italiano", L"日本語", L"简体中文", L"繁體中文",
+#if defined(_WIN32)
+   {L"Auto (Windows)",
+#else
+   {L"Auto (Android)",
+#endif
+    L"Français", L"English", L"Español", L"Deutsch", L"Italiano", L"日本語", L"简体中文", L"繁體中文",
     L"한국어", L"Nederlands", L"Português", L"Русский"},
+#if defined(_WIN32)
    L"La langue de ce menu, des réglages en jeu et des jeux eux-mêmes (ceux qui l'ont). Automatique : celle de Windows."},
+#else
+   L"La langue de ce menu, des réglages en jeu et des jeux eux-mêmes (ceux qui l'ont). Automatique : celle d'Android."},
+#endif
   {"scale", L"Échelle de rendu", {"1", "2", "3", "4"}, {L"1× (défaut)", L"2×", L"3×", L"4×"},
    L"La résolution interne du rendu, en multiple de celle de la console. 1× donne les pixels d'origine (défaut)."},
   {"layout", L"Disposition", {"auto", "stacked", "side", "large", "top", "custom"},
@@ -1259,7 +1269,20 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
     char id[20];
     std::snprintf(id, sizeof id, "%016llX", static_cast<unsigned long long>(g.title_id));
     pass(L"PN_TEXTURE_PACK", c[PACK] ? narrow((cache_dir() / "textures" / id).wstring()) : "");
+#if defined(_WIN32)
     pass(L"CTRN_AMIIBO_DIR", narrow(settings.amiibo)); // where the game's F1 dialog opens
+#else
+    { // the codes on, as the PC's tools/ctrn.py hands them to the host: it makes their writes to data each frame.
+      // shortcut: those into the game's code need its module built again with them (ctrn.py, on the PC): they do nothing here
+      std::vector<Cheat> codes;
+      std::string on;
+      if (load_cheats(g.title_id, codes))
+        for (const Cheat& code : codes)
+          if (code.on) on += (on.empty() ? "" : ";") + code.name;
+      pass(L"CTRN_CHEATS", on.empty() ? "" : cheats_path(g.title_id, "txt").string());
+      pass(L"CTRN_CHEATS_ON", on);
+    }
+#endif
 #if defined(_WIN32)
     run = std::make_unique<Run>();
     run->built = !g.ready || !g.warm; // the preparation's screen at once
@@ -1374,8 +1397,8 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
       if (a == DOWN && selected / kColumns < (games_count - 1) / kColumns) selected = std::min(selected + kColumns, games_count - 1);
       if (a == A) launch(selected);
       if (a == Y) page = Page::Settings, option = 0;
-#if defined(_WIN32)
       if (a == X) page = Page::Cheats, has_cheats = load_cheats(games[selected].title_id, cheats), cheat = cheat_top = 0;
+#if defined(_WIN32)
       if (a == MODS) open_mods();
 #endif
       keep_visible();
@@ -1448,8 +1471,8 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
 #endif
     if (page == Page::Home) {
       if (inside(x, y, 236, 3, 78, 20)) return act(Y);
-#if defined(_WIN32)
       if (inside(x, y, 152, 3, 78, 20)) return act(X);
+#if defined(_WIN32)
       if (inside(x, y, 70, 3, 76, 20)) return act(MODS);
 #endif
       for (int i = top_row * kColumns; i < std::min(games_count, (top_row + kRows) * kColumns); ++i) {
@@ -1795,8 +1818,8 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
         frame(BOTTOM, 70, 3, 76, 20, 1, 0xAEB8C4);
         text(BOTTOM, 108, 5, tr(L"Mods"), {12, kInk, false, false, false, CENTER});
 #else
-      bottom_bars(heading, tr(L"Réglages"), tr(L"A : jouer     Y : réglages     Retour : quitter"));
-      if (false) {
+      bottom_bars(heading, tr(L"Réglages"), tr(L"A : jouer     X : codes     Y : réglages     Retour : quitter"));
+      if (games_count) {
 #endif
         fill(BOTTOM, 152, 3, 78, 20, 0xFFFFFF);
         frame(BOTTOM, 152, 3, 78, 20, 1, 0xAEB8C4);

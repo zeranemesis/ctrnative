@@ -471,11 +471,27 @@ bool keyboard_run(const KeyboardAsk& ask, std::u16string& text, int& button, con
 #include <SDL3/SDL.h>
 #include <android/bitmap.h>
 #include <jni.h>
+#include <cstdlib>
+#include <filesystem>
 #include <vector>
 
 namespace host {
 std::function<void(const uint8_t*)> overlay_show;
 namespace {
+
+// after the look's rows, as on Windows: the amiibo on the console's reader, then the way back to the list of games
+constexpr int kAmiibo = kCount, kLeave = kCount + 1;
+// the dumps (.bin) of the amiibo folder (CTRN_AMIIBO_DIR: the app's own « amiibo », android.cpp), by name: no file
+// dialog on a handheld, the row goes through them
+std::vector<std::filesystem::path> amiibo_files() {
+  std::vector<std::filesystem::path> files;
+  std::error_code e;
+  if (const char* dir = std::getenv("CTRN_AMIIBO_DIR"))
+    for (std::filesystem::recursive_directory_iterator f(dir, e), end; !e && f != end; f.increment(e))
+      if (f->is_regular_file(e) && f->path().extension() == ".bin") files.push_back(f->path());
+  std::sort(files.begin(), files.end());
+  return files;
+}
 
 // the menu as a picture of the bottom screen (320x240, bytes R G B A), drawn by the system's own text and boxes (a
 // Paint on a Canvas over a Bitmap, through JNI, as the games' menu draws its texts); the row past the last leaves the game
@@ -515,26 +531,30 @@ void paint(const Look& look, int selected, std::vector<uint8_t>& out) {
     };
     box(0, 0, 320, 240, 0x1D2228);
     say(tr(L"Réglages  ·  jeu en pause"), 13, true, 0xF0F3F6, 8, 14, false);
-    const float top = 20, row = 12.5f;
-    for (int i = 0; i <= kCount; ++i) {
+    const float top = 20, row = 11.6f;
+    for (int i = 0; i <= kLeave; ++i) {
       const int y = int(top + i * row);
       const bool on = i == selected;
       if (on) box(4, y, 312, int(row) - 1, 0x1E88E5);
-      if (i == kCount) {
-        say(tr(L"Retour au choix des jeux"), 10, on, 0xE6EAEE, 8, y + 9.5f, false);
+      if (i == kLeave) {
+        say(tr(L"Retour au choix des jeux"), 10, on, 0xE6EAEE, 8, y + 9, false);
         break;
       }
-      const int v = get(look, i);
-      say(tr(kRows[i].label), 10, on, 0xE6EAEE, 8, y + 9.5f, false);
-      say((on ? L"‹  " : L"") + std::wstring(tr(kRows[i].values[v])) + (on ? L"  ›" : L""), 10, on,
-          v ? (on ? 0xFFFFFF : 0x6EB4F5) : 0xAAB4BE, 240, y + 9.5f, true);
+      const int v = i == kAmiibo ? !look.amiibo.empty() : get(look, i);
+      const std::wstring value = i != kAmiibo ? tr(kRows[i].values[v])
+                                 : v ? std::filesystem::path(look.amiibo).stem().wstring().substr(0, 24) : tr(L"Aucun");
+      say(i == kAmiibo ? L"amiibo" : tr(kRows[i].label), 10, on, 0xE6EAEE, 8, y + 9, false);
+      say((on ? L"‹  " : L"") + value + (on ? L"  ›" : L""), 10, on, v ? (on ? 0xFFFFFF : 0x6EB4F5) : 0xAAB4BE, 240, y + 9, true);
     }
     // what the row does: wrapped at spaces to the screen's width
-    const std::wstring about_w = selected < kCount ? tr(kRows[selected].about) : tr(L"Arrête le jeu et revient à la liste des jeux. La partie non sauvegardée est perdue.");
+    const std::wstring about_w =
+        selected < kCount ? tr(kRows[selected].about)
+        : selected == kAmiibo ? tr(L"Pose un amiibo sur le lecteur de la console : ← → parcourent les fichiers .bin du dossier « amiibo » de l'application.")
+        : tr(L"Arrête le jeu et revient à la liste des jeux. La partie non sauvegardée est perdue.");
     env->CallVoidMethod(paint, set_size, jfloat(9));
     env->CallVoidMethod(paint, set_bold, jboolean(false));
     std::u16string rest(about_w.begin(), about_w.end());
-    for (float y = top + (kCount + 1) * row + 11; !rest.empty() && y < 226; y += 10.5f) {
+    for (float y = top + (kLeave + 1) * row + 10; !rest.empty() && y < 226; y += 10.5f) {
       const jstring j = text(rest);
       size_t n = size_t(std::max(1, int(env->CallIntMethod(paint, fit, j, jboolean(true), jfloat(304), nullptr))));
       env->DeleteLocalRef(j);
@@ -587,15 +607,23 @@ bool overlay_run(Look& look, const std::function<void(const Look&)>& apply, cons
     const unsigned now = buttons & ~before;
     before = buttons;
     const auto change = [&](int step) {
-      const int n = kRows[selected].count;
-      set(look, selected, (get(look, selected) + step + n) % n);
+      if (selected == kAmiibo) { // none, then each dump of the folder; the host puts it on the reader (or lifts it)
+        const auto files = amiibo_files();
+        const int n = int(files.size()) + 1;
+        const auto at = std::find(files.begin(), files.end(), std::filesystem::path(look.amiibo));
+        const int next = ((at == files.end() ? 0 : int(at - files.begin()) + 1) + step + n) % n;
+        look.amiibo = next ? files[size_t(next) - 1].wstring() : std::wstring();
+      } else {
+        const int n = kRows[selected].count;
+        set(look, selected, (get(look, selected) + step + n) % n);
+      }
       apply(look);
     };
-    if (now & (1u << 6)) selected = (selected + kCount) % (kCount + 1);
-    if (now & (1u << 7)) selected = (selected + 1) % (kCount + 1);
-    if (selected == kCount && now & 1u) leave = true;
-    else if (selected < kCount && now & (1u << 5)) change(-1);
-    else if (selected < kCount && now & (1u << 4 | 1u << 0)) change(1);
+    if (now & (1u << 6)) selected = (selected + kLeave) % (kLeave + 1);
+    if (now & (1u << 7)) selected = (selected + 1) % (kLeave + 1);
+    if (selected == kLeave && now & 1u) leave = true;
+    else if (selected < kLeave && now & (1u << 5)) change(-1);
+    else if (selected < kLeave && now & (1u << 4 | 1u << 0)) change(1);
     if (leave || now & (1u << 1 | 1u << 3)) break;
     redraw = now != 0;
     SDL_Delay(15);
