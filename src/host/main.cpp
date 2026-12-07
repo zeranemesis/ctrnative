@@ -490,7 +490,14 @@ int main(int argc, char** argv) {
     const std::string recipes = (std::filesystem::path(argv[1]).parent_path() / "pipelines.pnpl").string();
     std::printf("[host] %u GPU pipelines of earlier runs made again ahead\n", pn_warm_pipelines(engine, recipes.c_str()));
     // Fixed step waits for the pipelines it actually draws with.
-    if (!std::getenv("CTRN_FIXED_STEP")) pn_warm_some(engine, 10000000);
+    // Android: all of them before the game starts (one compiled during the game is a stop of 9 to 81 ms). A PC's are
+    // made ahead when the game is built (CTRN_WARM_ONLY): 10 s at most here, the rest as the game needs them
+#if defined(__ANDROID__)
+    constexpr uint32_t kWarmTime = UINT32_MAX;
+#else
+    constexpr uint32_t kWarmTime = 10000000;
+#endif
+    if (!std::getenv("CTRN_FIXED_STEP")) pn_warm_some(engine, kWarmTime);
   }
   // CTRN_WARM_ONLY=1 (tools/ctrn.py, once the game is built): the pipelines made, kept in the GPU's disk cache, and
   // nothing run. The game's first launch then finds them there instead of compiling them (minutes for the games of
