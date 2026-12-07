@@ -11,6 +11,7 @@ Un mod installé est un dossier <mods>/<title id>/<id> <nom>/ : romfs/ (fichiers
 import hashlib, json, os, re, shutil, subprocess, sys, tempfile, urllib.parse, urllib.request, zipfile
 from pathlib import Path
 from tr import tr  # the words in the player's language (CTRN_LANG)
+import deflate64
 
 API = "https://gamebanana.com/apiv11"
 ARCHIVES = (".zip", ".7z", ".rar")
@@ -100,7 +101,12 @@ def extract(archive, into):
                 target = (into / item.filename).resolve()
                 if not target.is_relative_to(into.resolve()):
                     raise ValueError(tr("chemin hors de l'archive : {name}", name=item.filename))
-            z.extractall(into)
+            for item in z.infolist():
+                if item.compress_type == 9 and not item.is_dir():  # Deflate64 (Windows' Explorer): zipfile cannot
+                    (into / item.filename).parent.mkdir(parents=True, exist_ok=True)
+                    (into / item.filename).write_bytes(deflate64.unzip(archive, item))
+                else:
+                    z.extract(item, into)
     else:  # Windows' own tar, not another one first in the PATH (Git's cannot read 7z); -C needs the folder made
         into.mkdir(parents=True, exist_ok=True)
         tar = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "tar.exe"
