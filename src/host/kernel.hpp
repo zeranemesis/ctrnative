@@ -86,6 +86,7 @@ struct Session : Object { // a client session to a service, or a port
 };
 struct Simple : Object { // process, resource limit
   explicit Simple(Kind k) : Object(k) {}
+  uint32_t pid = 0x22; // a process's: the game's, or a system module's (OpenProcess)
 };
 
 struct Thread : Object {
@@ -131,6 +132,7 @@ public:
     uint32_t stack_size;
     int priority;
     uint32_t app_memory; // bytes of FCRAM for the application
+    char name[8];        // the exheader's code set name (Luma's process name)
   };
   void load(const Image& image);
 
@@ -301,6 +303,7 @@ public:
   struct { uint32_t text, text_end, ro_end, end; } code_{}; // the game's segments, .text first
   uint32_t heap_top_ = 0x08000000;
   uint32_t linear_base_ = 0x14000000;
+  char name_[8] = {}; // the game's code set name
 };
 
 } // namespace host

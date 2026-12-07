@@ -473,6 +473,25 @@ bool Services::handle(Kernel& kernel, Thread& thread, const std::string& service
         c[0] = header(command, 1, 2), c[1] = kOk, c[2] = 0x10, c[3] = kernel.add_handle(session);
         return true;
       }
+      if (c[2] == 9) { // the SD card, as OpenArchive's and OpenFile's below (homebrew reads its files this way)
+        const char* user = std::getenv("CTRN_USER_DIR");
+        const std::filesystem::path file = std::filesystem::path(user ? user : "user") / "sdmc" / read_path(kernel, c[5], c[6], c[12]);
+        std::error_code ignored;
+        if (!std::filesystem::exists(file, ignored)) {
+          if (!(c[7] & 4)) { // no create flag
+            c[0] = header(command, 1, 0), c[1] = 0xC8804470;
+            return true;
+          }
+          std::filesystem::create_directories(file.parent_path(), ignored);
+          std::ofstream(file, std::ios::binary);
+        }
+        const uint32_t id = next_file_++;
+        files_[id] = {file};
+        auto session = std::make_shared<Session>(Object::Kind::Session, "FSFile");
+        session->sub = id;
+        c[0] = header(command, 1, 2), c[1] = kOk, c[2] = 0x10, c[3] = kernel.add_handle(session);
+        return true;
+      }
       // the console's system titles (NCCH archive, NAND, a RomFS): from CTRN_SYSDATA below; without it the Mii
       // data is an empty CFL_Res.dat (titles start, with no Mii to draw) and the others empty files
       // the media type is the low byte (titles leave the rest unset)

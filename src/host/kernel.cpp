@@ -304,6 +304,7 @@ void Kernel::release(uint32_t physical, uint32_t size) {
 }
 
 void Kernel::load(const Image& image) {
+  std::memcpy(name_, image.name, 8);
   // FCRAM: the application's, the system's (up to 32 MiB), the base region
   const uint32_t app = image.app_memory, system = std::min(Memory::kFcramSize - app, 32u << 20);
   regions_[kApplication] = {Memory::kFcram, app, std::vector<bool>(app / 0x1000)};
@@ -1718,8 +1719,52 @@ void Kernel::svc(Thread& self, uint32_t number) {
     after_request(self, lock);
     break;
   }
+  case 0x2A: { // GetSystemInfo(_, type, param) -> s64
+    uint64_t value = 0;
+    if (r[1] == 0) { // the memory used in a region (param 0: all, 1 the application's, 2 the system's, 3 the base)
+      for (int k = kApplication; k <= kBase; ++k)
+        if (r[2] == 0 || r[2] == static_cast<uint32_t>(k + 1))
+          for (bool used : regions_[k].used) value += used * 0x1000ull;
+    } else if (r[1] == 0x20000) { // Citra's own type (are we in Citra?): Luma's kernel answers 0 with result 1
+      r[0] = 1, r[1] = 0, r[2] = 0;
+      break;
+    } else if (r[1] == 0x10000 && (r[2] <= 1 || (r[2] >= 0x200 && r[2] <= 0x203))) {
+      // Luma3DS's own (CTGP-7 and its plugin loader need it): v13.3.2, a release build, on an old 3DS from the SD
+      switch (r[2]) {
+      case 0: value = 13u << 24 | 3u << 16 | 2u << 8; break; // SYSTEM_VERSION(13, 3, 2)
+      case 0x200: value = 1; break;                          // isRelease
+      case 0x203: value = 1; break;                          // isSdMode
+      default: value = 0; break;                             // 1 commit hash, 0x201 isN3DS, 0x202 needToInitSd
+      }
+    } else {
+      char why[80];
+      std::snprintf(why, sizeof why, "svc 2a (GetSystemInfo) type %x param %x is not native yet", r[1], r[2]);
+      stop(why);
+      c.exit = EXIT_UNWIND;
+      return;
+    }
+    r[0] = kOk, r[1] = static_cast<uint32_t>(value), r[2] = static_cast<uint32_t>(value >> 32);
+    break;
+  }
   case 0x2B: { // GetProcessInfo(_, process, type) -> s64
     uint64_t value;
+    if (r[2] == 0x10000) { // Luma3DS's: the process's name, 8 bytes; a console's system modules on Luma 13 (rosalina last)
+      static const char* const modules[0x22] = {"fs", "loader", "pm", "sm", "pxi", "ns", "ptm", "cfg", "gpio", "i2c",
+          "mcu", "pdn", "spi", "ps", "ErrDisp", "hid", "codec", "dsp", "gsp", "am", "camera", "csnd", "friends", "http",
+          "ir", "mic", "ndm", "news", "nim", "nwm", "ssl", "act", "menu", "rosalina"};
+      auto o = resolve(r[1]);
+      if (!o || o->kind != Object::Kind::Process) {
+        r[0] = kInvalidHandle;
+        break;
+      }
+      const uint32_t pid = static_cast<Simple&>(*o).pid;
+      char name[8] = {};
+      if (pid == 0x22) std::memcpy(name, name_, 8);
+      else std::strncpy(name, modules[pid], 8);
+      std::memcpy(&value, name, 8);
+      r[0] = kOk, r[1] = static_cast<uint32_t>(value), r[2] = static_cast<uint32_t>(value >> 32);
+      break;
+    }
     switch (r[2]) {
     case 0: case 2: { // the memory the process uses (2: its private memory, which is all of it here)
       uint64_t pages = 0;
@@ -1747,6 +1792,51 @@ void Kernel::svc(Thread& self, uint32_t number) {
     if (!taken) r[12] = 0;
     break;
   }
+  case 0x65: { // GetProcessList(_, ids, max) -> count: a console's, its system modules (0 to 0x21) then the game (0x22)
+    const uint32_t count = std::min<uint32_t>(0x23, r[2]);
+    for (uint32_t i = 0; i < count; ++i) memory_.write32(r[1] + i * 4, i);
+    r[0] = kOk, r[1] = count;
+    break;
+  }
+  case 0x33: { // OpenProcess(_, pid) -> handle: the game's own, or a system module's of GetProcessList
+    if (r[1] > 0x22) {
+      r[0] = 0xD9001818; // not found
+      break;
+    }
+    std::shared_ptr<Object> process = process_;
+    if (r[1] != 0x22) {
+      auto other = std::make_shared<Simple>(Object::Kind::Process);
+      other->pid = r[1];
+      process = other;
+    }
+    r[0] = kOk, r[1] = add_handle(process);
+    break;
+  }
+  case 0xA0: { // Luma3DS's MapProcessMemoryEx(dst process, dst address, src process, src address, size)
+    auto pid_of = [&](uint32_t h) -> int {
+      auto o = resolve(h);
+      return o && o->kind == Object::Kind::Process ? static_cast<int>(static_cast<Simple&>(*o).pid) : -1;
+    };
+    if (pid_of(r[0]) < 0 || pid_of(r[2]) < 0) {
+      r[0] = 0xD8E007F7; // not a process handle
+      break;
+    }
+    // a system module's memory: none runs here, as on a console nothing is mapped where the launcher of CTGP-7 looks
+    // (NTR CFW's place in the HOME Menu): the kernel's invalid address state
+    if (pid_of(r[2]) != 0x22) {
+      r[0] = 0xE0A01BF5;
+      break;
+    }
+    char why[160];
+    std::snprintf(why, sizeof why, "svc a0 (MapProcessMemoryEx) dst pid %d at %08x, src pid %d at %08x, size %x: not native yet",
+                  pid_of(r[0]), r[1], pid_of(r[2]), r[3], r[4]);
+    stop(why);
+    c.exit = EXIT_UNWIND;
+    return;
+  }
+  case 0x2E: // SendSyncRequest1: a stub of the console's kernel, Luma leaves it (old Luma's GetCFWInfo, which CTGP-7's
+    r[0] = 0xF8C007F4; // launcher still tries): not implemented
+    break;
   case 0x35: // GetProcessId -> 0x22
     r[0] = kOk, r[1] = 0x22;
     break;

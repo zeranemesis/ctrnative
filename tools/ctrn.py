@@ -1230,7 +1230,8 @@ def main():
             print(f"[ctrn] graphics natives not checked on this game, left out: {left} (tools/ab_natives.py)",
                   flush=True)
     natives_changed = False
-    source = natives_source(found, cursor) if found else '#include "overrides.h"\n'
+    # overrides.h exists only when the game has overrides (an app without any: CTGP-7's launcher)
+    source = natives_source(found, cursor) if found else '#include "recomp.h"\n'
     # CTRN_FORCE_ARGS=addr:reg,... (hex): a test reaching a place a player would take hours to (a stage, a level):
     # that function entered with that register set to the host's CTRN_FORCE_<ADDR> (hex, read when it runs: one
     # module for every value; unset, the game's own). A diagnosis: it makes the module again
