@@ -34,6 +34,9 @@ bool overlay_run(Look& look, const std::function<void(const Look&)>& apply, cons
 // Android: the menu is a picture of the bottom screen (320x240, bytes R G B A) the host puts in the game's own
 // framebuffer; null puts the game's picture back. Set by main.cpp
 extern std::function<void(const uint8_t*)> overlay_show;
+// the bottom screen's touch as the keyboard's frame last read it (main.cpp), in the screen's pixels
+struct Touch { bool down = false; int x = 0, y = 0; };
+extern Touch overlay_touch;
 #endif
 
 // the console's software keyboard, as a game opens it: what it shows and allows
@@ -44,10 +47,11 @@ struct KeyboardAsk {
   bool numbers = false, password = false, multiline = false;
   int valid = 0; // what the right button accepts: 0 anything, 1 not empty, 2 not empty nor blank, 3 not blank, 4 full length
 };
-// true when the keyboard can be shown over the game's window (Windows)
+// true when the keyboard can be shown: over the game's window (Windows), on the bottom screen (Android)
 bool keyboard_available();
-// the keyboard over the game's window, typed on the PC's keyboard: text, and the button pressed (its index from
-// the left); false once the game's window is closed. frame as for overlay_run
+// the keyboard over the game's window, typed on the PC's keyboard (Android: keys drawn on the bottom screen,
+// touched): text, and the button pressed (its index from the left); false once the game's window is closed. frame as
+// for overlay_run
 bool keyboard_run(const KeyboardAsk& ask, std::u16string& text, int& button, const std::function<bool(unsigned& buttons)>& frame);
 
 } // namespace host

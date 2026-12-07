@@ -1195,6 +1195,35 @@ int main(int argc, char** argv) {
   double idle_at = 0, engine_at = 0;
   const host::TestInput test_input;
   const host::Cheats cheats; // CTRN_CHEATS, CTRN_CHEATS_ON: none on by default
+#if defined(__ANDROID__)
+  // Android: a picture (320x240, bytes R G B A) in the bottom screen's framebuffer (stored a column at a time from the
+  // bottom, as save_screen reads it), for the in-game menu and the keyboard; the game's own bytes are kept the first
+  // time and put back by a null picture
+  const auto bottom_picture = [&](const pn_screen& s, std::vector<uint8_t>& kept, const uint8_t* rgba) {
+    static const uint32_t bpp[] = {4, 3, 2, 2, 2, 2, 2, 2};
+    const uint32_t f = s.format & 7, px = bpp[f], stride = s.stride ? s.stride : 240 * px, size = stride * 320;
+    if (!s.address) return;
+    if (kept.empty()) pn_sync_for_cpu(engine, s.address, size), pn_sync_for_cpu(engine, s.address, size);
+    uint8_t* fb = memory.physical(s.address, size);
+    if (!fb) return;
+    if (kept.empty()) kept.assign(fb, fb + size);
+    pn_cpu_wrote(engine, s.address, size); // before the write: what the GPU still owes memory there comes first
+    if (!rgba) std::memcpy(fb, kept.data(), size);
+    else
+      for (uint32_t x = 0; x < 320; ++x)
+        for (uint32_t y = 0; y < 240; ++y) {
+          const uint8_t* c = rgba + (y * 320 + x) * 4;
+          uint8_t* p = fb + x * stride + (239 - y) * px;
+          const uint16_t v = f == 2 ? uint16_t((c[0] >> 3) << 11 | (c[1] >> 2) << 5 | c[2] >> 3)
+                           : f == 3 ? uint16_t((c[0] >> 3) << 11 | (c[1] >> 3) << 6 | (c[2] >> 3) << 1 | 1)
+                                    : uint16_t((c[0] >> 4) << 12 | (c[1] >> 4) << 8 | (c[2] >> 4) << 4 | 15);
+          if (f == 0) p[0] = 0xFF, p[1] = c[2], p[2] = c[1], p[3] = c[0];
+          else if (f == 1) p[0] = c[2], p[1] = c[1], p[2] = c[0];
+          else p[0] = uint8_t(v), p[1] = uint8_t(v >> 8);
+        }
+    pn_cpu_flushed(engine, s.address, size); // the screen's picture made from these bytes is forgotten: made again
+  };
+#endif
 #if defined(_WIN32)
   static const char* watch_env = std::getenv("CTRN_WATCH_WRITE");
   if (watch_env) AddVectoredExceptionHandler(1, watch_writes), g_watch.kernel = &kernel, g_watch.module = &module;
@@ -1255,34 +1284,9 @@ int main(int argc, char** argv) {
           memory.write_any(0x1FF81080, &slider, 4);
         };
 #if defined(__ANDROID__)
-        // the menu's picture in the bottom screen's framebuffer (stored a column at a time from the bottom, as
-        // save_screen reads it), the game's own bytes kept and put back at the end
+        // the menu's picture in the bottom screen's framebuffer, the game's own bytes kept and put back at the end
         std::vector<uint8_t> kept;
-        host::overlay_show = [&](const uint8_t* rgba) {
-          static const uint32_t bpp[] = {4, 3, 2, 2, 2, 2, 2, 2};
-          const pn_screen& s = screens[1];
-          const uint32_t f = s.format & 7, px = bpp[f], stride = s.stride ? s.stride : 240 * px, size = stride * 320;
-          if (!s.address) return;
-          if (kept.empty()) pn_sync_for_cpu(engine, s.address, size), pn_sync_for_cpu(engine, s.address, size);
-          uint8_t* fb = memory.physical(s.address, size);
-          if (!fb) return;
-          if (kept.empty()) kept.assign(fb, fb + size);
-          pn_cpu_wrote(engine, s.address, size); // before the write: what the GPU still owes memory there comes first
-          if (!rgba) std::memcpy(fb, kept.data(), size);
-          else
-            for (uint32_t x = 0; x < 320; ++x)
-              for (uint32_t y = 0; y < 240; ++y) {
-                const uint8_t* c = rgba + (y * 320 + x) * 4;
-                uint8_t* p = fb + x * stride + (239 - y) * px;
-                const uint16_t v = f == 2 ? uint16_t((c[0] >> 3) << 11 | (c[1] >> 2) << 5 | c[2] >> 3)
-                                 : f == 3 ? uint16_t((c[0] >> 3) << 11 | (c[1] >> 3) << 6 | (c[2] >> 3) << 1 | 1)
-                                          : uint16_t((c[0] >> 4) << 12 | (c[1] >> 4) << 8 | (c[2] >> 4) << 4 | 15);
-                if (f == 0) p[0] = 0xFF, p[1] = c[2], p[2] = c[1], p[3] = c[0];
-                else if (f == 1) p[0] = c[2], p[1] = c[1], p[2] = c[0];
-                else p[0] = uint8_t(v), p[1] = uint8_t(v >> 8);
-              }
-          pn_cpu_flushed(engine, s.address, size); // the screen's picture made from these bytes is forgotten: made again
-        };
+        host::overlay_show = [&](const uint8_t* rgba) { bottom_picture(screens[1], kept, rgba); };
 #endif
         const bool stay = host::overlay_run(settings_look, apply_in_game, [&](unsigned& buttons) {
           pn_input now{};
@@ -1318,11 +1322,19 @@ int main(int argc, char** argv) {
         {
           auto lock = kernel.lock();
           const auto screens = gsp.screens();
+#if defined(__ANDROID__)
+          // the keyboard's picture on the bottom screen, as the in-game menu's; its keys are touched there
+          std::vector<uint8_t> kept;
+          host::overlay_show = [&](const uint8_t* rgba) { bottom_picture(screens[1], kept, rgba); };
+#endif
           open = services.keyboard_answer(kernel, [&](host::KeyboardAsk& ask, std::u16string& text, int& button) {
             return host::keyboard_run(ask, text, button, [&](unsigned& buttons) {
               pn_input now{};
               const bool still = pn_window_poll(window, &now) != 0;
               buttons = now.buttons;
+#if defined(__ANDROID__)
+              host::overlay_touch = {now.touching != 0, now.touch_x, now.touch_y};
+#endif
               if (still) pn_window_present(window, screens.data());
               return still;
             });
