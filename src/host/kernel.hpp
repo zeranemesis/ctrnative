@@ -306,6 +306,17 @@ public:
   uint32_t linear_base_ = 0x14000000;
   char name_[8] = {}; // the game's code set name
   Image image_{};     // the game's code set (Luma's GetProcessInfo 0x10001 to 0x10007)
+  // a console module that runs beside the game on a console with Luma, from the SD card's boot.firm (rosalina, pid
+  // 0x21): its code set in the base region, for MapProcessMemoryEx and GetProcessInfo; nothing of it runs here
+  struct SystemModule {
+    Image image{};
+    uint32_t physical = 0, span = 0; // its code set's pages, .text first, as at its addresses
+  };
+  bool rosalina_read_ = false;
+  std::unique_ptr<SystemModule> rosalina_;
+  uint32_t luma_version_ = 13u << 24 | 3u << 16 | 2u << 8; // SYSTEM_VERSION; the SD's boot.firm's when it says
+  uint32_t luma_commit_ = 0;                                // its commit hash (GetSystemInfo 0x10000, 1)
+  SystemModule* system_module(uint32_t pid);
   // the kernel as code run by Luma's CustomBackdoor sees it (make_kernel_view): 0 until one asks
   uint32_t svc_table_ = 0;
   void make_kernel_view();

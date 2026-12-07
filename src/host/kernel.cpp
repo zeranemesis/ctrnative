@@ -1,5 +1,9 @@
 #include "profiler.hpp"
 #include "kernel.hpp"
+#include "rom.hpp"
+
+#include <filesystem>
+#include <fstream>
 
 #include <algorithm>
 #include <array>
@@ -443,6 +447,79 @@ std::shared_ptr<Thread> Kernel::create_thread(uint32_t entry, uint32_t stack, ui
 #endif
   start_host_thread([](void* p) { the_kernel->thread_main(static_cast<Thread*>(p)); }, thread.get());
   return thread;
+}
+
+Kernel::SystemModule* Kernel::system_module(uint32_t pid) {
+  if (pid != 0x21) return nullptr;
+  if (!rosalina_read_) {
+    rosalina_read_ = true;
+    const char* user = std::getenv("CTRN_USER_DIR");
+    std::ifstream in(std::filesystem::path(user ? user : "user") / "sdmc" / "boot.firm", std::ios::binary);
+    const std::vector<uint8_t> firm{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    // its version, as its configuration menu's title says it ("Luma3DS v13.5 configuration")
+    const std::string text(firm.begin(), firm.end());
+    unsigned major, minor, build = 0;
+    for (size_t at = text.find("Luma3DS v"); at != std::string::npos; at = text.find("Luma3DS v", at + 1)) {
+      char tail[16] = {};
+      if (std::sscanf(text.c_str() + at, "Luma3DS v%u.%u.%u %15s", &major, &minor, &build, tail) == 4 ||
+          (build = 0, std::sscanf(text.c_str() + at, "Luma3DS v%u.%u %15s", &major, &minor, tail) == 3)) {
+        if (std::strcmp(tail, "configuration") == 0) {
+          luma_version_ = major << 24 | minor << 16 | build << 8;
+          break;
+        }
+      }
+    }
+    // its commit hash: its arm9 (the FIRM section loaded at 0x08000000) fills the kernel's CfwInfo from two words side
+    // by side, the hash then the version packed (major, minor, build, release flag); shortcut: found by that pattern,
+    // a build laid out otherwise answers 0
+    size_t arm9 = 0, arm9_end = 0;
+    for (int s = 0; s < 4 && firm.size() >= 0x100; ++s) {
+      uint32_t h[3];
+      std::memcpy(h, firm.data() + 0x40 + s * 0x30, sizeof h); // offset, load address, size
+      if (h[1] >> 20 == 0x080 && h[0] < firm.size() && h[2] <= firm.size() - h[0]) arm9 = h[0], arm9_end = h[0] + h[2];
+    }
+    for (const uint32_t release : {1u, 0u}) { // a release build first
+      const uint32_t packed = (luma_version_ >> 24) | (luma_version_ >> 16 & 0xFF) << 8 | (luma_version_ >> 8 & 0xFF) << 16 | release << 24;
+      for (size_t at = arm9 + 4; at + 4 <= arm9_end && !luma_commit_; at += 4) {
+        uint32_t word;
+        std::memcpy(&word, firm.data() + at, 4);
+        if (word == packed) {
+          std::memcpy(&luma_commit_, firm.data() + at - 4, 4);
+          break;
+        }
+      }
+    }
+    Rom rom;
+    if (firm_module(firm, "rosalina", rom)) {
+      auto u = [&](size_t at) { uint32_t v; std::memcpy(&v, rom.exheader.data() + at, 4); return v; };
+      auto m = std::make_unique<SystemModule>();
+      Image& image = m->image;
+      image.text_address = u(0x10), image.text_pages = u(0x14), image.ro_address = u(0x20), image.ro_pages = u(0x24);
+      image.data_address = u(0x30), image.data_pages = u(0x34), image.data_size = u(0x38), image.bss_size = u(0x3C);
+      std::memcpy(image.name, rom.exheader.data(), 8);
+      std::memcpy(&image.program_id, rom.exheader.data() + 0x200, 8);
+      const uint32_t end = (image.data_address + image.data_size + image.bss_size + 0xFFF) & ~0xFFFu;
+      if (image.ro_address >= image.text_address && image.data_address >= image.ro_address && end > image.data_address) {
+        m->span = end - image.text_address;
+        m->physical = allocate(kBase, m->span, false);
+        uint8_t* to = memory_.physical(m->physical, m->span);
+        std::memset(to, 0, m->span);
+        // a FIRM's module keeps its sections packed, byte sizes end to end (not page by page as a game's .code), each
+        // put on its pages with the rest of the page zero (CTGP-7's launcher checksums rosalina's .text, its size)
+        uint32_t offset = 0;
+        for (const auto [address, size] : {std::pair{image.text_address, u(0x18)}, std::pair{image.ro_address, u(0x28)},
+                                           std::pair{image.data_address, u(0x38)}}) {
+          const uint32_t bytes = std::min<uint32_t>(size, static_cast<uint32_t>(rom.code.size()) - std::min<uint32_t>(offset, static_cast<uint32_t>(rom.code.size())));
+          if (address - image.text_address + bytes <= m->span) std::memcpy(to + (address - image.text_address), rom.code.data() + offset, bytes);
+          offset += size;
+        }
+        rosalina_ = std::move(m);
+        std::printf("[host] Luma3DS %u.%u.%u (commit %08x) from the SD card's boot.firm: rosalina's code set (%u KiB)\n",
+                    luma_version_ >> 24, luma_version_ >> 16 & 0xFF, luma_version_ >> 8 & 0xFF, luma_commit_, rosalina_->span / 1024);
+      }
+    }
+  }
+  return rosalina_.get();
 }
 
 void Kernel::make_kernel_view() {
@@ -1762,13 +1839,22 @@ void Kernel::svc(Thread& self, uint32_t number) {
     } else if (r[1] == 0x20000) { // Citra's own type (are we in Citra?): Luma's kernel answers 0 with result 1
       r[0] = 1, r[1] = 0, r[2] = 0;
       break;
+    } else if (r[1] == 0x10000 && r[2] >= 0x400 && r[2] < 0x500) {
+      // Luma3DS's launchedPath: the FIRM it booted from as UTF-16 (u16[81]), 8 bytes from offset param - 0x400; booted by
+      // boot9strap from the SD card, "sdmc:/boot.firm"
+      static const char path[] = "sdmc:/boot.firm";
+      uint8_t launched[162] = {};
+      for (size_t i = 0; i + 1 < sizeof path; ++i) launched[i * 2] = static_cast<uint8_t>(path[i]);
+      const uint32_t offset = r[2] - 0x400;
+      if (offset < sizeof launched) std::memcpy(&value, launched + offset, std::min<uint32_t>(8, sizeof launched - offset));
     } else if (r[1] == 0x10000 && (r[2] <= 1 || (r[2] >= 0x200 && r[2] <= 0x203))) {
       // Luma3DS's own (CTGP-7 and its plugin loader need it): v13.3.2, a release build, on an old 3DS from the SD
       switch (r[2]) {
-      case 0: value = 13u << 24 | 3u << 16 | 2u << 8; break; // SYSTEM_VERSION(13, 3, 2)
+      case 0: system_module(0x21), value = luma_version_; break; // SYSTEM_VERSION(major, minor, build)
       case 0x200: value = 1; break;                          // isRelease
       case 0x203: value = 1; break;                          // isSdMode
-      default: value = 0; break;                             // 1 commit hash, 0x201 isN3DS, 0x202 needToInitSd
+      case 1: system_module(0x21), value = luma_commit_; break;
+      default: value = 0; break;                             // 0x201 isN3DS, 0x202 needToInitSd
       }
     } else {
       char why[80];
@@ -1806,10 +1892,13 @@ void Kernel::svc(Thread& self, uint32_t number) {
         r[0] = 0xD8E007F7; // invalid handle
         break;
       }
-      if (static_cast<Simple&>(*o).pid == 0x22) {
-        const uint32_t rw_pages = image_.data_pages + ((image_.bss_size + 0xFFF) >> 12);
-        const uint64_t values[7] = {image_.program_id, image_.text_pages * 0x1000ull, image_.ro_pages * 0x1000ull,
-                                    rw_pages * 0x1000ull, image_.text_address, image_.ro_address, image_.data_address};
+      const uint32_t pid = static_cast<Simple&>(*o).pid;
+      const SystemModule* module = system_module(pid);
+      if (pid == 0x22 || module) {
+        const Image& im = module ? module->image : image_;
+        const uint32_t rw_pages = im.data_pages + ((im.bss_size + 0xFFF) >> 12);
+        const uint64_t values[7] = {im.program_id, im.text_pages * 0x1000ull, im.ro_pages * 0x1000ull,
+                                    rw_pages * 0x1000ull, im.text_address, im.ro_address, im.data_address};
         value = values[r[2] - 0x10001];
         r[0] = kOk, r[1] = static_cast<uint32_t>(value), r[2] = static_cast<uint32_t>(value >> 32);
         break;
@@ -1876,6 +1965,16 @@ void Kernel::svc(Thread& self, uint32_t number) {
     // a system module's memory: none runs here, as on a console nothing is mapped where the launcher of CTGP-7 looks
     // (NTR CFW's place in the HOME Menu): the kernel's invalid address state
     if (pid_of(r[2]) != 0x22) {
+      // a module whose code set is here (rosalina): its pages mapped at the address asked, writable (Luma's
+      // MapProcessMemoryEx maps whole pages, the size cut down to them); anywhere else nothing is mapped
+      const SystemModule* module = system_module(pid_of(r[2]));
+      const uint32_t size = r[4] & ~0xFFFu, from = r[3] - (module ? module->image.text_address : 0);
+      if (pid_of(r[0]) == 0x22 && module && !(r[3] & 0xFFF) && !(r[1] & 0xFFF) && size && from < module->span &&
+          size <= module->span - from && !memory_.host(r[1])) {
+        memory_.map(r[1], module->physical + from, size, true);
+        r[0] = kOk;
+        break;
+      }
       r[0] = 0xE0A01BF5;
       break;
     }
@@ -1912,6 +2011,25 @@ void Kernel::svc(Thread& self, uint32_t number) {
     r[0] = result;
     break;
   }
+  case 0xA1: // Luma3DS's UnmapProcessMemoryEx(process, address, size): what MapProcessMemoryEx mapped there
+    memory_.unmap(r[1], r[2] & ~0xFFFu);
+    r[0] = kOk;
+    break;
+  case 0xB3: // Luma3DS's ControlProcess(process, op, a, b): 5 stops or starts a process's threads, which the host runs
+    if (r[1] == 5) { // the game's own (none of the console's modules run here)
+      r[0] = kOk;
+      break;
+    }
+    {
+      char why[64];
+      std::snprintf(why, sizeof why, "svc b3 (ControlProcess) op %u is not native yet", r[1]);
+      stop(why);
+      c.exit = EXIT_UNWIND;
+      return;
+    }
+  case 0x90: // Luma3DS's convertVAToPA(address, writeCheck): the physical address behind it (0 if none)
+    r[0] = memory_.to_physical(r[0]);
+    break;
   case 0x91: case 0x92: case 0x93: case 0x94: // Luma's cache flushes and invalidations: nothing to do natively
     r[0] = kOk;
     break;

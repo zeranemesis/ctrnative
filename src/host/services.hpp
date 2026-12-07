@@ -109,6 +109,22 @@ private:
   // nfc:u, the amiibo reader: the tag found and gone events, its state (GetStatus), mode, connection, the game's
   // data on the amiibo open
   bool nfc(Kernel& kernel, Thread& thread, uint32_t* command);
+  // plg:ldr, Luma3DS's plugin loader (Rosalina's, version 1.0.3): what a launcher sets for the next plugin it loads
+  bool plgldr(Kernel& kernel, uint32_t* command);
+  struct PluginLoader {
+    bool enabled = false, user_params = false;
+    uint8_t no_flash = 0, strategy = 0, persistent = 0;
+    uint32_t low_title_id = 0;
+    char path[256] = {};
+    uint32_t config[32] = {};
+    char plugin_path[256] = {}; // the plugin last loaded
+    // the functions handed to it (copied up to their NOP, 32 words at most) and their arguments
+    std::vector<uint32_t> exe_load, swap_save, swap_load;
+    uint32_t exe_load_pa = 0, exe_load_args[4] = {}, swap_args[4] = {};
+    char swap_file[256] = {};
+  } plg_;
+  std::shared_ptr<Arbiter> plg_arbiter_;
+  uint32_t plg_arbiter_handle_ = 0;
   void amiibo_found(Kernel& kernel);
   void amiibo_save();
   std::shared_ptr<Event> nfc_events_[2];

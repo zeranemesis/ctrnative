@@ -51,6 +51,32 @@ bool decompress_code(std::vector<uint8_t>& data) {
   return true;
 }
 
+bool firm_module(const std::vector<uint8_t>& firm, const char* name, Rom& out) {
+  for (size_t at = 0; at + 0x400 <= firm.size(); at += 0x200) { // its NCCHs sit on 0x200 boundaries
+    const uint8_t* h = firm.data() + at;
+    if (std::memcmp(h + 0x100, "NCCH", 4) != 0) continue;
+    const uint64_t size = uint64_t{u32(h + 0x104)} * 0x200;
+    if (at + size > firm.size() || u32(h + 0x180) < 0x400) continue;
+    const uint8_t* exheader = h + 0x200;
+    if (std::strncmp(reinterpret_cast<const char*>(exheader), name, 8) != 0) continue;
+    const uint64_t exefs = uint64_t{u32(h + 0x1A0)} * 0x200;
+    if (exefs + 0x200 > size) return false;
+    const uint8_t* table = h + exefs;
+    for (int i = 0; i < 10; ++i) {
+      if (std::strncmp(reinterpret_cast<const char*>(table + i * 16), ".code", 8) != 0) continue;
+      const uint32_t offset = u32(table + i * 16 + 8), code_size = u32(table + i * 16 + 12);
+      if (exefs + 0x200 + offset + code_size > size) return false;
+      out.exheader.assign(exheader, exheader + 0x800);
+      out.code.assign(table + 0x200 + offset, table + 0x200 + offset + code_size);
+      out.title = name;
+      std::memcpy(&out.title_id, h + 0x108, 8);
+      return !(exheader[0x0D] & 1) || decompress_code(out.code);
+    }
+    return false;
+  }
+  return false;
+}
+
 bool Rom::load(const std::string& path, std::string& error) {
   std::ifstream in(path, std::ios::binary);
   uint8_t header[0x200];
