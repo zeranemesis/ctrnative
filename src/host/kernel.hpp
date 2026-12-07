@@ -151,6 +151,9 @@ public:
   // code reached that has no translation: true when the host has it now (code the game wrote at run time, translated
   // again from what is there), the thread then goes on
   std::function<bool(uint32_t address)> on_missing_code;
+  // the instruction cache invalidated over [address, address + size) (svc 0x93, 0x94): code written may run now
+  std::function<void(uint32_t address, uint32_t size)> on_code_written;
+  bool game_code(uint32_t address) const { return address >= code_.text && address < code_.end; }
   // what the game asked of the 3DS system: svcs by number and return address,
   // service requests by service and command (what is left to make native)
   void report() const;
@@ -327,6 +330,8 @@ public:
   std::unique_ptr<SystemModule> rosalina_, loader_;
   uint32_t luma_version_ = 13u << 24 | 3u << 16 | 2u << 8; // SYSTEM_VERSION; the SD's boot.firm's when it says
   uint32_t luma_commit_ = 0;                                // its commit hash (GetSystemInfo 0x10000, 1)
+  std::shared_ptr<Event> layout_event_;                     // Luma's onMemoryLayoutChangeEvent (ControlProcess 2)
+  uint32_t layout_maps_ = 0;                                // the mappings it was last signaled at
   SystemModule* system_module(uint32_t pid);
   // rosalina's three 32-word function slots its plugin loader copies a caller's functions into (Luma's swapFunc.s:
   // saveSwapFunc 0, loadSwapFunc 1, loadExeFunc 2, each "bx lr" then 31 NOPs as built): their bytes in its code set's

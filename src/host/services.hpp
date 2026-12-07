@@ -125,6 +125,7 @@ private:
     char swap_file[256] = {};
   } plg_;
   bool add_code(Kernel& kernel, uint32_t base, const std::vector<uint8_t>& bytes, uint32_t entry);
+  uint32_t plg_words_ = 0;            // the plugin's event and reply words (physical), the loader's own page
   bool next_game_unpatched_ = false; // Luma's loader 0x100 (DisableNextGamePatch): no /luma/titles patch on the next game
   // a title's jump to another (APT PrepareToDoApplicationJump, DoApplicationJump): the title, its media and what a
   // console keeps across it, written for the next run (CTRN_HANDOFF) and read back by it (CTRN_JUMPED_FROM)
@@ -141,6 +142,7 @@ private:
 public:
   void read_jump(Kernel& kernel); // at start: a jump's state, when this run is one (CTRN_JUMPED_FROM)
   void load_plugin(Kernel& kernel); // at start, after read_jump: Luma's plugin for this game, when its loader is on
+  bool plugin_loaded() const { return plg_.plugin_path[0] != 0; }
 private:
   std::shared_ptr<Arbiter> plg_arbiter_;
   uint32_t plg_arbiter_handle_ = 0;
@@ -231,6 +233,8 @@ private:
     double owed = 0;
   } mic_;
   uint32_t library_applet_ = 0;
+  uint64_t debug_title_ = 0; // APT MapProgramIdForDebug's for the application (Azahar's), its media
+  uint32_t debug_media_ = 0;
 };
 
 } // namespace host

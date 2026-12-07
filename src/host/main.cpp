@@ -33,6 +33,7 @@
 #include <condition_variable>
 #include <mutex>
 #include <vector>
+#include <map>
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -458,9 +459,34 @@ int main(int argc, char** argv) {
   host::Memory memory;
   host::Module module;
   std::string error;
-  if (!module.load(argv[1], code.data(), image.text_address, image.code_size, error)) {
+  // a game a plugin hooks: its module translated from the code with branches to the hooks' relays
+  // (CTRN_TRANSLATED_CODE, tools/plugin_hooks.py); the game's memory keeps its own
+  std::vector<uint8_t> hooked_code;
+  if (const char* translated = std::getenv("CTRN_TRANSLATED_CODE")) {
+    std::ifstream in(translated, std::ios::binary);
+    hooked_code.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    if (hooked_code.size() != code.size()) hooked_code.clear();
+  }
+  if (!module.load(argv[1], hooked_code.empty() ? code.data() : hooked_code.data(), image.text_address,
+                   image.code_size, error)) {
     std::fprintf(stderr, "%s\n", error.c_str());
     return 2;
+  }
+  // the relays themselves (CTRN_PLUGIN_HOOKS: <modules>/<base>-<hash>, its .bin and its translation)
+  // shortcut: Module::add opens CTRN_MODULE_FILE on Android, upgrade when a plugin runs there
+  if (const char* hooks = std::getenv("CTRN_PLUGIN_HOOKS")) {
+    std::ifstream in(std::string(hooks) + ".bin", std::ios::binary);
+    const std::vector<uint8_t> relays{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    const uint32_t base = static_cast<uint32_t>(std::strtoul(std::filesystem::path(hooks).filename().string().c_str(), nullptr, 16));
+#if defined(_WIN32)
+    const std::string library = std::string(hooks) + ".dll";
+#else
+    const std::string library = std::string(hooks) + ".so";
+#endif
+    if (relays.empty() || !module.add(library, relays.data(), base, static_cast<uint32_t>(relays.size()), error)) {
+      std::fprintf(stderr, "the relays of the plugin's hooks: %s\n", relays.empty() ? "none" : error.c_str());
+      return 2;
+    }
   }
 #if defined(_WIN32)
   g_crash_module = &module;
@@ -1435,6 +1461,53 @@ int main(int argc, char** argv) {
         picture_at = at;
       }
       last_top = screens[0].address;
+      // a plugin's writes into the game's .text (its hooks, CTRPF's: a branch to it, written before the game runs):
+      // the translation is of the code before them. Once a second, the words that differ from the code loaded; some
+      // not among the writes this translation has (CTRN_PLUGIN_CODE, "address word" lines) and the same two checks
+      // in a row: all written, saved there with the others for ctrn.py to translate the code with them. The game's
+      // memory keeps the code as loaded: a hook copies the instructions it replaces from there. No plugin this time:
+      // none saved, the code translated without them again
+      // shortcut: a hook the plugin takes out again still runs translated, upgrade when a plugin turns hooks off
+      if (static const char* plugin_code = std::getenv("CTRN_PLUGIN_CODE"); plugin_code && frames % 60 == 0) {
+        static const std::map<uint32_t, uint32_t> translated = [] {
+          std::map<uint32_t, uint32_t> writes;
+          std::ifstream in(plugin_code);
+          for (uint32_t address, word; in >> std::hex >> address >> word;) writes[address] = word;
+          return writes;
+        }();
+        const auto save = [&](const std::map<uint32_t, uint32_t>& writes) {
+          if (std::FILE* f = std::fopen(plugin_code, "w")) {
+            for (const auto& [address, word] : writes) std::fprintf(f, "%08X %08X\n", address, word);
+            std::fclose(f);
+            std::printf("[host] the plugin's writes into the game's code: %zu words\n", writes.size());
+            kernel.stop("the plugin's writes into the code saved for translation");
+          }
+        };
+        if (!services.plugin_loaded() && !translated.empty()) save({});
+        static std::vector<std::pair<uint32_t, uint32_t>> before;
+        std::vector<std::pair<uint32_t, uint32_t>> now;
+        bool fresh = false;
+        const uint32_t size = std::min<uint32_t>(image.text_pages * 0x1000u, static_cast<uint32_t>(code.size())) & ~3u;
+        for (uint32_t page = 0; page < size; page += 0x1000) {
+          const uint32_t length = std::min(0x1000u, size - page);
+          const uint8_t* at = memory.host(image.text_address + page);
+          if (!at || !std::memcmp(at, code.data() + page, length)) continue;
+          for (uint32_t o = 0; o < length; o += 4) {
+            uint32_t was, is;
+            std::memcpy(&was, code.data() + page + o, 4), std::memcpy(&is, at + o, 4);
+            if (is == was) continue;
+            now.emplace_back(image.text_address + page + o, is);
+            const auto known = translated.find(now.back().first);
+            fresh |= known == translated.end() || known->second != is;
+          }
+        }
+        if (fresh && now == before) {
+          std::map<uint32_t, uint32_t> writes = translated;
+          for (const auto& [address, word] : now) writes[address] = word;
+          save(writes);
+        }
+        before = std::move(now);
+      }
       if (shot_every && frames >= shot_start && frames % shot_every == 0) {
         char name[32];
         std::snprintf(name, sizeof name, "/f%06llu.ppm", static_cast<unsigned long long>(frames));

@@ -1497,6 +1497,9 @@ void Kernel::svc(Thread& self, uint32_t number) {
     }
     break;
   }
+  case 0x7D: // QueryProcessMemory(_, _, process, address): the game's process is the one here (CTGP-7's plugin)
+    r[2] = r[3];
+    [[fallthrough]];
   case 0x02: { // QueryMemory(_, _, address) -> base, size, permission, state, page flags
     // what the console says of the block of pages around address that share a kind: the game's code
     // (text RX, read-only data R, data and bss RW, all "Code"), the linear heap ("Continuous", 7), the
@@ -1920,9 +1923,18 @@ void Kernel::svc(Thread& self, uint32_t number) {
       for (int k = kApplication; k <= kBase; ++k)
         if (r[2] == 0 || r[2] == static_cast<uint32_t>(k + 1))
           for (bool used : regions_[k].used) value += used * 0x1000ull;
-    } else if (r[1] == 0x20000) { // Citra's own type (are we in Citra?): Luma's kernel answers 0 with result 1
-      r[0] = 1, r[1] = 0, r[2] = 0;
+    } else if (r[1] == 0x10001) { // Luma's New 3DS information (clock rates, L2C): an old 3DS has none, its enum error
+      r[0] = 0xF8C007F4, r[1] = 0, r[2] = 0;
       break;
+    } else if (r[1] == 0x20000) { // Citra's own type (are we in Citra?): Luma's kernel answers 0 with result 1
+      // CTRN_EMULATOR_ID=2: answered as Azahar does (its id for param 0, success), for what ships an emulator build
+      // of its own (CTGP-7's dataCitra: its console build checks Luma's kernel and rosalina's code, which are not here)
+      static const char* emulator = std::getenv("CTRN_EMULATOR_ID");
+      if (!emulator) {
+        r[0] = 1, r[1] = 0, r[2] = 0;
+        break;
+      }
+      value = r[2] == 0 ? std::strtoul(emulator, nullptr, 0) : 0; // shortcut: its tick, speed and build names 0
     } else if (r[1] == 0x10000 && r[2] >= 0x400 && r[2] < 0x500) {
       // Luma3DS's launchedPath: the FIRM it booted from as UTF-16 (u16[81]), 8 bytes from offset param - 0x400; booted by
       // boot9strap from the SD card, "sdmc:/boot.firm"
@@ -1931,10 +1943,11 @@ void Kernel::svc(Thread& self, uint32_t number) {
       for (size_t i = 0; i + 1 < sizeof path; ++i) launched[i * 2] = static_cast<uint8_t>(path[i]);
       const uint32_t offset = r[2] - 0x400;
       if (offset < sizeof launched) std::memcpy(&value, launched + offset, std::min<uint32_t>(8, sizeof launched - offset));
-    } else if (r[1] == 0x10000 && (r[2] <= 1 || (r[2] >= 0x200 && r[2] <= 0x203))) {
+    } else if (r[1] == 0x10000 && (r[2] <= 1 || r[2] == 0x101 || (r[2] >= 0x200 && r[2] <= 0x203))) {
       // Luma3DS's own (CTGP-7 and its plugin loader need it): v13.3.2, a release build, on an old 3DS from the SD
       switch (r[2]) {
       case 0: system_module(0x21), value = luma_version_; break; // SYSTEM_VERSION(major, minor, build)
+      case 0x101: value = 0x284; break;                      // rosalinaMenuCombo: Luma's own, L + Down + Select
       case 0x200: value = 1; break;                          // isRelease
       case 0x203: value = 1; break;                          // isSdMode
       case 1: system_module(0x21), value = luma_commit_; break;
@@ -2090,6 +2103,9 @@ void Kernel::svc(Thread& self, uint32_t number) {
     r[0] = 0xF8C007F4; // launcher still tries): not implemented
     break;
   case 0x80: { // Luma3DS's CustomBackdoor(function, a, b, c): function(a, b, c) in kernel mode, its result back
+    // the host answering as an emulator (CTRN_EMULATOR_ID): as that one, which has none (Azahar: nothing done, the
+    // registers as they were); a plugin's emulator build counts on it (CTGP-7's, its KProcess edits)
+    if (static const bool emulator = std::getenv("CTRN_EMULATOR_ID") != nullptr; emulator) break;
     make_kernel_view();
     const Context saved = c;
     const uint32_t function = r[0];
@@ -2140,6 +2156,17 @@ void Kernel::svc(Thread& self, uint32_t number) {
       r[0] = kOk;
       break;
     }
+    if (r[1] == 2) { // GET_ON_MEMORY_CHANGE_EVENT -> *a: a new handle to the process's one-shot event, signaled at the
+      // return of a svc that mapped memory (the process is the game's, the only one here)
+      if (!layout_event_) layout_event_ = std::make_shared<Event>(), layout_maps_ = memory_.maps();
+      memory_.write32(r[2], add_handle(layout_event_));
+      r[0] = kOk;
+      break;
+    }
+    if (r[1] > 5) { // not one of Luma's (13.x has ops 0-5): its default, nothing done
+      r[0] = 0xF8C007F4;
+      break;
+    }
     {
       char why[64];
       std::snprintf(why, sizeof why, "svc b3 (ControlProcess) op %u is not native yet", r[1]);
@@ -2149,6 +2176,13 @@ void Kernel::svc(Thread& self, uint32_t number) {
     }
   case 0x7C: // KernelSetState(type, a, b, c)
     if (r[0] == 0x10080) { // Luma3DS's: Rosalina's thread redirection off or on; no Rosalina thread runs here
+      r[0] = kOk;
+      break;
+    }
+    // Azahar's own, the host answering as it (CTRN_EMULATOR_ID): its speed in percent (a, 0xFFFF the player's)
+    // shortcut: the game's pace kept, upgrade when a game's request for another speed shows
+    if (r[0] == 0x20000 && std::getenv("CTRN_EMULATOR_ID")) {
+      std::printf("[host] the game asks the emulator for a speed of %u%% (kept as it is)\n", r[1] & 0xFFFF);
       r[0] = kOk;
       break;
     }
@@ -2162,7 +2196,11 @@ void Kernel::svc(Thread& self, uint32_t number) {
   case 0x90: // Luma3DS's convertVAToPA(address, writeCheck): the physical address behind it (0 if none)
     r[0] = memory_.to_physical(r[0]);
     break;
-  case 0x91: case 0x92: case 0x93: case 0x94: // Luma's cache flushes and invalidations: nothing to do natively
+  case 0x93: case 0x94: // Luma's instruction cache invalidations (range, all): code written runs from now on
+    if (on_code_written) number == 0x93 ? on_code_written(r[0], r[1]) : on_code_written(0, 0xFFFFFFFF);
+    r[0] = kOk;
+    break;
+  case 0x91: case 0x92: // Luma's data cache flushes: nothing to do natively
     r[0] = kOk;
     break;
   case 0x11: // GetCurrentProcessorNumber -> the core the thread runs on
@@ -2171,6 +2209,18 @@ void Kernel::svc(Thread& self, uint32_t number) {
   case 0x35: // GetProcessId -> 0x22
     r[0] = kOk, r[1] = 0x22;
     break;
+  case 0x34: { // OpenThread(_, process, id) -> handle: a thread of the game's process (the only one here), by its id
+    // (CTGP-7's plugin)
+    const auto found = std::find_if(threads_.begin(), threads_.end(), [&](const auto& t) {
+      return t->id == r[2] && t->state != Thread::State::Dead;
+    });
+    if (found == threads_.end()) {
+      r[0] = 0xD9001BF7; // shortcut: not found told apart from the console's exact result, upgrade when a game checks it
+      break;
+    }
+    r[0] = kOk, r[1] = add_handle(*found);
+    break;
+  }
   case 0x37: { // GetThreadId(_, handle) -> id
     auto o = resolve(r[1]);
     if (!o || o->kind != Object::Kind::Thread) {
@@ -2226,6 +2276,11 @@ void Kernel::svc(Thread& self, uint32_t number) {
     c.exit = EXIT_UNWIND;
     return;
   }
+  }
+  if (layout_event_ && memory_.maps() != layout_maps_) { // Luma's signalSvcReturn: the layout changed during it
+    layout_maps_ = memory_.maps();
+    signal(*layout_event_, true);
+    yield();
   }
   if (stopped_) c.exit = EXIT_UNWIND;
 }

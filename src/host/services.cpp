@@ -488,6 +488,10 @@ bool Services::handle(Kernel& kernel, Thread& thread, const std::string& service
         const char* user = std::getenv("CTRN_USER_DIR");
         const std::filesystem::path file = std::filesystem::path(user ? user : "user") / "sdmc" / read_path(kernel, c[5], c[6], c[12]);
         std::error_code ignored;
+        if (std::filesystem::is_directory(file, ignored)) { // a folder is not a file (CTGP-7's plugin asks it)
+          c[0] = header(command, 1, 0), c[1] = 0xC92044FA;
+          return true;
+        }
         if (!std::filesystem::exists(file, ignored)) {
           if (!(c[7] & 4)) { // no create flag
             c[0] = header(command, 1, 0), c[1] = 0xC8804470;
@@ -568,6 +572,12 @@ bool Services::handle(Kernel& kernel, Thread& thread, const std::string& service
       }
       const std::filesystem::path file = found->second / read_path(kernel, c[4], c[5], c[9]);
       std::error_code ignored;
+      // a folder is not a file: the SD card's result
+      // shortcut: the same for the other archives, upgrade when a game tells them apart
+      if (std::filesystem::is_directory(file, ignored)) {
+        c[0] = header(command, 1, 0), c[1] = 0xC92044FA;
+        return true;
+      }
       if (!std::filesystem::exists(file, ignored)) {
         if (!(flags & 4)) { // no create flag
           c[0] = header(command, 1, 0), c[1] = 0xC8804470;
@@ -1005,7 +1015,16 @@ bool Services::apt(Kernel& kernel, Thread& thread, uint32_t* c) {
   case 0x0004: reply(c, command); return true;                           // Enable, Finalize
   case 0x0005: reply(c, command, {0, 0, 0x101, 0x300}); return true;     // GetAppletManInfo
   case 0x0006:                                                          // GetAppletInfo
-    reply(c, command, {uint32_t(program_id), uint32_t(program_id >> 32), 0, 1, 1, 0});
+    if (c[1] == 0x300 && debug_title_) // the application's as MapProgramIdForDebug set it
+      reply(c, command, {uint32_t(debug_title_), uint32_t(debug_title_ >> 32), debug_media_, 1, 1, 0});
+    else
+      reply(c, command, {uint32_t(program_id), uint32_t(program_id >> 32), 0, 1, 1, 0});
+    return true;
+  case 0x0011: // MapProgramIdForDebug(applet, title): a console's does nothing; Azahar's, the host answering as it
+    // (CTRN_EMULATOR_ID), gives the applet that title, its media the title's top byte (CTGP-7's plugin: its launcher's)
+    if (c[1] == 0x300 && std::getenv("CTRN_EMULATOR_ID"))
+      debug_title_ = (c[2] | uint64_t{c[3]} << 32) & 0x00FFFFFFFFFFFFFFull, debug_media_ = c[3] >> 24;
+    reply(c, command);
     return true;
   case 0x0009: reply(c, command, {c[1] != 0x400 || library_applet_ ? 1u : 0u}); return true; // IsRegistered
   case 0x000B: reply(c, command, {0}); return true;                      // InquireNotification: none
@@ -2529,20 +2548,62 @@ bool Services::add_code(Kernel& kernel, uint32_t base, const std::vector<uint8_t
   const std::filesystem::path library = stem.string() + ".so";
 #endif
   std::error_code ignored;
+  // the code there now against what was added there before: the entry may run from one of them as it is
+  module->refresh_added(base, bytes.data(), static_cast<uint32_t>(bytes.size()));
+  if (module->lookup(entry) || module->lookup(entry | 1)) return true;
   if (std::filesystem::exists(library, ignored)) {
     std::string error;
-    if (module->add(library.string(), bytes.data(), base, static_cast<uint32_t>(bytes.size()), error)) return true;
+    // the entry wanted among what it translated (a function first run now, past its hints: learned below)
+    if (module->add(library.string(), bytes.data(), base, static_cast<uint32_t>(bytes.size()), error, entry)) return true;
     std::printf("[host] %s: %s\n", library.string().c_str(), error.c_str());
   }
+  // the same code with other data around it (a plugin's own memory, its variables changing from run to run): one
+  // translated before at that base, the newest first, when the code it translated is there as it was
+  char prefix[16];
+  std::snprintf(prefix, sizeof prefix, "%08x-", base);
+  std::vector<std::filesystem::path> before;
+  for (const auto& entry : std::filesystem::directory_iterator(dir, ignored)) {
+    const std::string file = entry.path().filename().string();
+    if (file.rfind(prefix, 0) == 0 && entry.path().extension() == library.extension() && entry.path() != library)
+      before.push_back(entry.path());
+  }
+  std::sort(before.begin(), before.end(), [](const auto& a, const auto& b) {
+    std::error_code e;
+    return std::filesystem::last_write_time(a, e) > std::filesystem::last_write_time(b, e);
+  });
+  // (its functions whose code changed left stale; the one wanted, entry, must be there as it is now)
+  for (const auto& older : before) {
+    std::string error;
+    if (module->add(older.string(), bytes.data(), base, static_cast<uint32_t>(bytes.size()), error, entry)) return true;
+  }
+  // translated before from these very bytes without that entry: one more hint, built again
+  bool hint_added = false;
+  if (std::filesystem::exists(stem.string() + ".hints", ignored)) {
+    bool known = false;
+    std::ifstream hints(stem.string() + ".hints");
+    for (std::string word; !known && hints >> word;) known = std::strtoul(word.c_str(), nullptr, 16) == entry;
+    hints.close();
+    if (!known) std::ofstream(stem.string() + ".hints", std::ios::app) << std::hex << std::uppercase << entry << "\n";
+    hint_added = !known;
+  }
   const char* rebuilt = std::getenv("CTRN_MODULES_REBUILT");
-  if (std::filesystem::exists(library, ignored) &&
+  if (!hint_added && std::filesystem::exists(library, ignored) &&
       (";" + std::string(rebuilt ? rebuilt : "") + ";").find(";" + std::string(name) + ";") != std::string::npos)
     return false; // built again this start and still not right: the launcher's to learn
   std::filesystem::create_directories(dir, ignored);
   std::ofstream(stem.string() + ".bin", std::ios::binary)
       .write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-  if (!std::filesystem::exists(stem.string() + ".hints", ignored))
-    std::ofstream(stem.string() + ".hints") << std::hex << std::uppercase << entry << "\n";
+  // its function starts: the entry, and those learned at that base before (code a plugin writes in its memory as it
+  // runs, at places that change: all of them in the one translation). One that is data in these bytes is translated
+  // too, and stale (Module::refresh), never run
+  if (!std::filesystem::exists(stem.string() + ".hints", ignored)) {
+    std::ofstream hints(stem.string() + ".hints");
+    hints << std::hex << std::uppercase << entry << "\n";
+    for (const auto& older : before) {
+      std::ifstream known(std::filesystem::path(older).replace_extension(".hints"));
+      for (std::string word; known >> word;) hints << word << "\n";
+    }
+  }
   kernel.stop("code " + std::string(name) + " saved for translation");
   return false;
 }
@@ -2589,7 +2650,18 @@ void Services::load_plugin(Kernel& kernel) {
   bool compatible = targets == 0;
   for (uint32_t i = 0; i < targets && !compatible; ++i) compatible = u32(targets_at + i * 4) == low;
   if (!compatible) return fail("not for this title");
-  if (flags & 1) return fail("its own load function (embedded) is not native yet");
+  if (flags & 1) { // Luma's Read_3gx_EmbeddedPayloads: its own load function (up to a NOP) and arguments, over the launcher's
+    uint8_t* to = kernel.rosalina_slot(2);
+    if (!to) return fail("no rosalina (Luma's boot.firm on the SD card) to hold its load function");
+    int i = 0;
+    for (const uint32_t at = u32(0x74); i < 32 && u32(at + i * 4) != 0xE320F000u; ++i) {
+      const uint32_t word = u32(at + i * 4);
+      std::memcpy(to + i * 4, &word, 4);
+    }
+    if (i == 32) return fail("invalid save/load payloads (its load function has no end)");
+    for (int k = 0; k < 4; ++k) plg_.exe_load_args[k] = u32(0x38 + k * 4);
+    plg_.exe_load_set = true;
+  }
   const uint32_t sizes[] = {5u << 20, 2u << 20, 10u << 20, 5u << 20}, block = sizes[flags >> 2 & 3];
   const uint32_t size = code_size + rodata_size + data_size;
   const uint32_t exe = (0x100 + size + bss_size + 0x1000) & ~0xFFFu;
@@ -2609,7 +2681,8 @@ void Services::load_plugin(Kernel& kernel) {
   // Luma's kernel maps the physical memory at its address | 0x80000000 in every process (its hook runs there, the
   // plugin writes through it)
   for (const auto [at, size] : {std::pair{Memory::kFcram, Memory::kFcramSize}, std::pair{Memory::kVram, Memory::kVramSize},
-                                std::pair{Memory::kDspRam, Memory::kDspRamSize}, std::pair{Memory::kAxi, Memory::kAxiSize}})
+                                std::pair{Memory::kDspRam, Memory::kDspRamSize}, std::pair{Memory::kAxi, Memory::kAxiSize},
+                                std::pair{Memory::kGpuIo, Memory::kGpuIoSize}})
     kernel.memory().map(at | 0x80000000u, at, size, true);
   kernel.memory().map(0x07000000, physical, exe, true);
   kernel.memory().map(heap, physical + exe, heap_size, true);
@@ -2639,8 +2712,15 @@ void Services::load_plugin(Kernel& kernel) {
   uint8_t header[0x100] = {};
   auto put = [&](uint32_t at, uint32_t v) { std::memcpy(header + at, &v, 4); };
   put(0x00, 0x24584733), put(0x04, u32(0x08)), put(0x08, heap), put(0x0C, heap_size), put(0x10, exe);
-  // the event and reply words are rosalina's (physical addresses there): shortcut: none here (0), no event sent,
-  // upgrade when the plugin waits for one (sleep, HOME Menu, exit)
+  // the event and reply words are rosalina's, given as their physical address | 0x80000000 (Luma's PA_FROM_VA_PTR,
+  // through the kernel's mirror): here two words of a page of the loader's own, the event PLG_OK (0) as Luma leaves
+  // it at load (CTGP-7's plugin works on them atomically: 0 there, it read address 0). Shortcut: no event sent
+  // after, upgrade when sleep, the HOME Menu or exit are told to the plugin
+  if (!plg_words_) plg_words_ = kernel.allocate(Kernel::kBase, 0x1000, false);
+  if (plg_words_) {
+    std::memset(kernel.memory().physical(plg_words_, 8), 0, 8);
+    put(0x18, plg_words_ | 0x80000000u), put(0x1C, (plg_words_ + 4) | 0x80000000u);
+  }
   const uint64_t timeout = 10000000000ull;
   std::memcpy(header + 0x28, &timeout, 8);
   if (from_user) std::memcpy(header + 0x80, plg_.config, sizeof plg_.config);
@@ -2652,10 +2732,31 @@ void Services::load_plugin(Kernel& kernel) {
   // Luma's hook at the game's entry calls the plugin's
   kernel.run_first(0x07000100);
   // the plugin unpacks more of itself over its code: what is there then translated, its old translation dropped
+  // code it wrote into memory of its own (CTGP-7's: branches at 01e80000, where a svc of the game's now goes, to its
+  // hooks' code in its heap): the mapped pages around it as they are, at most 8 each side (not a whole heap),
+  // translated apart the same way
   kernel.on_missing_code = [this, &kernel, exe](uint32_t address) {
-    if (address - 0x07000000 >= exe) return false;
-    const uint8_t* now = kernel.memory().physical(kernel.memory().to_physical(0x07000000), exe);
-    return now && add_code(kernel, 0x07000000, std::vector<uint8_t>(now, now + exe), address & ~1u);
+    if (address - 0x07000000 < exe) {
+      const uint8_t* now = kernel.memory().physical(kernel.memory().to_physical(0x07000000), exe);
+      return now && add_code(kernel, 0x07000000, std::vector<uint8_t>(now, now + exe), address & ~1u);
+    }
+    if (address < 0x00100000 || kernel.game_code(address)) return false;
+    uint8_t* const* pages = kernel.memory().read_pages();
+    uint32_t first = address >> 12, last = first;
+    if (!pages[first]) return false;
+    while (first > 0 && pages[first - 1] && (address >> 12) - first < 8) --first;
+    while (last < 0xFFFFF && pages[last + 1] && last - (address >> 12) < 8) ++last;
+    std::vector<uint8_t> bytes((last - first + 1) << 12);
+    kernel.memory().read(first << 12, bytes.data(), static_cast<uint32_t>(bytes.size()));
+    return add_code(kernel, first << 12, bytes, address & ~1u);
+  };
+  // code it writes over its own and runs once it invalidated the instruction cache (CTGP-7's: more of itself
+  // unpacked as the menu comes): what was translated before no longer what is there, that is translated
+  kernel.on_code_written = [this, &kernel, exe](uint32_t address, uint32_t size) {
+    if (address >= 0x07000000 + exe || address + uint64_t{size} <= 0x07000000) return;
+    // its functions whose code changed left stale: the first one entered is translated anew (on_missing_code)
+    if (const uint8_t* now = kernel.memory().physical(kernel.memory().to_physical(0x07000000), exe))
+      module->refresh_added(0x07000000, now, exe);
   };
   std::printf("[host] plugin %s loaded (checksum %08x): its entry runs before the game's\n", path.string().c_str(), sum);
 }
@@ -2905,6 +3006,16 @@ bool Services::plgldr(Kernel& kernel, uint32_t* c) {
     // PLG_STRATEGY_MODE3: loader's override makes the next game start in memory mode 3 (SYSMODE_DEV2, 80 MiB for the
     // application); kept in plg_.strategy for when that game starts
     reply(c, command);
+    return true;
+  }
+  case 6: case 7: { // a plugin's message, an error's with its code (CTGP-7's when what it reads is not as it wrote it)
+    // shortcut: to the log only; Luma draws it on the screens and waits for a button, upgrade with an overlay
+    std::string title(c[command == 7 ? 2 : 1] >> 4, '\0'), body(c[command == 7 ? 4 : 3] >> 4, '\0');
+    kernel.memory().read(c[command == 7 ? 3 : 2], title.data(), static_cast<uint32_t>(title.size()));
+    kernel.memory().read(c[command == 7 ? 5 : 4], body.data(), static_cast<uint32_t>(body.size()));
+    if (command == 7) std::fprintf(stderr, "[plugin] error %08X: %s\n%s\n", c[1], title.c_str(), body.c_str());
+    else std::fprintf(stderr, "[plugin] %s\n%s\n", title.c_str(), body.c_str());
+    c[0] = header(command, 1, 0), c[1] = kOk;
     return true;
   }
   case 8: c[0] = header(8, 2, 0), c[1] = kOk, c[2] = 0x01000300; return true; // PLGLDR_VERSION 1.0.3
