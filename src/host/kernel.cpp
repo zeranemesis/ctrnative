@@ -87,6 +87,12 @@ namespace host {
 namespace {
 
 constexpr uint32_t kExitMagic = 0xFFFFFFF0; // lr of a new thread: returning there ends it
+constexpr uint32_t kBackdoorMagic = 0xFFFFFFE0; // lr of a function CustomBackdoor runs: its return
+// the kernel as code run in kernel mode sees it (Luma's CustomBackdoor, make_kernel_view): where Luma after 10.1.2
+// leaves it (0x40000000 before), the SVC exception's entry, the svc table (one word a svc, its handler) and the
+// current process
+constexpr uint32_t kKernelCode = 0x70000000, kSvcTable = kKernelCode + 0x800, kSvcHandlers = kKernelCode + 0xC00;
+constexpr uint32_t kKernelProcess = kKernelCode + 0x1000, kCoreContext = 0xFFFF9000;
 constexpr uint32_t kTlsBase = 0x1FF82000, kTlsStride = 0x200;
 constexpr int32_t kBudget = 1 << 20;        // instructions between looks at the scheduler
 // fixed step: what a slice of kBudget instructions costs the game's time. kSvcNanoseconds (1 us, about 268 cycles)
@@ -305,6 +311,7 @@ void Kernel::release(uint32_t physical, uint32_t size) {
 
 void Kernel::load(const Image& image) {
   std::memcpy(name_, image.name, 8);
+  image_ = image;
   // FCRAM: the application's, the system's (up to 32 MiB), the base region
   const uint32_t app = image.app_memory, system = std::min(Memory::kFcramSize - app, 32u << 20);
   regions_[kApplication] = {Memory::kFcram, app, std::vector<bool>(app / 0x1000)};
@@ -436,6 +443,27 @@ std::shared_ptr<Thread> Kernel::create_thread(uint32_t entry, uint32_t stack, ui
 #endif
   start_host_thread([](void* p) { the_kernel->thread_main(static_cast<Thread*>(p)); }, thread.get());
   return thread;
+}
+
+void Kernel::make_kernel_view() {
+  if (svc_table_) return;
+  for (const uint32_t at : {kKernelCode, kKernelProcess, kCoreContext}) {
+    const uint32_t physical = allocate(kBase, 0x1000, false);
+    std::memset(memory_.physical(physical, 0x1000), 0, 0x1000);
+    memory_.map(at, physical, 0x1000, true);
+  }
+  // the SVC exception's entry: the ARM exception prologue, then the svc table's address loaded into r8
+  const uint32_t entry[5] = {0xF96D0513,  // srsdb sp!, #0x13
+                             0xE94D6F00,  // stmdb sp, {r8-lr}^
+                             0xE24DD018,  // sub sp, sp, #0x18
+                             0xE14F9000,  // mrs r9, spsr
+                             0xE59F8020}; // ldr r8, [pc, #0x20]: the word at +0x38
+  for (uint32_t i = 0; i < 5; ++i) memory_.write32(kKernelCode + i * 4, entry[i]);
+  memory_.write32(kKernelCode + 0x38, kSvcTable);
+  for (uint32_t i = 0; i < 0x80; ++i) memory_.write32(kSvcTable + i * 4, kSvcHandlers + i * 4);
+  // the core's context: the current process (a KProcess with no debugger attached, its fields zero)
+  memory_.write32(kCoreContext + 4, kKernelProcess);
+  svc_table_ = kSvcTable;
 }
 
 void Kernel::map_tls(Thread& thread) {
@@ -1240,6 +1268,12 @@ void Kernel::svc(Thread& self, uint32_t number) {
   auto signed64 = [](uint32_t low, uint32_t high) { return static_cast<int64_t>(uint64_t{high} << 32 | low); };
   // a state change: whoever should run now runs (only higher priority preempts)
   auto yield = [&] { reschedule(self, lock); };
+  // the svc table as kernel code left it: a svc whose word holds another's handler runs that one (CTGP-7's launcher
+  // points its debug svcs at GetCurrentProcessorNumber's)
+  if (svc_table_ && number < 0x80) {
+    const uint32_t handler = memory_.read32(svc_table_ + number * 4), index = (handler - kSvcHandlers) / 4;
+    if (handler != kSvcHandlers + number * 4 && handler >= kSvcHandlers && index < 0x80 && !(handler & 3)) number = index;
+  }
 
   switch (number) {
   case 0x01: { // ControlMemory(op, addr0, addr1, size, perm) -> address
@@ -1765,6 +1799,22 @@ void Kernel::svc(Thread& self, uint32_t number) {
       r[0] = kOk, r[1] = static_cast<uint32_t>(value), r[2] = static_cast<uint32_t>(value >> 32);
       break;
     }
+    // Luma3DS's, of the game's code set: title id, .text/.rodata/.data+.bss sizes, their addresses
+    if (r[2] >= 0x10001 && r[2] <= 0x10007) {
+      auto o = resolve(r[1]);
+      if (!o || o->kind != Object::Kind::Process) {
+        r[0] = 0xD8E007F7; // invalid handle
+        break;
+      }
+      if (static_cast<Simple&>(*o).pid == 0x22) {
+        const uint32_t rw_pages = image_.data_pages + ((image_.bss_size + 0xFFF) >> 12);
+        const uint64_t values[7] = {image_.program_id, image_.text_pages * 0x1000ull, image_.ro_pages * 0x1000ull,
+                                    rw_pages * 0x1000ull, image_.text_address, image_.ro_address, image_.data_address};
+        value = values[r[2] - 0x10001];
+        r[0] = kOk, r[1] = static_cast<uint32_t>(value), r[2] = static_cast<uint32_t>(value >> 32);
+        break;
+      }
+    }
     switch (r[2]) {
     case 0: case 2: { // the memory the process uses (2: its private memory, which is all of it here)
       uint64_t pages = 0;
@@ -1776,8 +1826,10 @@ void Kernel::svc(Thread& self, uint32_t number) {
     case 21: value = linear_base_; break;                  // the linear heap's start
     case 22: value = linear_base_ + regions_[kApplication].size; break; // its end
     default: {
-      char why[64];
-      std::snprintf(why, sizeof why, "svc 2b (GetProcessInfo) type %u is not native yet", r[2]);
+      char why[96];
+      auto o = resolve(r[1]);
+      std::snprintf(why, sizeof why, "svc 2b (GetProcessInfo) type %x of process %d is not native yet", r[2],
+                    o && o->kind == Object::Kind::Process ? static_cast<int>(static_cast<Simple&>(*o).pid) : -1);
       stop(why);
       c.exit = EXIT_UNWIND;
       return;
@@ -1836,6 +1888,35 @@ void Kernel::svc(Thread& self, uint32_t number) {
   }
   case 0x2E: // SendSyncRequest1: a stub of the console's kernel, Luma leaves it (old Luma's GetCFWInfo, which CTGP-7's
     r[0] = 0xF8C007F4; // launcher still tries): not implemented
+    break;
+  case 0x80: { // Luma3DS's CustomBackdoor(function, a, b, c): function(a, b, c) in kernel mode, its result back
+    make_kernel_view();
+    const Context saved = c;
+    const uint32_t function = r[0];
+    r[0] = saved.r[1], r[1] = saved.r[2], r[2] = saved.r[3];
+    r[14] = kBackdoorMagic, r[15] = function & ~1u, c.thumb = function & 1;
+    while (!stopped_ && r[15] != kBackdoorMagic) {
+      const Code code = module_.lookup(r[15] | (c.thumb ? 1u : 0u));
+      if (!code) {
+        char why[64];
+        std::snprintf(why, sizeof why, "no recompiled code at %08x", r[15]);
+        stop(why);
+        c.exit = EXIT_UNWIND;
+        return;
+      }
+      c.exit = EXIT_NONE, c.budget = 1 << 30; // kernel code runs to its end, no thread switch
+      code(&c);
+    }
+    const uint32_t result = r[0];
+    c = saved;
+    r[0] = result;
+    break;
+  }
+  case 0x91: case 0x92: case 0x93: case 0x94: // Luma's cache flushes and invalidations: nothing to do natively
+    r[0] = kOk;
+    break;
+  case 0x11: // GetCurrentProcessorNumber -> the core the thread runs on
+    r[0] = static_cast<uint32_t>(self.core);
     break;
   case 0x35: // GetProcessId -> 0x22
     r[0] = kOk, r[1] = 0x22;

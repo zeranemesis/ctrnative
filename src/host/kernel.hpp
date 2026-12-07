@@ -133,6 +133,7 @@ public:
     int priority;
     uint32_t app_memory; // bytes of FCRAM for the application
     char name[8];        // the exheader's code set name (Luma's process name)
+    uint64_t program_id; // the exheader's
   };
   void load(const Image& image);
 
@@ -304,6 +305,10 @@ public:
   uint32_t heap_top_ = 0x08000000;
   uint32_t linear_base_ = 0x14000000;
   char name_[8] = {}; // the game's code set name
+  Image image_{};     // the game's code set (Luma's GetProcessInfo 0x10001 to 0x10007)
+  // the kernel as code run by Luma's CustomBackdoor sees it (make_kernel_view): 0 until one asks
+  uint32_t svc_table_ = 0;
+  void make_kernel_view();
 };
 
 } // namespace host

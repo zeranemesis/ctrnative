@@ -437,6 +437,7 @@ int main(int argc, char** argv) {
   image.bss_size = u32(exheader, 0x3C);
   image.priority = exheader[0x20F];
   std::memcpy(image.name, exheader.data(), 8);
+  std::memcpy(&image.program_id, exheader.data() + 0x200, 8);
   // the application's memory by the old 3DS's system mode, flag 0's high nibble: 0 prod 64 MiB, 2 dev1 96 MiB,
   // 3 dev2 80 MiB, 4 dev3 72 MiB, 5 dev4 32 MiB
   switch (exheader[0x20E] >> 4) {
