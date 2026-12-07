@@ -182,6 +182,7 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int, char**) {
   // the player's amiibo dumps (the in-game menu goes through them) and the crash reports: one folder each for every game
   setenv("CTRN_AMIIBO_DIR", (base + "/amiibo").c_str(), 0);
   setenv("CTRN_REPORT_DIR", (base + "/rapports-plantage").c_str(), 0);
+  setenv("PN_PAD_MAP", (base + "/manette.txt").c_str(), 0); // the gamepad's buttons the player chose, for every game
   {
     std::error_code ignored;
     std::filesystem::create_directories(base + "/amiibo", ignored);

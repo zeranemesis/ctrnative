@@ -468,6 +468,7 @@ bool keyboard_run(const KeyboardAsk& ask, std::u16string& text, int& button, con
 
 #else
 #if defined(__ANDROID__)
+#include "picanative/api.h"
 #include <SDL3/SDL.h>
 #include <android/bitmap.h>
 #include <jni.h>
@@ -477,10 +478,15 @@ bool keyboard_run(const KeyboardAsk& ask, std::u16string& text, int& button, con
 
 namespace host {
 std::function<void(const uint8_t*)> overlay_show;
+::pn_window* overlay_window = nullptr;
 namespace {
 
-// after the look's rows, as on Windows: the amiibo on the console's reader, then the way back to the list of games
-constexpr int kAmiibo = kCount, kLeave = kCount + 1;
+// after the look's rows, as on Windows: the amiibo on the console's reader, the gamepad's buttons, then the way back
+// to the list of games
+constexpr int kAmiibo = kCount, kPad = kCount + 1, kLeave = kCount + 2;
+// the console's controls, in pn_window_pad_learn's order
+const wchar_t* const kPadNames[14] = {L"A", L"B", L"X", L"Y", L"L", L"R", L"ZL", L"ZR", L"START", L"SELECT",
+                                      L"↑", L"↓", L"←", L"→"};
 // the dumps (.bin) of the amiibo folder (CTRN_AMIIBO_DIR: the app's own « amiibo », android.cpp), by name: no file
 // dialog on a handheld, the row goes through them
 std::vector<std::filesystem::path> amiibo_files() {
@@ -495,7 +501,7 @@ std::vector<std::filesystem::path> amiibo_files() {
 
 // the menu as a picture of the bottom screen (320x240, bytes R G B A), drawn by the system's own text and boxes (a
 // Paint on a Canvas over a Bitmap, through JNI, as the games' menu draws its texts); the row past the last leaves the game
-void paint(const Look& look, int selected, std::vector<uint8_t>& out) {
+void paint(const Look& look, int selected, int learning, std::vector<uint8_t>& out) {
   JNIEnv* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
   if (!env || env->PushLocalFrame(512) != 0) return;
   const jclass paint_class = env->FindClass("android/graphics/Paint");
@@ -530,6 +536,14 @@ void paint(const Look& look, int selected, std::vector<uint8_t>& out) {
       env->DeleteLocalRef(j);
     };
     box(0, 0, 320, 240, 0x1D2228);
+    if (learning >= 0) { // a control of the console taken from the gamepad: the next one asked
+      say(tr(L"Manette  ·  configurer les boutons"), 13, true, 0xF0F3F6, 8, 14, false);
+      say(tr(L"Appuyez sur le bouton de la manette pour"), 11, false, 0xC8CFD6, 160, 80, true);
+      say(kPadNames[learning], 34, true, 0x6EB4F5, 160, 128, true);
+      say(std::to_wstring(learning + 1) + L" / 14", 10, false, 0x8C96A0, 160, 150, true);
+      say(tr(L"Un bouton, une gâchette ou un sens de stick."), 9, false, 0xC8CFD6, 160, 190, true);
+      say(tr(L"Retour : arrêter (les boutons déjà pris sont gardés)"), 9, false, 0x8C96A0, 160, 235, true);
+    } else {
     say(tr(L"Réglages  ·  jeu en pause"), 13, true, 0xF0F3F6, 8, 14, false);
     const float top = 20, row = 11.6f;
     for (int i = 0; i <= kLeave; ++i) {
@@ -540,16 +554,18 @@ void paint(const Look& look, int selected, std::vector<uint8_t>& out) {
         say(tr(L"Retour au choix des jeux"), 10, on, 0xE6EAEE, 8, y + 9, false);
         break;
       }
-      const int v = i == kAmiibo ? !look.amiibo.empty() : get(look, i);
-      const std::wstring value = i != kAmiibo ? tr(kRows[i].values[v])
+      const int v = i == kAmiibo ? !look.amiibo.empty() : i == kPad ? pn_window_pad_mapping(overlay_window, 0) : get(look, i);
+      const std::wstring value = i == kPad ? (v ? tr(L"Personnalisée") : tr(L"Par position"))
+                                 : i != kAmiibo ? tr(kRows[i].values[v])
                                  : v ? std::filesystem::path(look.amiibo).stem().wstring().substr(0, 24) : tr(L"Aucun");
-      say(i == kAmiibo ? L"amiibo" : tr(kRows[i].label), 10, on, 0xE6EAEE, 8, y + 9, false);
+      say(i == kAmiibo ? L"amiibo" : i == kPad ? tr(L"Boutons de la manette") : tr(kRows[i].label), 10, on, 0xE6EAEE, 8, y + 9, false);
       say((on ? L"‹  " : L"") + value + (on ? L"  ›" : L""), 10, on, v ? (on ? 0xFFFFFF : 0x6EB4F5) : 0xAAB4BE, 240, y + 9, true);
     }
     // what the row does: wrapped at spaces to the screen's width
     const std::wstring about_w =
         selected < kCount ? tr(kRows[selected].about)
         : selected == kAmiibo ? tr(L"Pose un amiibo sur le lecteur de la console : ← → parcourent les fichiers .bin du dossier « amiibo » de l'application.")
+        : selected == kPad ? tr(L"Quel bouton de la manette fait chaque bouton de la console, pour tous les jeux. A ou → : les choisir un par un ; ← : revenir aux boutons par position (A à droite, B en bas).")
         : tr(L"Arrête le jeu et revient à la liste des jeux. La partie non sauvegardée est perdue.");
     env->CallVoidMethod(paint, set_size, jfloat(9));
     env->CallVoidMethod(paint, set_bold, jboolean(false));
@@ -565,6 +581,7 @@ void paint(const Look& look, int selected, std::vector<uint8_t>& out) {
       rest.erase(0, std::min(rest.size(), n + (n < rest.size() && rest[n] == u' ')));
     }
     say(tr(L"↑ ↓ choisir    ← → / A changer    B / Start reprendre"), 9, false, 0x8C96A0, 160, 235, true);
+    }
     AndroidBitmapInfo info{};
     void* bits = nullptr;
     if (AndroidBitmap_getInfo(env, bitmap, &info) == 0 && AndroidBitmap_lockPixels(env, bitmap, &bits) == 0) {
@@ -590,13 +607,13 @@ bool overlay_asked(unsigned buttons) {
 
 bool overlay_run(Look& look, const std::function<void(const Look&)>& apply, const std::function<bool(unsigned&)>& frame) {
   if (!overlay_show) return true;
-  int selected = 0;
+  int selected = 0, learning = -1; // learning: the console's control the gamepad gives now (kPad), -1: none
   bool leave = false, redraw = true;
   unsigned before = ~0u; // buttons held when the menu opened do nothing until let go
   std::vector<uint8_t> picture;
   for (;;) {
     if (redraw) {
-      paint(look, selected, picture);
+      paint(look, selected, learning, picture);
       if (picture.empty()) return true; // no text from the system: no menu
       overlay_show(picture.data());
       redraw = false;
@@ -606,6 +623,16 @@ bool overlay_run(Look& look, const std::function<void(const Look&)>& apply, cons
     // the console's buttons as picanative reads them (A 0, B 1, Start 3, right 4, left 5, up 6, down 7)
     const unsigned now = buttons & ~before;
     before = buttons;
+    if (learning >= 0) { // the gamepad read by picanative alone until the control is taken, or the player gives up
+      const int got = pn_window_pad_learned(overlay_window);
+      if (got != 0) {
+        learning = got > 0 && learning + 1 < 14 ? learning + 1 : -1;
+        pn_window_pad_learn(overlay_window, learning);
+        before = ~0u, redraw = true;
+      }
+      SDL_Delay(15);
+      continue;
+    }
     const auto change = [&](int step) {
       if (selected == kAmiibo) { // none, then each dump of the folder; the host puts it on the reader (or lifts it)
         const auto files = amiibo_files();
@@ -622,6 +649,13 @@ bool overlay_run(Look& look, const std::function<void(const Look&)>& apply, cons
     if (now & (1u << 6)) selected = (selected + kLeave) % (kLeave + 1);
     if (now & (1u << 7)) selected = (selected + 1) % (kLeave + 1);
     if (selected == kLeave && now & 1u) leave = true;
+    else if (selected == kPad && overlay_window && now & (1u << 4 | 1u << 0)) {
+      learning = 0;
+      pn_window_pad_learn(overlay_window, 0);
+      redraw = true;
+      continue;
+    } else if (selected == kPad && overlay_window && now & (1u << 5)) pn_window_pad_mapping(overlay_window, 1);
+    else if (selected == kPad) {}
     else if (selected < kLeave && now & (1u << 5)) change(-1);
     else if (selected < kLeave && now & (1u << 4 | 1u << 0)) change(1);
     if (leave || now & (1u << 1 | 1u << 3)) break;

@@ -2,6 +2,7 @@
 // paused, each change applied at once. Windows: a window of its own over the game's,
 // drawn by GDI. Android: a picture on the bottom screen.
 #pragma once
+struct pn_window; // picanative's window (api.h)
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -34,6 +35,8 @@ bool overlay_run(Look& look, const std::function<void(const Look&)>& apply, cons
 // Android: the menu is a picture of the bottom screen (320x240, bytes R G B A) the host puts in the game's own
 // framebuffer; null puts the game's picture back. Set by main.cpp
 extern std::function<void(const uint8_t*)> overlay_show;
+// the game's window, for the menu's gamepad row (pn_window_pad_*): set by main.cpp
+extern ::pn_window* overlay_window;
 // the bottom screen's touch as the keyboard's frame last read it (main.cpp), in the screen's pixels
 struct Touch { bool down = false; int x = 0, y = 0; };
 extern Touch overlay_touch;

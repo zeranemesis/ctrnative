@@ -1314,6 +1314,7 @@ int main(int argc, char** argv) {
         // the menu's picture in the bottom screen's framebuffer, the game's own bytes kept and put back at the end
         std::vector<uint8_t> kept;
         host::overlay_show = [&](const uint8_t* rgba) { bottom_picture(screens[1], kept, rgba); };
+        host::overlay_window = window;
 #endif
         const bool stay = host::overlay_run(settings_look, apply_in_game, [&](unsigned& buttons) {
           pn_input now{};
