@@ -622,6 +622,18 @@ inline const wchar_t* const kTr[][kLangs] = {
    L"Texturas e interface ampliadas seguindo seus contornos em vez de esticadas. Aplicado ao retomar.",
    L"Текстуры и интерфейс увеличиваются с учётом контуров, а не растягиваются. Применяется при "
    L"возобновлении."},
+  {L"Textures et interface agrandies en suivant leurs contours au lieu d'être étirées.",
+   L"Textures and interface enlarged along their outlines instead of being stretched.",
+   L"Texturas e interfaz ampliadas siguiendo sus contornos en lugar de estirarse.",
+   L"Texturen und Oberfläche entlang ihrer Konturen vergrößert statt gestreckt.",
+   L"Texture e interfaccia ingrandite seguendo i contorni invece di essere stirate.",
+   L"テクスチャとインターフェースを、引き伸ばさずに輪郭に沿って拡大します。",
+   L"纹理和界面沿轮廓放大，而不是简单拉伸。",
+   L"沿輪廓放大貼圖與介面，而非直接拉伸。",
+   L"텍스처와 인터페이스를 늘리는 대신 윤곽선을 따라 확대합니다.",
+   L"Texturen en interface worden vergroot langs hun contouren in plaats van uitgerekt.",
+   L"Texturas e interface ampliadas seguindo seus contornos em vez de esticadas.",
+   L"Текстуры и интерфейс увеличиваются с учётом контуров, а не растягиваются."},
   {L"Suréchantillonnage", L"Supersampling", L"Supermuestreo", L"Supersampling", L"Supercampionamento", L"スーパーサンプリング", L"超级采样", L"超取樣", L"슈퍼샘플링", L"Supersampling", L"Supersampling", L"Суперсэмплинг"},
   {L"Le rendu fait deux fois plus fin puis réduit : bords des objets 3D lissés. Coûteux pour la carte "
    L"graphique.",
