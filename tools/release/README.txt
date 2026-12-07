@@ -21,6 +21,13 @@ picture and description: A installs one (an archive checked by GameBanana, witho
 or off.
 They are kept in %LOCALAPPDATA%\ctrnative\mods\<game id>\, applied in the order of their names.
 
+No keys, firmware or system files are needed: the ROMs only have to be decrypted, and the "sysdata" folder already
+holds open-source stand-ins for the system data games read (do not replace it with an emulator's).
+No Visual Studio needed either: without it, games are compiled against Windows' own C library (ucrtbase.dll).
+
+A game that stops: its whole output is in %LOCALAPPDATA%\ctrnative\logs\<game id>.log. Please attach that file to a
+bug report (https://github.com/zeranemesis/ctrnative/issues), with the game's name and region.
+
 Other folders: "roms" setting of %LOCALAPPDATA%\ctrnative\menu.json (folders separated by ";").
 Built games and saves are in %LOCALAPPDATA%\ctrnative.
 Updates: automatic (maj.ps1, log maj.log), applied once the menu is closed.

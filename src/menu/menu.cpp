@@ -66,6 +66,12 @@ static fs::path cache_dir() {
   const wchar_t* base = _wgetenv(L"LOCALAPPDATA");
   return (base ? fs::path(base) : fs::temp_directory_path()) / "ctrnative";
 }
+// a game's last launch or preparation, its whole output: what a bug report attaches
+static std::wstring run_log_name(uint64_t title_id) {
+  wchar_t name[40];
+  swprintf(name, 40, L"logs\\%016llX.log", static_cast<unsigned long long>(title_id));
+  return name;
+}
 #else
 static std::wstring widen(const std::string& s) { // UTF-8 to code points
   std::wstring w;
@@ -659,6 +665,7 @@ struct Run {
   uint64_t phase_start = 0;
   bool built = false; // a translation happened in this run
   bool finished = false, window_seen = false, cancelled = false;
+  std::ofstream log; // the whole output, kept after the menu closes (the screen shows its last lines, cut)
   DWORD code = 0;
   uint64_t start = 0;
 
@@ -680,10 +687,16 @@ struct Run {
     if (text.starts_with("compiled ") && !recent.empty() && recent.back().starts_with(L"compiled ")) recent.pop_back();
     recent.push_back(widen(text));
     if (recent.size() > 200) recent.erase(recent.begin(), recent.begin() + 100);
+    if (log.is_open()) log << text << '\n' << std::flush;
   }
 
   // low: below normal priority, its compilers too (a preparation in the background)
-  bool begin(std::wstring command, const fs::path& folder, bool low = false) {
+  bool begin(std::wstring command, const fs::path& folder, bool low = false, const fs::path& log_path = {}) {
+    if (!log_path.empty()) {
+      std::error_code e;
+      fs::create_directories(log_path.parent_path(), e);
+      log.open(log_path, std::ios::binary | std::ios::trunc);
+    }
     SECURITY_ATTRIBUTES inherit{sizeof inherit, nullptr, TRUE};
     HANDLE read = nullptr, write = nullptr;
     if (!CreatePipe(&read, &write, &inherit, 0)) return false;
@@ -717,6 +730,8 @@ struct Run {
         partial.append(buffer, n);
         for (size_t end; (end = partial.find('\n')) != std::string::npos; partial.erase(0, end + 1)) line(partial.substr(0, end));
       }
+      std::lock_guard<std::mutex> hold(lock);
+      if (!partial.empty()) line(partial), partial.clear(); // a last line without its end
       CloseHandle(read);
     });
     return true;
@@ -1158,7 +1173,8 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
     running = i;
     page = Page::Launch;
     error.clear();
-    if (!run->begin(command, root)) error = tr(L"Python introuvable : installez Python 3 et ajoutez-le au PATH."), run->finished = true;
+    if (!run->begin(command, root, false, cache_dir() / run_log_name(g.title_id)))
+      error = tr(L"Python introuvable : installez Python 3 et ajoutez-le au PATH."), run->finished = true;
 #else
     *chosen = g.name;
     quit = true;
@@ -1501,7 +1517,7 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
         if (!g.encrypted && !g.tried && (!g.ready || !g.warm)) {
           g.tried = true, prep_tid = g.title_id;
           prep = std::make_unique<Run>();
-          if (!prep->begin(ctrn_command(g) + L" --build-only", root, true)) prep.reset();
+          if (!prep->begin(ctrn_command(g) + L" --build-only", root, true, cache_dir() / run_log_name(g.title_id))) prep.reset();
           break;
         }
     // tools/mods.py done: GameBanana's list (« mod<tab>id<tab>name<tab>category<tab>likes<tab>author » lines) or an
@@ -1816,6 +1832,7 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
       else if (run->finished) {
         swprintf(t, 200, tr(L"Le jeu s'est arrêté (code %lu) : voir la sortie ci-dessous."), run->code);
         chip(176, 0xD32F2F, t);
+        text(TOP, 26, 200, L"%LOCALAPPDATA%\\ctrnative\\" + run_log_name(g.title_id), {10, kMuted, false, true}, 348);
       } else if (built && phase != Run::PLAYING) {
         // the preparation (a first launch, or a module out of date): its step, a bar, the time left
         static const wchar_t* steps[] = {L"Lecture du code du jeu", L"Traduction du code du jeu en C (1/3)", L"Compilation du jeu (2/3)",
