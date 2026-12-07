@@ -35,7 +35,11 @@ try {
     $derniere = Invoke-RestMethod -Uri 'https://api.github.com/repos/zeranemesis/ctrnative/releases?per_page=10' -Headers $entetes -TimeoutSec 20 |
       ForEach-Object { $_ } | Where-Object { -not $_.draft } | Select-Object -First 1
     # shortcut: tags compared as text (vAAAA.MM.JJ, then .2, .3...), wrong from a tenth release on one day
-    if (-not $derniere -or [string]::CompareOrdinal($derniere.tag_name, $Version) -le 0) { exit 0 }
+    if (-not $derniere) { exit 0 }
+    if ([string]::CompareOrdinal($derniere.tag_name, $Version) -le 0) { # à jour : une version préparée puis installée à la main, son dossier retiré
+      if (Test-Path -LiteralPath $maj) { Remove-Item -Recurse -Force -LiteralPath $maj; Noter "$Version déjà installée : maj retiré" }
+      exit 0
+    }
     $tag = $derniere.tag_name
     if ((Test-Path -LiteralPath $pret) -and (Get-Content -LiteralPath $pret -Encoding UTF8 -TotalCount 1).Trim() -eq $tag) { exit 0 } # déjà prête
     $zip = $derniere.assets | Where-Object { $_.name -like '*windows*.zip' } | Select-Object -First 1
