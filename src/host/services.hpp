@@ -123,6 +123,7 @@ private:
     uint32_t exe_load_args[4] = {}, swap_args[4] = {};
     char swap_file[256] = {};
   } plg_;
+  bool add_code(Kernel& kernel, uint32_t base, const std::vector<uint8_t>& bytes, uint32_t entry);
   bool next_game_unpatched_ = false; // Luma's loader 0x100 (DisableNextGamePatch): no /luma/titles patch on the next game
   // a title's jump to another (APT PrepareToDoApplicationJump, DoApplicationJump): the title, its media and what a
   // console keeps across it, written for the next run (CTRN_HANDOFF) and read back by it (CTRN_JUMPED_FROM)
@@ -138,6 +139,7 @@ private:
   bool jumped_ = false; // started by a jump: its parameter for ReceiveDeliverArg
 public:
   void read_jump(Kernel& kernel); // at start: a jump's state, when this run is one (CTRN_JUMPED_FROM)
+  void load_plugin(Kernel& kernel); // at start, after read_jump: Luma's plugin for this game, when its loader is on
 private:
   std::shared_ptr<Arbiter> plg_arbiter_;
   uint32_t plg_arbiter_handle_ = 0;

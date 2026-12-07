@@ -5,6 +5,7 @@
 #include "abi.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -22,6 +23,9 @@ public:
   uint32_t entry_count() const { return count_; }
   // a CRO module ldr:ro loaded at base (0: unloaded): its translated code runs there; false when there is none
   bool place(const std::string& name, uint32_t base);
+  // more code translated apart (what the game loads that is not a CRO: Luma's plugin, the function that unpacks it),
+  // checked as load checks the game's; lookup finds its entries after the game's own
+  bool add(const std::string& path, const uint8_t* code, uint32_t base, uint32_t size, std::string& error);
   // the guest function whose translated code holds a native address (its lowest entry), or 0 when none does;
   // each function's native code taken to run up to the next one's (diagnostics: the command tracer)
   uint32_t guest_function(const void* native) const;
@@ -47,6 +51,7 @@ private:
   // native function starts with their guest address, sorted; built again when a module is placed
   mutable std::vector<std::pair<uintptr_t, uint32_t>> natives_;
   mutable bool natives_stale_ = true;
+  std::vector<std::unique_ptr<Module>> added_;
 };
 
 } // namespace host

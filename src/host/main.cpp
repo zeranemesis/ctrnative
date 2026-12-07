@@ -637,6 +637,7 @@ int main(int argc, char** argv) {
   });
   kernel.load(image);
   services.read_jump(kernel);
+  services.load_plugin(kernel);
   std::printf("[host] %u recompiled entries; running natively (no emulator, no interpreter)\n", module.entry_count());
   std::fflush(stdout);
 #if defined(_WIN32)

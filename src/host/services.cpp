@@ -278,6 +278,17 @@ bool Services::handle(Kernel& kernel, Thread& thread, const std::string& service
   }
   if (service == "nfc:u" || service == "nfc:m") return nfc(kernel, thread, c); // the amiibo reader
   if (service == "plg:ldr") return plgldr(kernel, c);                           // Luma3DS's plugin loader
+  // ps:ps EncryptDecryptAes(size, size, IV, algorithm, key type, input, output): the console's AES engine and its
+  // keyslots. shortcut: no console keys here, the run stops saying which it needs (CTGP-7's plugin unpacks its code
+  // so), upgrade with the keys of the player's own console
+  if (service == "ps:ps" && c[0] == header(4, 8, 4)) {
+    char why[160];
+    std::snprintf(why, sizeof why, "ps:ps EncryptDecryptAes (algorithm %u, key type %u, %u bytes) needs the console's "
+                  "AES keys: not native yet", c[7], c[8], c[1]);
+    kernel.stop(why);
+    c[0] = header(4, 1, 4), c[1] = 0xD9001830;
+    return true;
+  }
   if (service == "Loader" && c[0] == header(0x100, 0, 0)) { // Luma3DS's loader: DisableNextGamePatch
     next_game_unpatched_ = true;
     c[0] = header(0x100, 1, 0), c[1] = kOk;
@@ -2504,6 +2515,143 @@ void Services::read_jump(Kernel& kernel) {
     if (uint8_t* slot = kernel.rosalina_slot(i)) std::memcpy(slot, jump.slots[i], 128);
   std::printf("[host] started by %016llx's jump (plugin loader %s)\n", static_cast<unsigned long long>(jump.from),
               plg_.enabled ? "on" : "off");
+}
+
+// code the game runs that is not its own nor a CRO (Luma's plugin, Rosalina's function unpacking it), translated
+// apart by the launcher: added when its module is there; else saved (its bytes, where they run and an entry) and the
+// run stops for the launcher to translate it and start the game again
+bool Services::add_code(Kernel& kernel, uint32_t base, const std::vector<uint8_t>& bytes, uint32_t entry) {
+  const char* dir = std::getenv("CTRN_MODULES_DIR");
+  if (!dir || !module) return false;
+  uint64_t hash = 14695981039346656037ull;
+  for (const uint8_t b : bytes) hash = (hash ^ b) * 1099511628211ull;
+  char name[32];
+  std::snprintf(name, sizeof name, "%08x-%016llx", base, static_cast<unsigned long long>(hash));
+  const std::filesystem::path stem = std::filesystem::path(dir) / name;
+#if defined(_WIN32)
+  const std::filesystem::path library = stem.string() + ".dll";
+#else
+  // shortcut: Module::load opens CTRN_MODULE_FILE in place of the path on Android, upgrade when a plugin runs there
+  const std::filesystem::path library = stem.string() + ".so";
+#endif
+  std::error_code ignored;
+  if (std::filesystem::exists(library, ignored)) {
+    std::string error;
+    if (module->add(library.string(), bytes.data(), base, static_cast<uint32_t>(bytes.size()), error)) return true;
+    std::printf("[host] %s: %s\n", library.string().c_str(), error.c_str());
+  }
+  const char* rebuilt = std::getenv("CTRN_MODULES_REBUILT");
+  if (std::filesystem::exists(library, ignored) &&
+      (";" + std::string(rebuilt ? rebuilt : "") + ";").find(";" + std::string(name) + ";") != std::string::npos)
+    return false; // built again this start and still not right: the launcher's to learn
+  std::filesystem::create_directories(dir, ignored);
+  std::ofstream(stem.string() + ".bin", std::ios::binary)
+      .write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+  if (!std::filesystem::exists(stem.string() + ".hints", ignored))
+    std::ofstream(stem.string() + ".hints") << std::hex << std::uppercase << entry << "\n";
+  kernel.stop("code " + std::string(name) + " saved for translation");
+  return false;
+}
+
+// Luma's plugin loader as the game starts (plg:ldr 1, Rosalina's TryToLoadPlugin): the 3GX its settings name, its
+// code unpacked by the function the launcher set and checked against its checksum, mapped at 0x07000000 with its
+// heap; the game's main thread calls the plugin's entry before the game's
+void Services::load_plugin(Kernel& kernel) {
+  // shortcut: the loader's on/off is Luma's saved setting on a console; here what a jump left, upgrade when a plugin
+  // is to load from the HOME Menu's start
+  if (!jumped_ || !plg_.enabled) return;
+  const uint32_t low = static_cast<uint32_t>(program_id);
+  const char* user = std::getenv("CTRN_USER_DIR");
+  const std::filesystem::path sd = std::filesystem::path(user ? user : "user") / "sdmc";
+  std::filesystem::path path;
+  const bool from_user = plg_.user_params && (!plg_.low_title_id || plg_.low_title_id == low);
+  if (from_user) {
+    if (!plg_.persistent) plg_.user_params = false;
+    std::string name = plg_.path;
+    if (name.rfind("sdmc:", 0) == 0) name.erase(0, 5);
+    while (!name.empty() && name.front() == '/') name.erase(0, 1);
+    path = sd / std::filesystem::u8path(name);
+  } else { // the title's own: /luma/plugins/<title>/*.3gx, else /luma/plugins/default.3gx
+    char title[17];
+    std::snprintf(title, sizeof title, "%016llX", static_cast<unsigned long long>(program_id));
+    std::error_code error;
+    for (const auto& entry : std::filesystem::directory_iterator(sd / "luma" / "plugins" / title, error))
+      if (entry.path().extension() == ".3gx") { path = entry.path(); break; }
+    if (path.empty() && std::filesystem::exists(sd / "luma" / "plugins" / "default.3gx", error))
+      path = sd / "luma" / "plugins" / "default.3gx";
+    if (path.empty()) return;
+  }
+  auto fail = [&](const char* why) { std::printf("[host] plugin %s not loaded: %s\n", path.string().c_str(), why); };
+  std::ifstream in(path, std::ios::binary);
+  std::vector<uint8_t> file((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  if (file.size() < 0x94) return fail("not a plugin");
+  auto u32 = [&](size_t at) { uint32_t v = 0; if (at + 4 <= file.size()) std::memcpy(&v, file.data() + at, 4); return v; };
+  // "3GX$0002" (Luma reads it as version 3, its header 0x94 bytes) or "3GX$0003" with its header's size
+  if (std::memcmp(file.data(), "3GX$000", 7) != 0 || (file[7] != '2' && file[7] != '3')) return fail("not a 3GX of version 2 or 3");
+  const uint32_t flags = u32(0x30), checksum = u32(0x34);
+  const uint32_t code_offset = u32(0x58), code_size = u32(0x64), rodata_size = u32(0x68), data_size = u32(0x6C),
+                 bss_size = u32(0x70), targets = u32(0x80), targets_at = u32(0x84);
+  if ((flags >> 4 & 3) == 1) return fail("only for emulators");
+  bool compatible = targets == 0;
+  for (uint32_t i = 0; i < targets && !compatible; ++i) compatible = u32(targets_at + i * 4) == low;
+  if (!compatible) return fail("not for this title");
+  if (flags & 1) return fail("its own load function (embedded) is not native yet");
+  const uint32_t sizes[] = {5u << 20, 2u << 20, 10u << 20, 5u << 20}, block = sizes[flags >> 2 & 3];
+  const uint32_t size = code_size + rodata_size + data_size;
+  const uint32_t exe = (0x100 + size + bss_size + 0x1000) & ~0xFFFu;
+  if (exe > block || code_offset + size > file.size()) return fail("too big for its memory region");
+  if (!plg_.exe_load_set) return fail("it needs a load function (none set)");
+  // the block from the top of the application's memory, taken from what the game is told it has (Luma's mode 3 and
+  // New 3DS way; shortcut: the swap strategy's own block, upgrade when a plugin without mode 3 runs)
+  const uint32_t physical = kernel.allocate(Kernel::kApplication, block, true);
+  if (!physical) return fail("no memory for its block");
+  uint8_t* config = kernel.memory().physical(Memory::kAxi, 0x100); // 0x1FF80000, the kernel's configuration
+  uint32_t app_memory;
+  std::memcpy(&app_memory, config + 0x40, 4);
+  app_memory -= block;
+  std::memcpy(config + 0x40, &app_memory, 4);
+  const uint32_t heap = 0x06000000 | ((physical + exe) & 0xFFFFF), heap_size = block - exe;
+  kernel.memory().map(0x07000000, physical, exe, true);
+  kernel.memory().map(heap, physical + exe, heap_size, true);
+  std::memset(kernel.memory().physical(physical, block), 0, block);
+  kernel.memory().write(0x07000100, file.data() + code_offset, size);
+  // the code unpacked by rosalina's loadExeFunc (what the launcher left there): rosalina's page that holds it,
+  // translated apart and run natively, its arguments in the heap for the time of the call (Luma's g_loadExeArgs)
+  const uint32_t slot = kernel.rosalina_slot_address(2);
+  if (!slot) return fail("no rosalina (Luma's boot.firm on the SD card) to hold its load function");
+  const uint32_t first = slot & ~0xFFFu, last = (slot + 128 + 0xFFF) & ~0xFFFu;
+  const uint8_t* text = kernel.rosalina_slot(2) - (slot - first);
+  if (!add_code(kernel, first, std::vector<uint8_t>(text, text + (last - first)), slot)) return;
+  kernel.memory().write(heap, plg_.exe_load_args, sizeof plg_.exe_load_args);
+  uint32_t sum = 0;
+  const bool ran = kernel.call(slot, 0x07000100, 0x07000100 + size, heap, sum);
+  std::memset(kernel.memory().physical(physical + exe, heap_size), 0, heap_size);
+  // Luma's Reset_3gx_LoadParams: the slot back to "bx lr" and NOPs, its arguments gone
+  uint8_t* code = kernel.rosalina_slot(2);
+  for (int i = 0; i < 32; ++i) std::memcpy(code + i * 4, i ? "\x00\xF0\x20\xE3" : "\x1E\xFF\x2F\xE1", 4);
+  std::memset(plg_.exe_load_args, 0, sizeof plg_.exe_load_args), plg_.exe_load_set = false;
+  if (!ran) return fail("its load function does not run natively (no code, or an svc)");
+  if (sum != checksum) {
+    std::printf("[host] plugin: checksum %08x, the plugin says %08x\n", sum, checksum);
+    return fail("this plugin file is corrupted (its checksum)");
+  }
+  // its header (Luma's PluginHeader, 0x100 bytes), then its code from 0x07000100
+  uint8_t header[0x100] = {};
+  auto put = [&](uint32_t at, uint32_t v) { std::memcpy(header + at, &v, 4); };
+  put(0x00, 0x24584733), put(0x04, u32(0x08)), put(0x08, heap), put(0x0C, heap_size), put(0x10, exe);
+  // the event and reply words are rosalina's (physical addresses there): shortcut: none here (0), no event sent,
+  // upgrade when the plugin waits for one (sleep, HOME Menu, exit)
+  const uint64_t timeout = 10000000000ull;
+  std::memcpy(header + 0x28, &timeout, 8);
+  if (from_user) std::memcpy(header + 0x80, plg_.config, sizeof plg_.config);
+  kernel.memory().write(0x07000000, header, sizeof header);
+  // the plugin last loaded, as the SD card names it (plg:ldr 10)
+  std::snprintf(plg_.plugin_path, sizeof plg_.plugin_path, "/%s", std::filesystem::relative(path, sd).generic_string().c_str());
+  const uint8_t* exe_bytes = kernel.memory().physical(physical, exe);
+  if (!add_code(kernel, 0x07000000, std::vector<uint8_t>(exe_bytes, exe_bytes + exe), 0x07000100)) return;
+  // Luma's hook at the game's entry: r0 the saved instructions' address in its own stub, nothing the plugin reads
+  kernel.run_first(0x07000100, 0);
+  std::printf("[host] plugin %s loaded (checksum %08x): its entry runs before the game's\n", path.string().c_str(), sum);
 }
 
 bool Services::plgldr(Kernel& kernel, uint32_t* c) {

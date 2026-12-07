@@ -203,6 +203,12 @@ public:
   // the percentage of the system core the application's threads may have (APT SetAppCpuTimeLimit), with the lock
   uint32_t core1_limit = 0;
   std::string exit_note; // why the run stops when the title exits, when not just that (a jump to another title)
+  // before the game's first instruction, the main thread first runs function(r0) then the game, its registers as
+  // they were (Luma's plugin loader: its hook at the game's entry calls the plugin's)
+  void run_first(uint32_t function, uint32_t r0);
+  // runs guest code that calls no svc to its return, on the host's thread, in the game's memory (Rosalina's code
+  // Luma runs in its own process: the function unpacking a plugin); false when it cannot (no code, an svc)
+  bool call(uint32_t function, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t& result);
 
 private:
   friend struct Callbacks;
@@ -243,6 +249,7 @@ private:
   std::condition_variable wake_timekeeper_, finished_;
   std::thread keeper_;
   std::vector<std::shared_ptr<Thread>> threads_;
+  Context first_{}; // the main thread's registers for the game's entry, while run_first's function runs
   Thread* running_ = nullptr;
   // the host runs one thread at a time: the core whose threads alone may run this slice (share_cores), -1 both
   int slice_core_ = -1;
@@ -314,7 +321,7 @@ public:
     uint32_t physical = 0, span = 0; // its code set's pages, .text first, as at its addresses
   };
   bool rosalina_read_ = false;
-  std::unique_ptr<SystemModule> rosalina_;
+  std::unique_ptr<SystemModule> rosalina_, loader_;
   uint32_t luma_version_ = 13u << 24 | 3u << 16 | 2u << 8; // SYSTEM_VERSION; the SD's boot.firm's when it says
   uint32_t luma_commit_ = 0;                                // its commit hash (GetSystemInfo 0x10000, 1)
   SystemModule* system_module(uint32_t pid);
@@ -322,6 +329,7 @@ public:
   // saveSwapFunc 0, loadSwapFunc 1, loadExeFunc 2, each "bx lr" then 31 NOPs as built): their bytes in its code set's
   // pages, nullptr without them
   uint8_t* rosalina_slot(int which);
+  uint32_t rosalina_slot_address(int which); // where that slot is in rosalina's process, 0 without it
   // the kernel as code run by Luma's CustomBackdoor sees it (make_kernel_view): 0 until one asks
   uint32_t svc_table_ = 0;
   void make_kernel_view();

@@ -113,7 +113,16 @@ Code Module::lookup(uint32_t address) const {
   }
   for (const Placed& p : placed_) // a module's entries are offsets from where it was loaded
     if (address - p.base < p.size) return find(p.module->entries, p.module->count, address - p.base);
+  for (const auto& more : added_)
+    if (Code code = more->lookup(address)) return code;
   return nullptr;
+}
+
+bool Module::add(const std::string& path, const uint8_t* code, uint32_t base, uint32_t size, std::string& error) {
+  auto more = std::make_unique<Module>();
+  if (!more->load(path, code, base, size, error)) return false;
+  added_.push_back(std::move(more));
+  return true;
 }
 
 uint32_t Module::guest_function(const void* native) const {

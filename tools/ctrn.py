@@ -111,6 +111,28 @@ def update_title(cia):
     return struct.unpack_from(">Q", tmd, body + 0x4C)[0] if body else None
 
 
+def code_title(code, base, path):
+    """a title of its own for code the host saved (Luma's plugin, Rosalina's function unpacking it): an NCCH whose
+    ExeFS .code is those bytes, all of it text at base, for 3dsrecomp as it is"""
+    pages = (len(code) + 0xFFF) // 0x1000
+    code = code + bytes(pages * 0x1000 - len(code))
+    exheader = bytearray(0x400)
+    exheader[:4] = b"code"
+    struct.pack_into("<III", exheader, 0x10, base, pages, len(code))
+    struct.pack_into("<I", exheader, 0x20, base + pages * 0x1000)
+    struct.pack_into("<I", exheader, 0x30, base + pages * 0x1000)
+    exefs = bytearray(0x200)
+    exefs[:5] = b".code"
+    struct.pack_into("<II", exefs, 8, 0, len(code))
+    header = bytearray(0x200)
+    header[0x100:0x104] = b"NCCH"
+    struct.pack_into("<I", header, 0x104, (0x200 + 0x400 + 0x200 + len(code)) // 0x200)
+    struct.pack_into("<I", header, 0x180, 0x400)
+    header[0x18F] = 4  # NoCrypto
+    struct.pack_into("<II", header, 0x1A0, 3, (0x200 + len(code)) // 0x200)
+    path.write_bytes(header + exheader + exefs + code)
+
+
 def read_code(rom):
     """(exheader, the ExeFS code decompressed) of a decrypted ROM"""
     with open(rom, "rb") as f:
@@ -1434,6 +1456,20 @@ def main():
     env["CTRN_HANDOFF"] = str(handoff)
     # a run that reaches code 3dsrecomp did not find (a call through a computed address) stops there:
     # that address becomes a hint, the module is rebuilt (only what changed) and the game starts again
+    def build_code(name):
+        """code the host saved apart (<modules>/<name>.bin from the address name starts with, its entries in
+        <name>.hints): translated and compiled into <modules>/<name>.dll, the host adds it"""
+        recomp = shutil.which(args.recomp) or args.recomp
+        work = modules_dir / name
+        work.mkdir(parents=True, exist_ok=True)
+        code_title((modules_dir / f"{name}.bin").read_bytes(), int(name.split("-")[0], 16), work / "code.cxi")
+        for old in (work / "recomp").glob("code_*.c"):
+            old.unlink()
+        subprocess.run([recomp, "generate", str(work / "code.cxi"), str(work / "recomp"), "--hints",
+                        str(modules_dir / f"{name}.hints")], check=True)
+        subprocess.run([sys.executable, str(HERE / "build_module.py"), str(work / "recomp"),
+                        str(modules_dir / (name + module.suffix)), "--compiler", args.compiler], check=True)
+
     for attempt in range(80):  # each new hint or module costs a rebuild and a fresh start
         # the code patched (a mod's code.ips, cheats that patch it): the host runs that code, with the ROM's
         # exheader and RomFS (CTRN_ROM)
@@ -1446,6 +1482,7 @@ def main():
                                text=True, errors="replace")
         missing = None
         saved = None
+        saved_code = None
         jump = None
         for line in run.stdout:
             print(line, end="", flush=True)
@@ -1456,9 +1493,29 @@ def main():
                 missing = int(m.group(1), 16)
             if m := re.search(r"stopped after \d+ frames: module (\S+) saved for translation", line):
                 saved = m.group(1)
+            if m := re.search(r"stopped after \d+ frames: code (\S+) saved for translation", line):
+                saved_code = m.group(1)
         code_returned = run.wait()
         if jump is not None:
             sys.exit(jump_to(*jump, handoff, args))
+        if saved_code is not None:
+            print(f"[ctrn] code {saved_code}: translating it apart", flush=True)
+            env["CTRN_MODULES_REBUILT"] = ";".join(filter(None, [env.get("CTRN_MODULES_REBUILT"), saved_code]))
+            build_code(saved_code)
+            continue
+        # code reached in what was translated apart, at an entry not known yet: a hint of that code's, built again
+        if missing is not None and not text_start <= missing < text_start + text_pages * 0x1000:
+            owner = next((p for p in modules_dir.glob("*.bin") if re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{16}", p.stem)
+                          and 0 <= missing - int(p.stem[:8], 16) < p.stat().st_size), None)
+            if owner is not None:
+                hints_file = owner.with_suffix(".hints")
+                if missing in [int(word, 16) for word in hints_file.read_text().split()]:
+                    sys.exit(f"[ctrn] {missing:08X} is a hint of {owner.stem} already and still not translated")
+                print(f"[ctrn] {missing:08X} was not translated: a hint of {owner.stem}, rebuilding it", flush=True)
+                with hints_file.open("a") as f:
+                    f.write(f"{missing:08X}\n")
+                build_code(owner.stem)
+                continue
         if saved is not None:
             print(f"[ctrn] module {saved}: translating it with the others, rebuilding", flush=True)
             # still without code after this build (a module with none): the host goes on with it, no new build

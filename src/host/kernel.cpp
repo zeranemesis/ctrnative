@@ -91,12 +91,14 @@ namespace host {
 namespace {
 
 constexpr uint32_t kExitMagic = 0xFFFFFFF0; // lr of a new thread: returning there ends it
+constexpr uint32_t kFirstMagic = 0xFFFFFFD0; // lr of run_first's function: returning there starts the game
 constexpr uint32_t kBackdoorMagic = 0xFFFFFFE0; // lr of a function CustomBackdoor runs: its return
 // the kernel as code run in kernel mode sees it (Luma's CustomBackdoor, make_kernel_view): where Luma after 10.1.2
 // leaves it (0x40000000 before), the SVC exception's entry, the svc table (one word a svc, its handler) and the
 // current process
 constexpr uint32_t kKernelCode = 0x70000000, kSvcTable = kKernelCode + 0x800, kSvcHandlers = kKernelCode + 0xC00;
 constexpr uint32_t kKernelProcess = kKernelCode + 0x1000, kCoreContext = 0xFFFF9000;
+constexpr uint32_t kSvcCount = 0xB4; // the console's svcs and Luma's own (0x80 to 0xB3), as Luma's table has them
 constexpr uint32_t kTlsBase = 0x1FF82000, kTlsStride = 0x200;
 constexpr int32_t kBudget = 1 << 20;        // instructions between looks at the scheduler
 // fixed step: what a slice of kBudget instructions costs the game's time. kSvcNanoseconds (1 us, about 268 cycles)
@@ -410,6 +412,26 @@ void Kernel::load(const Image& image) {
   create_thread(image.text_address, 0x10000000, 0, image.priority); // the main thread: no handle, as Zakuro
 }
 
+void Kernel::run_first(uint32_t function, uint32_t r0) {
+  Context& c = threads_.front()->ctx;
+  first_ = c;
+  c.r[0] = r0, c.r[14] = kFirstMagic, c.r[15] = function & ~1u, c.thumb = function & 1;
+}
+
+bool Kernel::call(uint32_t function, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t& result) {
+  Context c = threads_.front()->ctx; // the game's memory and the host's callbacks; its stack, not yet used
+  c.r[0] = r0, c.r[1] = r1, c.r[2] = r2, c.r[14] = kExitMagic, c.r[15] = function & ~1u, c.thumb = function & 1;
+  while (c.r[15] != kExitMagic) {
+    Code code = module_.lookup(c.r[15] | (c.thumb ? 1u : 0u));
+    if (!code) return false;
+    c.exit = EXIT_NONE, c.budget = 1 << 30;
+    code(&c);
+    if (c.exit == EXIT_SVC) return false;
+  }
+  result = c.r[0];
+  return true;
+}
+
 std::shared_ptr<Thread> Kernel::create_thread(uint32_t entry, uint32_t stack, uint32_t argument, int priority) {
   auto thread = std::make_shared<Thread>();
   thread->priority = std::clamp(priority, 0, 0x3F);
@@ -450,7 +472,7 @@ std::shared_ptr<Thread> Kernel::create_thread(uint32_t entry, uint32_t stack, ui
 }
 
 Kernel::SystemModule* Kernel::system_module(uint32_t pid) {
-  if (pid != 0x21) return nullptr;
+  if (pid != 0x21 && pid != 1) return nullptr; // Luma's own modules in its boot.firm: rosalina, loader
   if (!rosalina_read_) {
     rosalina_read_ = true;
     const char* user = std::getenv("CTRN_USER_DIR");
@@ -489,8 +511,9 @@ Kernel::SystemModule* Kernel::system_module(uint32_t pid) {
         }
       }
     }
+    for (const char* which : {"rosalina", "loader"}) {
     Rom rom;
-    if (firm_module(firm, "rosalina", rom)) {
+    if (firm_module(firm, which, rom)) {
       auto u = [&](size_t at) { uint32_t v; std::memcpy(&v, rom.exheader.data() + at, 4); return v; };
       auto m = std::make_unique<SystemModule>();
       Image& image = m->image;
@@ -513,13 +536,18 @@ Kernel::SystemModule* Kernel::system_module(uint32_t pid) {
           if (address - image.text_address + bytes <= m->span) std::memcpy(to + (address - image.text_address), rom.code.data() + offset, bytes);
           offset += size;
         }
+        if (which[0] == 'l') { // its code read by CTGP-7's plugin
+          loader_ = std::move(m);
+          continue;
+        }
         rosalina_ = std::move(m);
         std::printf("[host] Luma3DS %u.%u.%u (commit %08x) from the SD card's boot.firm: rosalina's code set (%u KiB)\n",
                     luma_version_ >> 24, luma_version_ >> 16 & 0xFF, luma_version_ >> 8 & 0xFF, luma_commit_, rosalina_->span / 1024);
       }
     }
+    }
   }
-  return rosalina_.get();
+  return pid == 1 ? loader_.get() : rosalina_.get();
 }
 
 uint8_t* Kernel::rosalina_slot(int which) {
@@ -540,6 +568,12 @@ uint8_t* Kernel::rosalina_slot(int which) {
   return found ? text + found - 1 + which * 128 : nullptr;
 }
 
+uint32_t Kernel::rosalina_slot_address(int which) {
+  const uint8_t* slot = rosalina_slot(which);
+  if (!slot) return 0;
+  return rosalina_->image.text_address + static_cast<uint32_t>(slot - memory_.physical(rosalina_->physical, rosalina_->span));
+}
+
 void Kernel::make_kernel_view() {
   if (svc_table_) return;
   for (const uint32_t at : {kKernelCode, kKernelProcess, kCoreContext}) {
@@ -555,7 +589,7 @@ void Kernel::make_kernel_view() {
                              0xE59F8020}; // ldr r8, [pc, #0x20]: the word at +0x38
   for (uint32_t i = 0; i < 5; ++i) memory_.write32(kKernelCode + i * 4, entry[i]);
   memory_.write32(kKernelCode + 0x38, kSvcTable);
-  for (uint32_t i = 0; i < 0x80; ++i) memory_.write32(kSvcTable + i * 4, kSvcHandlers + i * 4);
+  for (uint32_t i = 0; i < kSvcCount; ++i) memory_.write32(kSvcTable + i * 4, kSvcHandlers + i * 4);
   // the core's context: the current process (a KProcess with no debugger attached, its fields zero)
   memory_.write32(kCoreContext + 4, kKernelProcess);
   svc_table_ = kSvcTable;
@@ -1081,6 +1115,13 @@ void Kernel::thread_main(Thread* self) {
       end_thread(*self);
       break;
     }
+    if (c.r[15] == kFirstMagic) { // run_first's function returned: r0-r13 and the flags back, lr and pc the entry
+      std::memcpy(c.r, first_.r, sizeof c.r);
+      c.n = first_.n, c.z = first_.z, c.c = first_.c, c.v = first_.v, c.q = first_.q, c.thumb = first_.thumb;
+      c.ge = first_.ge;
+      c.r[14] = c.r[15];
+      continue;
+    }
     Code code = module_.lookup(pc);
     if (!code) {
       // where it came from: the last dispatch of this thread, the registers, code-like words on its stack
@@ -1365,9 +1406,9 @@ void Kernel::svc(Thread& self, uint32_t number) {
   auto yield = [&] { reschedule(self, lock); };
   // the svc table as kernel code left it: a svc whose word holds another's handler runs that one (CTGP-7's launcher
   // points its debug svcs at GetCurrentProcessorNumber's)
-  if (svc_table_ && number < 0x80) {
+  if (svc_table_ && number < kSvcCount) {
     const uint32_t handler = memory_.read32(svc_table_ + number * 4), index = (handler - kSvcHandlers) / 4;
-    if (handler != kSvcHandlers + number * 4 && handler >= kSvcHandlers && index < 0x80 && !(handler & 3)) number = index;
+    if (handler != kSvcHandlers + number * 4 && handler >= kSvcHandlers && index < kSvcCount && !(handler & 3)) number = index;
   }
 
   switch (number) {
@@ -2003,6 +2044,9 @@ void Kernel::svc(Thread& self, uint32_t number) {
     c.exit = EXIT_UNWIND;
     return;
   }
+  case 0x52: case 0x53: case 0x54: // Invalidate, Store, FlushProcessDataCache: no caches between the code and memory here
+    r[0] = kOk;
+    break;
   case 0x2E: // SendSyncRequest1: a stub of the console's kernel, Luma leaves it (old Luma's GetCFWInfo, which CTGP-7's
     r[0] = 0xF8C007F4; // launcher still tries): not implemented
     break;
@@ -2012,9 +2056,26 @@ void Kernel::svc(Thread& self, uint32_t number) {
     const uint32_t function = r[0];
     r[0] = saved.r[1], r[1] = saved.r[2], r[2] = saved.r[3];
     r[14] = kBackdoorMagic, r[15] = function & ~1u, c.thumb = function & 1;
+    uint32_t last = function;
     while (!stopped_ && r[15] != kBackdoorMagic) {
+      // a handler of the svc table called by that code (as CTGP-7's plugin does, through entries it copied): that
+      // svc, its registers in and out, then back to lr
+      if (r[15] - kSvcHandlers < kSvcCount * 4) {
+        lock.unlock(); // svc takes it
+        svc(self, (r[15] - kSvcHandlers) / 4);
+        lock.lock();
+        r[15] = r[14] & ~1u, c.thumb = r[14] & 1;
+        continue;
+      }
       const Code code = module_.lookup(r[15] | (c.thumb ? 1u : 0u));
       if (!code) {
+        std::fprintf(stderr, "[kernel] kernel-mode code (CustomBackdoor of %08x) went to %08x from %08x, lr %08x\n",
+                     function, r[15], last, r[14]);
+        std::fprintf(stderr, "[kernel] r0-r12 %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x sp %08x\n",
+                     r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11], r[12], r[13]);
+        for (uint32_t i = 0; i < kSvcCount; ++i)
+          if (memory_.read32(kSvcTable + i * 4) != kSvcHandlers + i * 4)
+            std::fprintf(stderr, "[kernel] svc table %02x: %08x\n", i, memory_.read32(kSvcTable + i * 4));
         char why[64];
         std::snprintf(why, sizeof why, "no recompiled code at %08x", r[15]);
         stop(why);
@@ -2022,6 +2083,7 @@ void Kernel::svc(Thread& self, uint32_t number) {
         return;
       }
       c.exit = EXIT_NONE, c.budget = 1 << 30; // kernel code runs to its end, no thread switch
+      last = r[15];
       code(&c);
     }
     const uint32_t result = r[0];
