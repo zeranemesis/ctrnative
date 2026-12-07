@@ -1707,5 +1707,6 @@ int main(int argc, char** argv) {
 #if defined(__ANDROID__)
   ctrn_android_game_over(); // android.cpp: the menu again when the game was chosen there
 #endif
+  host::report::finish(); // the output's pipe emptied first: _Exit used to kill its reader before the last lines were out
   std::_Exit(0); // game threads may still be parked: no unwinding them
 }
