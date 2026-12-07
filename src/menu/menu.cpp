@@ -254,7 +254,7 @@ static std::vector<Game> find_games(const std::wstring&) {
 
 // ---- the settings, kept in menu.json ----
 // each setting: an index into its values, 0 the game as it is (the console's look) except the layout's
-enum { LANG, SCALE, LAYOUT, FILTER, FXAA, SHARPEN, LCD, SCANLINES, ANISOTROPY, MIPMAPS, STEREO, PACK,
+enum { LANG, SCALE, LAYOUT, SHARPEN, LCD, SCANLINES, ANISOTROPY, STEREO, PACK,
        SMALL_PLACE, SMALL_ALIGN, SMALL_SIZE, SWAP, UPSCALE, SSAA, FPS, kChoices };
 struct Choice {
   const char* key;                     // in menu.json
@@ -277,11 +277,6 @@ static const Choice kChoices_[kChoices] = {
    L"l'autre ou côte à côte selon la forme de la fenêtre, celle qui les montre le plus grand. « Console » : l'un au-dessus de l'autre. "
    L"« Personnalisée » : les quatre réglages du petit écran plus bas, ou les écrans placés à la souris (X). "
    L"En jeu, F9 : placer les écrans à la souris dans la fenêtre (glisser, molette pour la taille) ; le choix est gardé."},
-  {"filter", L"Filtre de l'image", {"bilinear", "nearest", "sharp"}, {L"Désactivé", L"Pixels nets", L"Net lissé"},
-   L"Comment l'image est agrandie à la taille de la fenêtre. Pixels nets : sans lissage ; net lissé : les pixels "
-   L"restent nets, seuls leurs bords sont adoucis. Désactivé : lissage bilinéaire, comme jusqu'ici."},
-  {"fxaa", L"Anticrénelage (FXAA)", {"off", "on"}, {L"Désactivé", L"Activé"},
-   L"Adoucit les bords en escalier des objets 3D, sur l'image finale."},
   {"sharpen", L"Accentuation", {"off", "on"}, {L"Désactivé", L"Activé"},
    L"Rend l'image plus nette après l'agrandissement."},
   {"lcd", L"Couleurs de l'écran 3DS", {"off", "on"}, {L"Désactivé", L"Activé"},
@@ -290,8 +285,6 @@ static const Choice kChoices_[kChoices] = {
    L"Assombrit une ligne sur deux, façon écran cathodique."},
   {"anisotropy", L"Filtrage anisotrope", {"0", "2", "4", "8", "16"}, {L"Désactivé", L"2×", L"4×", L"8×", L"16×"},
    L"Des textures plus nettes quand on les voit de biais (sols, routes)."},
-  {"mipmaps", L"Mipmaps", {"off", "on"}, {L"Désactivé", L"Activé"},
-   L"Des versions réduites des textures qui n'en ont pas : moins de scintillement au loin."},
   {"stereo", L"3D", {"off", "anaglyph", "sbs"}, {L"Désactivé", L"Anaglyphe", L"Côte à côte"},
    L"L'écran du haut en relief, quand le jeu dessine les deux yeux. Anaglyphe : lunettes rouge et cyan ; "
    L"côte à côte : pour une télévision 3D ou un casque."},
@@ -319,7 +312,7 @@ static const Choice kChoices_[kChoices] = {
 static std::vector<int> shown_choices(const int* choice) {
   std::vector<int> rows{LANG, SCALE, SSAA, UPSCALE, FPS, LAYOUT};
   if (std::string(kChoices_[LAYOUT].names[choice[LAYOUT]]) == "custom") rows.insert(rows.end(), {SMALL_PLACE, SMALL_ALIGN, SMALL_SIZE, SWAP});
-  rows.insert(rows.end(), {FILTER, FXAA, SHARPEN, LCD, SCANLINES, ANISOTROPY, MIPMAPS, PACK, STEREO});
+  rows.insert(rows.end(), {SHARPEN, LCD, SCANLINES, ANISOTROPY, PACK, STEREO});
   return rows;
 }
 struct Settings {
@@ -1263,13 +1256,11 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
       pass(L"CTRN_LAYOUT_TOP", custom ? at[0] : ""), pass(L"CTRN_LAYOUT_BOTTOM", custom ? at[1] : "");
       pass(L"CTRN_LAYOUT_SAVE", narrow(chosen_layout_path().wstring()));
     }
-    pass(L"CTRN_FILTER", c[FILTER] ? kChoices_[FILTER].names[c[FILTER]] : "");
     std::string effects;
-    for (int e : {FXAA, SHARPEN, LCD, SCANLINES})
+    for (int e : {SHARPEN, LCD, SCANLINES})
       if (c[e]) effects += (effects.empty() ? "" : ",") + std::string(kChoices_[e].key);
     pass(L"CTRN_EFFECTS", effects);
     pass(L"PN_ANISOTROPY", c[ANISOTROPY] ? kChoices_[ANISOTROPY].names[c[ANISOTROPY]] : "");
-    pass(L"PN_MIPMAPS", c[MIPMAPS] ? "1" : "");
     pass(L"CTRN_STEREO", c[STEREO] ? kChoices_[STEREO].names[c[STEREO]] : "");
     char id[20];
     std::snprintf(id, sizeof id, "%016llX", static_cast<unsigned long long>(g.title_id));

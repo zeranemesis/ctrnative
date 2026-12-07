@@ -19,61 +19,62 @@
 namespace host {
 namespace {
 
+enum Field { SHARPEN, LCD, SCANLINES, ANISOTROPY, STEREO, SCALE, UPSCALE, SSAA, FPS, INTERP };
 struct Row {
+  Field field;
   const wchar_t* label;
   int count;
   const wchar_t* values[8];
   const wchar_t* about;
 };
 const Row kRows[] = {
-  {L"Filtre de l'image", 3, {L"Désactivé", L"Pixels nets", L"Net lissé"},
-   L"Comment l'image est agrandie. Pixels nets : sans lissage ; net lissé : pixels nets aux bords adoucis."},
-  {L"Anticrénelage (FXAA)", 2, {L"Désactivé", L"Activé"}, L"Adoucit les bords en escalier des objets 3D."},
-  {L"Accentuation", 2, {L"Désactivé", L"Activé"}, L"Rend l'image plus nette après l'agrandissement."},
-  {L"Couleurs de l'écran 3DS", 2, {L"Désactivé", L"Activé"}, L"Imite les couleurs plus ternes de l'écran de la console."},
-  {L"Lignes de balayage", 2, {L"Désactivé", L"Activé"}, L"Assombrit une ligne sur deux, façon écran cathodique."},
-  {L"Filtrage anisotrope", 5, {L"Désactivé", L"2×", L"4×", L"8×", L"16×"},
+  {SHARPEN, L"Accentuation", 2, {L"Désactivé", L"Activé"}, L"Rend l'image plus nette après l'agrandissement."},
+  {LCD, L"Couleurs de l'écran 3DS", 2, {L"Désactivé", L"Activé"}, L"Imite les couleurs plus ternes de l'écran de la console."},
+  {SCANLINES, L"Lignes de balayage", 2, {L"Désactivé", L"Activé"}, L"Assombrit une ligne sur deux, façon écran cathodique."},
+  {ANISOTROPY, L"Filtrage anisotrope", 5, {L"Désactivé", L"2×", L"4×", L"8×", L"16×"},
    L"Textures plus nettes vues de biais. Appliqué à la reprise : les textures sont rechargées."},
-  {L"Mipmaps", 2, {L"Désactivé", L"Activé"},
-   L"Moins de scintillement des textures au loin. Appliqué à la reprise : les textures sont rechargées."},
-  {L"3D", 3, {L"Désactivé", L"Anaglyphe", L"Côte à côte"},
+  {STEREO, L"3D", 3, {L"Désactivé", L"Anaglyphe", L"Côte à côte"},
    L"L'écran du haut en relief, quand le jeu dessine les deux yeux : lunettes rouge et cyan, ou télévision 3D."},
-  {L"Échelle de rendu", 8, {L"1×", L"2×", L"3×", L"4×", L"5×", L"6×", L"7×", L"8×"},
+  {SCALE, L"Échelle de rendu", 8, {L"1×", L"2×", L"3×", L"4×", L"5×", L"6×", L"7×", L"8×"},
    L"La résolution interne du rendu (1× : les pixels de la console). Appliquée à la reprise, après un court rechargement."},
-  {L"Agrandir les textures", 3, {L"Désactivé", L"2×", L"4×"},
+  {UPSCALE, L"Agrandir les textures", 3, {L"Désactivé", L"2×", L"4×"},
    L"Textures et interface agrandies en suivant leurs contours au lieu d'être étirées. Appliqué à la reprise."},
-  {L"Suréchantillonnage", 2, {L"Désactivé", L"2×"},
+  {SSAA, L"Suréchantillonnage", 2, {L"Désactivé", L"2×"},
    L"Le rendu fait deux fois plus fin puis réduit : bords des objets 3D lissés. Coûteux pour la carte graphique."},
-  {L"Fréquence (FPS)", 5, {L"Original", L"60 FPS", L"90 FPS", L"120 FPS", L"144 FPS"},
+  {FPS, L"Fréquence (FPS)", 5, {L"Original", L"60 FPS", L"90 FPS", L"120 FPS", L"144 FPS"},
    L"Cadence d'affichage : Original (30/60 Hz natif du jeu) ou rendu fluide à 60, 90, 120 ou 144 FPS."},
-  {L"Fluidité (haut FPS)", 3, {L"Fluide (SLERP)", L"Équilibré", L"Faible latence"},
+  {INTERP, L"Fluidité (haut FPS)", 3, {L"Fluide (SLERP)", L"Équilibré", L"Faible latence"},
    L"Mode des images intermédiaires (jeux sans profil moteur) : Fluide, Équilibré demi-latence, ou Faible latence."},
 };
 constexpr int kCount = sizeof kRows / sizeof kRows[0];
 constexpr int kAniso[5] = {0, 2, 4, 8, 16};
 constexpr int kFps[5] = {0, 60, 90, 120, 144};
 
+// the effects' bits (PN_EFFECT_FXAA, SHARPEN, LCD_COLORS, SCANLINES: 0-3) of the rows that show one
+int bit(Field f) { return f == SHARPEN ? 1 : f == LCD ? 2 : 3; }
 int get(const Look& l, int row) {
-  if (row == 0) return l.filter;
-  if (row <= 4) return l.effects >> (row - 1) & 1; // PN_EFFECT_FXAA, SHARPEN, LCD_COLORS, SCANLINES: bits 0-3
-  if (row == 5) return int(std::find(kAniso, kAniso + 5, l.anisotropy) - kAniso) % 5;
-  if (row == 9) return l.upscale >= 4 ? 2 : l.upscale >= 2 ? 1 : 0;
-  if (row == 10) return l.ssaa - 1;
-  if (row == 11) return l.target_fps >= 135 ? 4 : l.target_fps >= 105 ? 3 : l.target_fps >= 75 ? 2 : l.target_fps >= 45 ? 1 : 0;
-  if (row == 12) return std::clamp(l.interp_mode, 0, 2);
-  return row == 6 ? l.mipmaps : row == 7 ? l.stereo : l.scale - 1;
+  switch (const Field f = kRows[row].field) {
+  case SHARPEN: case LCD: case SCANLINES: return l.effects >> bit(f) & 1;
+  case ANISOTROPY: return int(std::find(kAniso, kAniso + 5, l.anisotropy) - kAniso) % 5;
+  case STEREO: return l.stereo;
+  case UPSCALE: return l.upscale >= 4 ? 2 : l.upscale >= 2 ? 1 : 0;
+  case SSAA: return l.ssaa - 1;
+  case FPS: return l.target_fps >= 135 ? 4 : l.target_fps >= 105 ? 3 : l.target_fps >= 75 ? 2 : l.target_fps >= 45 ? 1 : 0;
+  case INTERP: return std::clamp(l.interp_mode, 0, 2);
+  default: return l.scale - 1;
+  }
 }
 void set(Look& l, int row, int v) {
-  if (row == 0) l.filter = v;
-  else if (row <= 4) l.effects = (l.effects & ~(1 << (row - 1))) | v << (row - 1);
-  else if (row == 5) l.anisotropy = kAniso[v];
-  else if (row == 6) l.mipmaps = v;
-  else if (row == 7) l.stereo = v;
-  else if (row == 9) l.upscale = v == 2 ? 4 : v + 1;
-  else if (row == 10) l.ssaa = v + 1;
-  else if (row == 11) l.target_fps = kFps[std::clamp(v, 0, 4)];
-  else if (row == 12) l.interp_mode = v;
-  else l.scale = v + 1;
+  switch (const Field f = kRows[row].field) {
+  case SHARPEN: case LCD: case SCANLINES: l.effects = (l.effects & ~(1 << bit(f))) | v << bit(f); break;
+  case ANISOTROPY: l.anisotropy = kAniso[v]; break;
+  case STEREO: l.stereo = v; break;
+  case UPSCALE: l.upscale = v == 2 ? 4 : v + 1; break;
+  case SSAA: l.ssaa = v + 1; break;
+  case FPS: l.target_fps = kFps[std::clamp(v, 0, 4)]; break;
+  case INTERP: l.interp_mode = v; break;
+  default: l.scale = v + 1;
+  }
 }
 
 } // namespace
