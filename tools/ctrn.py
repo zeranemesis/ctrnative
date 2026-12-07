@@ -48,6 +48,69 @@ def game_identity(rom):
     sys.exit(f"{rom}: no code in its ExeFS")
 
 
+def update_ncch(cia, cache):
+    """an update's NCCH (its CIA's first content, decrypted), extracted once into <cache>/updates: the code a console
+    runs once the update is installed"""
+    out = cache / "updates" / (cia.stem + ".cxi")
+    if out.is_file():
+        return out
+    with open(cia, "rb") as f:
+        header_size, _, _, cert, ticket, tmd, _, _ = struct.unpack("<IHHIIIIQ", f.read(0x20))
+        align = lambda x: (x + 63) & ~63
+        f.seek(align(header_size) + align(cert) + align(ticket) + align(tmd))
+        ncch = f.read(0x200)
+        if ncch[0x100:0x104] != b"NCCH":
+            sys.exit(f"{cia}: not an installable title (no NCCH as its first content), or encrypted")
+        f.seek(-0x200, 1)
+        size = struct.unpack_from("<I", ncch, 0x104)[0] * 0x200
+        out.parent.mkdir(parents=True, exist_ok=True)
+        part = out.with_suffix(".part")
+        with open(part, "wb") as o:
+            while size:
+                block = f.read(min(size, 8 << 20))
+                if not block:
+                    sys.exit(f"{cia}: truncated")
+                o.write(block)
+                size -= len(block)
+    part.replace(out)
+    return out
+
+
+def jump_to(title, media, memory_mode, unpatched, handoff, args):
+    """the console starting the title another jumped to: the cartridge in the slot (media 2, CTRN_CARTRIDGE), with
+    its update installed on the SD card (CTRN_UPDATE, when it is that game's); run as this script runs any game"""
+    cartridge = os.environ.get("CTRN_CARTRIDGE")
+    if media != 2 or not cartridge or game_identity(Path(cartridge))[0] != title:
+        print(f"[ctrn] the game jumped to {title:016X} (media {media}): no such title here "
+              f"(the cartridge is CTRN_CARTRIDGE)", flush=True)
+        return 1
+    command = [sys.executable, str(Path(__file__).resolve()), cartridge, "--cache", str(args.cache)]
+    if args.host:
+        command += ["--host", str(args.host)]
+    update = os.environ.get("CTRN_UPDATE")
+    if update and update_title(Path(update)) == title | 0xE00000000:
+        command += ["--update", update]
+    env = dict(os.environ, CTRN_JUMPED_FROM=str(handoff))
+    env.pop("CTRN_HANDOFF", None)
+    if memory_mode:
+        env["CTRN_MEMORY_MODE"] = str(memory_mode)
+    if unpatched:  # Luma's loader told not to patch it: no mods from luma/titles
+        env["CTRN_NO_MODS"] = "1"
+    print(f"[ctrn] the game jumped to {title:016X}: starting it", flush=True)
+    return subprocess.run(command, env=env).returncode
+
+
+def update_title(cia):
+    """an update's title ID, from its CIA's TMD"""
+    with open(cia, "rb") as f:
+        header_size, _, _, cert, ticket, _, _, _ = struct.unpack("<IHHIIIIQ", f.read(0x20))
+        align = lambda x: (x + 63) & ~63
+        f.seek(align(header_size) + align(cert) + align(ticket))
+        tmd = f.read(0x300)
+    body = {0x10003: 0x240, 0x10004: 0x140, 0x10005: 0x80}.get(struct.unpack_from(">I", tmd)[0])
+    return struct.unpack_from(">Q", tmd, body + 0x4C)[0] if body else None
+
+
 def read_code(rom):
     """(exheader, the ExeFS code decompressed) of a decrypted ROM"""
     with open(rom, "rb") as f:
@@ -1045,9 +1108,15 @@ def main():
     parser.add_argument("--fps", choices=["original", "60", "120", "144"], default=None,
                         help="Target framerate: original (native 30/60 Hz), 60, 120, or 144 (also changeable live via F1)")
     parser.add_argument("--build-only", action="store_true")
+    parser.add_argument("--update", type=Path, help="the game's update, a decrypted .cia: its code runs, as a "
+                        "console runs an installed update, the game's RomFS beside the update's")
     args = parser.parse_args()
     rom = args.rom.resolve()
     title_id, digest = game_identity(rom)
+    # the code to translate and run: the game's, or its update's (the cache then the update's own)
+    code_rom = update_ncch(args.update.resolve(), args.cache) if args.update else rom
+    if code_rom != rom:
+        _, digest = game_identity(code_rom)
     # mods, as Luma3DS has them: <mods>/luma/titles/<id>/ (or <mods>/<id>/), its romfs folder and its code.ips
     # (or exefs/code.ips, as Citra has it); or several, each a folder of <mods>/<id>/ (tools/mods.py installs them
     # from GameBanana), applied in their names' order, a later one's files over an earlier one's, those holding a
@@ -1088,7 +1157,7 @@ def main():
         cheats_on = [l.strip() for l in on_file.read_text(encoding="utf-8").splitlines() if l.strip()]
     cheat_writes, cheat_digest = [], ""
     if cheats_file and cheats_on:
-        exheader0, _ = read_code(rom)
+        exheader0, _ = read_code(code_rom)
         code_start = struct.unpack_from("<I", exheader0, 0x10)[0]
         ro_address, ro_pages = struct.unpack_from("<II", exheader0, 0x20)
         all_codes = cheats.parse(cheats_file.read_text(encoding="utf-8", errors="replace"))
@@ -1134,7 +1203,7 @@ def main():
         # shortcut: the modules of one mod only (the last that has some); several mods changing modules, merged later
         if code_mod and (modules_mod := next((d for d in reversed(romfs_dirs) if has_modules(d)), None)):
             mod_args += ["--romfs-dir", str(modules_mod)]
-        generate = [recomp, "generate", str(rom), str(game / "recomp"), "--hints", str(hints), *overrides, *modules,
+        generate = [recomp, "generate", str(code_rom), str(game / "recomp"), "--hints", str(hints), *overrides, *modules,
                     *mod_args]
         subprocess.run(generate, check=True)
         # code the translation stopped in the middle of: its next instruction a function of its own, translated again
@@ -1153,7 +1222,7 @@ def main():
                         "--compiler", args.compiler], check=True)
         print(f"[ctrn] compiled in {time.monotonic() - translated:.0f} s", flush=True)
 
-    exheader, code = read_code(rom)
+    exheader, code = read_code(code_rom)
     text_start, text_pages = struct.unpack_from("<II", exheader, 0x10)
     # a variant of the game (a mod's code, cheats patching it) starts from what the game's own cache learned
     # (function starts, unpacked modules): the same code but for a few words, no learning all over again
@@ -1171,7 +1240,7 @@ def main():
         code = romfs.apply_ips(code, ips.read_bytes())
     if cheat_writes:
         code = cheats.patch(code, text_start, cheat_writes)
-    if ips_files or cheat_writes:
+    if ips_files or cheat_writes or code_rom != rom:
         (game / "mod-code.bin").write_bytes(code)
     mod_romfs = game / f"romfs-{mod_digest}.bin"
     if romfs_dirs and not mod_romfs.is_file():
@@ -1214,7 +1283,8 @@ def main():
     if cursor is not None:  # where nngx keeps the next command's place (the host's natives write marks there)
         os.environ["CTRN_COMMAND_CURSOR"] = f"{cursor:08X}"
     # the same for a host started without this launcher (Android reads game.env beside the game's files)
-    engine_profile = ENGINE_PROFILES.get(title_id)
+    # the high-FPS profiles are written against the cartridge's code (its addresses): none for an update's code
+    engine_profile = ENGINE_PROFILES.get(title_id) if code_rom == rom else None
     env_lines = []
     if cursor is not None:
         env_lines.append(f"CTRN_COMMAND_CURSOR={cursor:08X}\n")
@@ -1357,13 +1427,18 @@ def main():
             env["CTRN_CHEATS_ON"] = ";".join(cheats_on)
     if romfs_dirs and mod_romfs.is_file():
         env["CTRN_ROMFS"] = str(mod_romfs)  # the host serves it in place of the ROM's
+    if args.update:
+        env["CTRN_UPDATE"] = str(args.update.resolve())  # the update installed: its RomFS, ExeFS and version
+    # a title that jumps to another (a launcher to its game): the host leaves what the console keeps across the jump
+    handoff = game / "jump.bin"
+    env["CTRN_HANDOFF"] = str(handoff)
     # a run that reaches code 3dsrecomp did not find (a call through a computed address) stops there:
     # that address becomes a hint, the module is rebuilt (only what changed) and the game starts again
     for attempt in range(80):  # each new hint or module costs a rebuild and a fresh start
         # the code patched (a mod's code.ips, cheats that patch it): the host runs that code, with the ROM's
         # exheader and RomFS (CTRN_ROM)
         game_args = [str(rom)]
-        if (code_mod or cheat_writes) and (game / "mod-code.bin").is_file():
+        if (code_mod or cheat_writes or code_rom != rom) and (game / "mod-code.bin").is_file():
             (game / "exheader.bin").write_bytes(exheader)
             env["CTRN_ROM"] = str(rom)
             game_args = [str(game / "mod-code.bin"), str(game / "exheader.bin")]
@@ -1371,13 +1446,19 @@ def main():
                                text=True, errors="replace")
         missing = None
         saved = None
+        jump = None
         for line in run.stdout:
             print(line, end="", flush=True)
+            if m := re.search(r"stopped after \d+ frames: the game jumped to ([0-9a-f]{16}) "
+                              r"\(media (\d+), memory mode (\d+)(, no patches)?\)", line):
+                jump = int(m.group(1), 16), int(m.group(2)), int(m.group(3)), m.group(4) is not None
             if m := re.search(r"stopped after \d+ frames: no recompiled code at ([0-9a-f]{8})", line):
                 missing = int(m.group(1), 16)
             if m := re.search(r"stopped after \d+ frames: module (\S+) saved for translation", line):
                 saved = m.group(1)
         code_returned = run.wait()
+        if jump is not None:
+            sys.exit(jump_to(*jump, handoff, args))
         if saved is not None:
             print(f"[ctrn] module {saved}: translating it with the others, rebuilding", flush=True)
             # still without code after this build (a module with none): the host goes on with it, no new build

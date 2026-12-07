@@ -440,7 +440,9 @@ int main(int argc, char** argv) {
   std::memcpy(&image.program_id, exheader.data() + 0x200, 8);
   // the application's memory by the old 3DS's system mode, flag 0's high nibble: 0 prod 64 MiB, 2 dev1 96 MiB,
   // 3 dev2 80 MiB, 4 dev3 72 MiB, 5 dev4 32 MiB
-  switch (exheader[0x20E] >> 4) {
+  // CTRN_MEMORY_MODE: the loader's override (Luma's, as a plugin loader sets it for the title it starts)
+  const char* memory_mode = std::getenv("CTRN_MEMORY_MODE");
+  switch (memory_mode ? std::atoi(memory_mode) : exheader[0x20E] >> 4) {
   case 2: image.app_memory = 96u << 20; break;
   case 3: image.app_memory = 80u << 20; break;
   case 4: image.app_memory = 72u << 20; break;
@@ -634,6 +636,7 @@ int main(int argc, char** argv) {
     return services.handle(k, t, name, command) || services.answer_neutrally(name, command);
   });
   kernel.load(image);
+  services.read_jump(kernel);
   std::printf("[host] %u recompiled entries; running natively (no emulator, no interpreter)\n", module.entry_count());
   std::fflush(stdout);
 #if defined(_WIN32)
@@ -1687,7 +1690,7 @@ int main(int argc, char** argv) {
   std::printf("[host] stopped after %llu frames: %s\n", static_cast<unsigned long long>(frames), why.c_str());
   std::fflush(stdout);
   // a report for a stop that is not the player's nor a tool's (a function not translated yet is the launcher's to learn)
-  if (why != "frame limit reached" && why != "the window was closed" && why != "the game exited" &&
+  if (why != "frame limit reached" && why != "the window was closed" && why != "the game exited" && why.rfind("the game jumped", 0) != 0 &&
       why.find("no recompiled code") == std::string::npos && why.find("saved for translation") == std::string::npos)
     host::report::write(why);
   module.finish();

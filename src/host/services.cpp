@@ -1054,7 +1054,46 @@ bool Services::apt(Kernel& kernel, Thread& thread, uint32_t* c) {
     c[4] = kernel.add_handle(shared_font_);
     return true;
   }
-  case 0x0035: case 0x0046: case 0x0047: reply(c, command, {0, 0}); return true;
+  case 0x0031: // PrepareToDoApplicationJump(flags, title, media)
+    jump_.title = c[2] | uint64_t{c[3]} << 32, jump_.media = c[4] & 0xFF;
+    reply(c, command);
+    return true;
+  case 0x0032: { // DoApplicationJump(parameter size, hmac size, parameter, hmac): the title exits, the other starts
+    jump_.from = program_id;
+    jump_.parameter_size = std::min<uint32_t>(c[1], sizeof jump_.parameter);
+    if (jump_.parameter_size) kernel.memory().read(c[4], jump_.parameter, jump_.parameter_size);
+    if (const uint32_t size = std::min<uint32_t>(c[2], sizeof jump_.hmac)) kernel.memory().read(c[6], jump_.hmac, size);
+    jump_.plg = plg_, jump_.unpatched = next_game_unpatched_;
+    // plg:ldr's MODE3 strategy set the loader's override (plgloader.c, SetMode3AppMode): the next title in mode 3
+    jump_.memory_mode = plg_.user_params && plg_.strategy == 1 ? 3 : 0;
+    for (int i = 0; i < 3; ++i)
+      if (const uint8_t* slot = kernel.rosalina_slot(i)) std::memcpy(jump_.slots[i], slot, 128), jump_.slots_set = true;
+    if (const char* path = std::getenv("CTRN_HANDOFF")) {
+      std::ofstream out(path, std::ios::binary);
+      out.write(reinterpret_cast<const char*>(&jump_), sizeof jump_);
+    }
+    char note[128]; // Luma's loader 0x100 asked: the next title without its /luma/titles patches
+    std::snprintf(note, sizeof note, "the game jumped to %016llx (media %u, memory mode %u%s)",
+                  static_cast<unsigned long long>(jump_.title), jump_.media, jump_.memory_mode,
+                  jump_.unpatched ? ", no patches" : "");
+    kernel.exit_note = note; // stopped when the title exits, as the console then starts the other
+    reply(c, command);
+    return true;
+  }
+  case 0x0035: { // ReceiveDeliverArg(parameter size, hmac size): what the title that jumped here left
+    if (!jumped_) { reply(c, command, {0, 0}); return true; }
+    uint32_t address, capacity, hmac_address, hmac_capacity;
+    static_buffer(kernel, thread, 0, address, capacity);
+    static_buffer(kernel, thread, 1, hmac_address, hmac_capacity);
+    const uint32_t size = std::min({c[1], jump_.parameter_size, capacity});
+    const uint32_t hmac = std::min({c[2], uint32_t{sizeof jump_.hmac}, hmac_capacity});
+    if (size) kernel.memory().write(address, jump_.parameter, size);
+    if (hmac) kernel.memory().write(hmac_address, jump_.hmac, hmac);
+    c[0] = header(0x0035, 4, 4), c[1] = kOk, c[2] = uint32_t(jump_.from), c[3] = uint32_t(jump_.from >> 32), c[4] = 1;
+    c[5] = static_descriptor(size, 0), c[6] = address, c[7] = static_descriptor(hmac, 1), c[8] = hmac_address;
+    return true;
+  }
+  case 0x0046: case 0x0047: reply(c, command, {0, 0}); return true;
   case 0x004B: reply(c, command, {0}); return true;                      // AppletUtility
   case 0x004F: kernel.core1_limit = c[2], reply(c, command); return true; // SetAppCpuTimeLimit: the system core's share
   case 0x0050: reply(c, command, {kernel.core1_limit}); return true;
@@ -1659,8 +1698,12 @@ bool Services::fs_file(Kernel& kernel, uint32_t id, uint32_t* c) {
 
 // where a part of the game lies in the ROM (CTRN_ROM, a decrypted .3ds): its RomFS
 // level 3 (kind 0) or an ExeFS file by name (kind 2)
-bool Services::section_in_rom(uint32_t kind, const char* name, HostFile& out) {
-  const char* rom = std::getenv("CTRN_ROM");
+bool Services::section_in_rom(uint32_t kind, const char* name, HostFile& out, bool no_update) {
+  // an update installed (CTRN_UPDATE, its .cia): the program a console runs is the update's, its ExeFS and its own
+  // RomFS (5) from there; the game's RomFS (0) stays the cartridge's
+  const char* update = std::getenv("CTRN_UPDATE");
+  const bool from_update = update && !no_update && (kind == 2 || kind == 5);
+  const char* rom = from_update ? update : std::getenv("CTRN_ROM");
   if (!rom) return false;
   std::ifstream in(rom, std::ios::binary);
   uint8_t h[0x200];
@@ -1670,12 +1713,19 @@ bool Services::section_in_rom(uint32_t kind, const char* name, HostFile& out) {
     return v;
   };
   if (!in.read(reinterpret_cast<char*>(h), 0x200)) return false;
-  // a cartridge (NCSD: the game in its partition 0), or the game's NCCH alone (an eShop title's dump, as rom.cpp reads)
-  const uint64_t ncch = std::memcmp(h + 0x100, "NCSD", 4) == 0 ? uint64_t{u32(0x120)} * 0x200 : 0;
+  // a cartridge (NCSD: the game in its partition 0), a CIA (its first content), or the game's NCCH alone (an eShop
+  // title's dump, as rom.cpp reads)
+  uint64_t ncch = std::memcmp(h + 0x100, "NCSD", 4) == 0 ? uint64_t{u32(0x120)} * 0x200 : 0;
+  if (u32(0) == 0x2020 && std::memcmp(h + 0x100, "NCCH", 4) != 0) {
+    auto align = [](uint64_t x) { return (x + 63) & ~uint64_t{63}; };
+    ncch = align(0x2020) + align(u32(0x08)) + align(u32(0x0C)) + align(u32(0x10));
+  }
   // an encrypted ROM fails below (no readable ExeFS name, no IVFC): the NoCrypto flag is not asked for, as some
   // tools decrypt and leave it unset (NSMB2 and OoT 3D, « Decrypted » dumps)
   if (!in.seekg(static_cast<std::streamoff>(ncch)).read(reinterpret_cast<char*>(h), 0x200) || std::memcmp(h + 0x100, "NCCH", 4))
     return false;
+  // the update of another title (a launcher's run, the game's update installed beside it): not this one's
+  if (from_update && u32(0x118) != uint32_t(program_id)) return section_in_rom(kind, name, out, true);
   if (kind == 2) {
     const uint64_t exefs = ncch + uint64_t{u32(0x1A0)} * 0x200;
     if (!in.seekg(static_cast<std::streamoff>(exefs)).read(reinterpret_cast<char*>(h), 0x200)) return false;
@@ -1690,7 +1740,7 @@ bool Services::section_in_rom(uint32_t kind, const char* name, HostFile& out) {
   // game's current data (Smash Rev 5 asks for it first)
   if (kind != 0 && kind != 5) return false;
   // a mod's RomFS (CTRN_ROMFS, built by ctrn.py): the game's files with the mod's in place, a level 3 of its own
-  if (const char* mod = std::getenv("CTRN_ROMFS")) {
+  if (const char* mod = std::getenv("CTRN_ROMFS"); mod && !from_update) {
     std::error_code error;
     const uint64_t size = std::filesystem::file_size(mod, error);
     if (!error) {
@@ -2436,6 +2486,24 @@ void Services::amiibo_found(Kernel& kernel) {
   nfc_state_ = kNfcFound;
   if (nfc_events_[1]) nfc_events_[1]->signaled = false;
   if (nfc_events_[0]) kernel.signal(*nfc_events_[0]);
+}
+
+void Services::read_jump(Kernel& kernel) {
+  const char* path = std::getenv("CTRN_JUMPED_FROM");
+  if (!path) return;
+  Jump jump;
+  std::ifstream in(path, std::ios::binary);
+  if (!in.read(reinterpret_cast<char*>(&jump), sizeof jump) || std::memcmp(jump.magic, "CTRNJUMP", 8) != 0) {
+    std::printf("[host] %s: not a jump's state from this host, ignored\n", path);
+    return;
+  }
+  jump_ = jump, jumped_ = true;
+  // what Rosalina keeps across the jump: its plugin loader's settings and the functions copied into its code
+  plg_ = jump.plg, next_game_unpatched_ = jump.unpatched;
+  for (int i = 0; i < 3 && jump.slots_set; ++i)
+    if (uint8_t* slot = kernel.rosalina_slot(i)) std::memcpy(slot, jump.slots[i], 128);
+  std::printf("[host] started by %016llx's jump (plugin loader %s)\n", static_cast<unsigned long long>(jump.from),
+              plg_.enabled ? "on" : "off");
 }
 
 bool Services::plgldr(Kernel& kernel, uint32_t* c) {

@@ -124,6 +124,21 @@ private:
     char swap_file[256] = {};
   } plg_;
   bool next_game_unpatched_ = false; // Luma's loader 0x100 (DisableNextGamePatch): no /luma/titles patch on the next game
+  // a title's jump to another (APT PrepareToDoApplicationJump, DoApplicationJump): the title, its media and what a
+  // console keeps across it, written for the next run (CTRN_HANDOFF) and read back by it (CTRN_JUMPED_FROM)
+  struct Jump {
+    char magic[8] = {'C', 'T', 'R', 'N', 'J', 'U', 'M', 'P'};
+    uint64_t title = 0, from = 0;
+    uint32_t media = 0, memory_mode = 0, parameter_size = 0;
+    PluginLoader plg;
+    bool unpatched = false, slots_set = false;
+    uint8_t slots[3][128] = {}; // rosalina's saveSwapFunc, loadSwapFunc, loadExeFunc as the launcher left them
+    uint8_t parameter[0x1000] = {}, hmac[0x20] = {};
+  } jump_;
+  bool jumped_ = false; // started by a jump: its parameter for ReceiveDeliverArg
+public:
+  void read_jump(Kernel& kernel); // at start: a jump's state, when this run is one (CTRN_JUMPED_FROM)
+private:
   std::shared_ptr<Arbiter> plg_arbiter_;
   uint32_t plg_arbiter_handle_ = 0;
   void amiibo_found(Kernel& kernel);
@@ -149,7 +164,7 @@ private:
   // fs: the archives on host folders laid out as Zakuro lays them out, and their files' sessions
   bool fs_file(Kernel& kernel, uint32_t file, uint32_t* command);
   struct HostFile;
-  bool section_in_rom(uint32_t kind, const char* name, HostFile& out);
+  bool section_in_rom(uint32_t kind, const char* name, HostFile& out, bool no_update = false);
   // CTRN_USER_DIR/savedata/<title ID>: the game's save data, as Zakuro keeps it
   std::filesystem::path save_root() const { return save_root(program_id); }
   std::filesystem::path save_root(uint64_t id) const;

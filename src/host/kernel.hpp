@@ -202,6 +202,7 @@ public:
   bool still_for(const Thread& t) const { return time_still_ && t.priority <= time_still_->priority; }
   // the percentage of the system core the application's threads may have (APT SetAppCpuTimeLimit), with the lock
   uint32_t core1_limit = 0;
+  std::string exit_note; // why the run stops when the title exits, when not just that (a jump to another title)
 
 private:
   friend struct Callbacks;

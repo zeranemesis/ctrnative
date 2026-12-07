@@ -1451,7 +1451,7 @@ void Kernel::svc(Thread& self, uint32_t number) {
     r[0] = kOk, r[1] = first << 12, r[2] = (last - first + 1) << 12, r[3] = at & 0xFF, r[4] = at >> 8, r[5] = 0;
     break;
   }
-  case 0x03: stop("the game exited"); break;
+  case 0x03: stop(exit_note.empty() ? "the game exited" : exit_note); break;
   case 0x08: { // CreateThread(priority, entry, argument, stack, processor) -> handle
     // the system core (1) as asked; the default (-2) is the application's; shortcut: any core (-1) and the New 3DS's
     // cores (2, 3) on the application's, upgrade when a game counts on them
