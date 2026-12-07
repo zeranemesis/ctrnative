@@ -707,6 +707,7 @@ int main(int argc, char** argv) {
 #endif
       auto next_at = std::chrono::steady_clock::now();
       std::chrono::steady_clock::time_point shown_last{}; // when an image of the queue was last handed over
+      std::chrono::steady_clock::time_point held_last{};  // when the system last held a hand-over (its queue full)
       while (!engine_pacer_stop.load(std::memory_order_relaxed)) {
         bool display_paced = false;
         // Android: the next picture at CTRN_PRESENT_OFFSET_US (3000 by default) after one of the display's own
@@ -739,9 +740,10 @@ int main(int argc, char** argv) {
           queued_before = engine_queued;
         }
         const int rem = pn_window_present_queued(window);
-        if (std::getenv("CTRN_ENGINE_PRESENT_LOG")) {
+        {
           const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - present_from).count();
-          if (ms > 2.0) std::fprintf(stderr, "[engine-slow-show] %.2f ms%c", ms, 10);
+          if (ms > 2.0 && std::getenv("CTRN_ENGINE_PRESENT_LOG")) std::fprintf(stderr, "[engine-slow-show] %.2f ms%c", ms, 10);
+          if (rem >= 0 && ms > 4.0) held_last = std::chrono::steady_clock::now();
         }
         if (rem < 0) {
           {
@@ -770,7 +772,12 @@ int main(int argc, char** argv) {
           // one in ten shown 25 to 33 ms; 244 hand-overs held in 30 s). Not through a loading (none for 0.1 s).
           // CTRN_NO_PRESENT_AGAIN=1: not done.
           static const bool again = std::getenv("CTRN_NO_PRESENT_AGAIN") == nullptr;
-          if (again && engine_interp.exact() && std::chrono::steady_clock::now() - shown_last < std::chrono::milliseconds(100))
+          // Nor for CTRN_PRESENT_AGAIN_REST_MS (250 by default) after a hand-over the system held over 4 ms: its queue
+          // is full, one more keeps it so, and each hand-over after it is held a refresh with the renderer kept (Mario
+          // Kart 7 on the AYN Thor: 16 of a game's 46 steps over 36 ms, the game's requests waiting up to 93 ms).
+          static const auto rest = std::chrono::milliseconds(std::getenv("CTRN_PRESENT_AGAIN_REST_MS") ? std::atoll(std::getenv("CTRN_PRESENT_AGAIN_REST_MS")) : 250);
+          const auto now_again = std::chrono::steady_clock::now();
+          if (again && engine_interp.exact() && now_again - shown_last < std::chrono::milliseconds(100) && now_again - held_last >= rest)
             pn_window_present_again(window);
 #endif
           next_at += std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(1.0 / std::max(1.0, engine_interp.pace_hz())));
