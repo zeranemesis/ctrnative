@@ -105,9 +105,59 @@ void take(int16_t* out, uint32_t count, double rate) {
 
 } // namespace host::pc_mic
 
+#elif defined(__ANDROID__)
+#include <SDL3/SDL.h>
+
+namespace host::pc_mic {
+namespace {
+constexpr int kRate = 32000;
+std::mutex mu;
+SDL_AudioStream* stream = nullptr; // the device's recording, handed out at the rate the game last asked
+double out_rate = 0;
+} // namespace
+
+// Android: the device's microphone through SDL, which asks the player's permission the first time (RECORD_AUDIO in
+// the manifest); refused or none: silence
+void run(bool on) {
+  std::lock_guard lock(mu);
+  if (on == (stream != nullptr)) return;
+  if (!on) {
+    SDL_DestroyAudioStream(stream);
+    stream = nullptr;
+    return;
+  }
+  const SDL_AudioSpec spec{SDL_AUDIO_S16, 1, kRate};
+  if (SDL_InitSubSystem(SDL_INIT_AUDIO)) stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_RECORDING, &spec, nullptr, nullptr);
+  out_rate = kRate;
+  if (stream) SDL_ResumeAudioStreamDevice(stream);
+  std::printf("[mic] %s%c", stream ? "the device's microphone on" : "no microphone (or not allowed): silence", 10);
+}
+
+void take(int16_t* out, uint32_t count, double rate) {
+  std::lock_guard lock(mu);
+  int got = 0;
+  if (stream) {
+    if (rate != out_rate && rate >= 1000) { // SDL resamples to the game's rate
+      const SDL_AudioSpec to{SDL_AUDIO_S16, 1, static_cast<int>(rate)};
+      SDL_SetAudioStreamFormat(stream, nullptr, &to);
+      out_rate = rate;
+    }
+    // at most a quarter second waiting: the game hears what is said now, not long ago
+    static int16_t old[4096];
+    for (int waiting = SDL_GetAudioStreamAvailable(stream) / 2; waiting > static_cast<int>(out_rate / 4) + static_cast<int>(count);) {
+      const int dropped = SDL_GetAudioStreamData(stream, old, std::min(waiting - static_cast<int>(out_rate / 4), 4096) * 2) / 2;
+      if (dropped <= 0) break;
+      waiting -= dropped;
+    }
+    got = std::max(0, SDL_GetAudioStreamData(stream, out, static_cast<int>(count) * 2) / 2);
+  }
+  std::memset(out + got, 0, (count - static_cast<uint32_t>(got)) * sizeof *out);
+}
+} // namespace host::pc_mic
+
 #else
 namespace host::pc_mic {
-// shortcut: no microphone on Android yet (silence), until AAudio records
+// shortcut: no microphone elsewhere (silence)
 void run(bool) {}
 void take(int16_t* out, uint32_t count, double) { std::memset(out, 0, count * sizeof *out); }
 } // namespace host::pc_mic
