@@ -19,7 +19,7 @@
 namespace host {
 namespace {
 
-enum Field { SHARPEN, LCD, SCANLINES, ANISOTROPY, STEREO, SCALE, UPSCALE, SSAA, FPS, INTERP };
+enum Field { SHARPEN, LCD, SCANLINES, ANISOTROPY, STEREO, SCALE, UPSCALE, SSAA, FPS };
 struct Row {
   Field field;
   const wchar_t* label;
@@ -43,8 +43,6 @@ const Row kRows[] = {
    L"Le rendu fait deux fois plus fin puis réduit : bords des objets 3D lissés. Coûteux pour la carte graphique."},
   {FPS, L"Fréquence (FPS)", 5, {L"Original", L"60 FPS", L"90 FPS", L"120 FPS", L"144 FPS"},
    L"Cadence d'affichage : Original (30/60 Hz natif du jeu) ou rendu fluide à 60, 90, 120 ou 144 FPS."},
-  {INTERP, L"Fluidité (haut FPS)", 3, {L"Fluide (SLERP)", L"Équilibré", L"Faible latence"},
-   L"Mode des images intermédiaires (jeux sans profil moteur) : Fluide, Équilibré demi-latence, ou Faible latence."},
 };
 constexpr int kCount = sizeof kRows / sizeof kRows[0];
 constexpr int kAniso[5] = {0, 2, 4, 8, 16};
@@ -60,7 +58,6 @@ int get(const Look& l, int row) {
   case UPSCALE: return l.upscale >= 4 ? 2 : l.upscale >= 2 ? 1 : 0;
   case SSAA: return l.ssaa - 1;
   case FPS: return l.target_fps >= 135 ? 4 : l.target_fps >= 105 ? 3 : l.target_fps >= 75 ? 2 : l.target_fps >= 45 ? 1 : 0;
-  case INTERP: return std::clamp(l.interp_mode, 0, 2);
   default: return l.scale - 1;
   }
 }
@@ -72,7 +69,6 @@ void set(Look& l, int row, int v) {
   case UPSCALE: l.upscale = v == 2 ? 4 : v + 1; break;
   case SSAA: l.ssaa = v + 1; break;
   case FPS: l.target_fps = kFps[std::clamp(v, 0, 4)]; break;
-  case INTERP: l.interp_mode = v; break;
   default: l.scale = v + 1;
   }
 }
