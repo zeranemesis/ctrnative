@@ -20,6 +20,7 @@ struct Look {
   int ssaa = 1;       // 1 or 2: drawn at scale * ssaa, shown at scale (each pixel the average of 2x2)
   int target_fps = 0; // 0: Original (native 30/60 Hz), 60, 120, or 144 FPS
   int interp_mode = 0; // pn_window_set_interp_mode: 0 smooth SLERP, 1 balanced, 2 low-latency
+  std::wstring amiibo; // the dump of the amiibo on the console's reader (Windows); empty: none
 };
 
 // true when the menu was just asked for: F1 over the game's window (Windows), Start and Select held together

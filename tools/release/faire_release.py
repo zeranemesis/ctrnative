@@ -76,7 +76,7 @@ fichiers = {n: B / n for n in ["ctrnative.exe", "picanative_engine.dll", "webgpu
                                "SDL3.dll", "pn_shaders.exe"]}
 fichiers.update({"ctrnative_menu.exe": C / "build-menu" / "ctrnative_menu.exe",
                  "3dsrecomp.exe": X / "target" / "release" / "3dsrecomp.exe", "LISEZ-MOI.txt": ICI / "LISEZ-MOI.txt", "README.txt": ICI / "README.txt",
-                 "jeux/LISEZ-MOI.txt": ICI / "jeux-LISEZ-MOI.txt"})
+                 "jeux/LISEZ-MOI.txt": ICI / "jeux-LISEZ-MOI.txt", "amiibo/LISEZ-MOI.txt": ICI / "amiibo-LISEZ-MOI.txt"})
 # the launcher and what it runs (tools/ctrn.py: build_module, mii_setup, cheats... and engine_overrides/)
 fichiers.update({"tools/" + f.relative_to(C / "tools").as_posix(): f for f in (C / "tools").rglob("*")
                  if f.is_file() and not {"release", "__pycache__"} & set(f.relative_to(C / "tools").parts)})

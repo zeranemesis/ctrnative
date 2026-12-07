@@ -313,6 +313,7 @@ struct Settings {
   Settings() { choice[SCALE] = 2, choice[LAYOUT] = 3; } // the AYN Thor's own: 3x, the top screen large
 #endif
   std::wstring roms; // the folders, ; between them. Not set: the « jeux » folder beside the menu (the release's)
+  std::wstring amiibo; // where the in-game F1 dialog opens to put an amiibo on the reader. Not set: « amiibo » beside the menu
   std::wstring recomp; // 3dsrecomp's executable, empty: CTRN_3DSRECOMP or found beside the repository
   std::string seen;     // the menu's version when it last opened: another one, its news shown once
   // the layout « Personnalisée » placed with the mouse: each screen's x, y, width, height in the console's pixels
@@ -353,6 +354,8 @@ static Settings load_settings() {
   if (const std::string v = json_value(text, "roms"); !v.empty()) s.roms = widen(v);
 #if defined(_WIN32)
   if (s.roms.empty()) s.roms = (fs::path(SDL_GetBasePath()) / "jeux").wstring();
+  s.amiibo = widen(json_value(text, "amiibo"));
+  if (s.amiibo.empty()) s.amiibo = (fs::path(SDL_GetBasePath()) / "amiibo").wstring();
 #endif
   s.recomp = widen(json_value(text, "3dsrecomp"));
   s.seen = json_value(text, "version");
@@ -374,6 +377,7 @@ static void save_settings(const Settings& s) {
 #if defined(_WIN32)
   // the default (« jeux » beside this menu) is not written: a menu moved or run from elsewhere looks beside itself
   const bool beside = s.roms == (fs::path(SDL_GetBasePath()) / "jeux").wstring();
+  if (s.amiibo != (fs::path(SDL_GetBasePath()) / "amiibo").wstring()) f << "  \"amiibo\": " << json_string(s.amiibo) << ",\n";
 #else
   const bool beside = false;
 #endif
@@ -1105,16 +1109,17 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
     news = read_news(here / "maj" / tag / "ctrnative"), news_tag = widen(tag), page = Page::News;
   };
   // the ROMs' folder chosen in Windows' own dialog, which answers from a thread of its own
+  // (the amiibo's folder too: picked_amiibo)
   struct Picked { std::mutex lock; bool done = false; std::wstring folder; };
-  static Picked picked;
-  auto choose_roms = [&] {
-    const std::string start = narrow(settings.roms.substr(0, settings.roms.find(L';')));
+  static Picked picked, picked_amiibo;
+  auto choose_folder = [&](Picked& into, const std::wstring& from) {
     SDL_ShowOpenFolderDialog([](void* user, const char* const* list, int) {
       auto* p = static_cast<Picked*>(user);
       std::lock_guard<std::mutex> hold(p->lock);
       p->done = true, p->folder = list && list[0] ? widen(list[0]) : std::wstring();
-    }, &picked, window, start.c_str(), false);
+    }, &into, window, narrow(from).c_str(), false);
   };
+  auto choose_roms = [&] { choose_folder(picked, settings.roms.substr(0, settings.roms.find(L';'))); };
   auto use_roms = [&](const std::wstring& folder) {
     settings.roms = folder;
     save_settings(settings);
@@ -1254,6 +1259,7 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
     char id[20];
     std::snprintf(id, sizeof id, "%016llX", static_cast<unsigned long long>(g.title_id));
     pass(L"PN_TEXTURE_PACK", c[PACK] ? narrow((cache_dir() / "textures" / id).wstring()) : "");
+    pass(L"CTRN_AMIIBO_DIR", narrow(settings.amiibo)); // where the game's F1 dialog opens
 #if defined(_WIN32)
     run = std::make_unique<Run>();
     run->built = !g.ready || !g.warm; // the preparation's screen at once
@@ -1335,7 +1341,7 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
   };
 #endif
 
-  enum Action { NONE, UP, DOWN, LEFT_, RIGHT_, A, B, X, Y, MODS, QUIT };
+  enum Action { NONE, UP, DOWN, LEFT_, RIGHT_, A, B, X, Y, MODS, AMIIBO, QUIT };
   auto act = [&](Action a) {
     if (a == NONE || SDL_GetTicks() < deaf_until) return;
 #if defined(_WIN32)
@@ -1418,6 +1424,7 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
       if (a == X) page = Page::Layout;
 #if defined(_WIN32)
       if (a == MODS) choose_roms();
+      if (a == AMIIBO) choose_folder(picked_amiibo, settings.amiibo);
 #endif
       if (a == B || a == QUIT || a == Y) page = Page::Home;
       option_top = std::clamp(option_top, std::max(0, option - kOptionRows + 1), option);
@@ -1458,7 +1465,8 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
       if (inside(x, y, 236, 3, 78, 20)) return act(B);
       if (inside(x, y, 152, 3, 78, 20)) return act(X);
 #if defined(_WIN32)
-      if (inside(x, y, 6, 3, 140, 20)) return act(MODS);
+      if (inside(x, y, 6, 3, 66, 20)) return act(MODS);
+      if (inside(x, y, 76, 3, 70, 20)) return act(AMIIBO);
 #endif
       const int i = option_top + int((y - 32) / 26);
       if (y >= 32 && y < 32 + kOptionRows * 26 && i < kChoices) {
@@ -1570,6 +1578,7 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
             : k == SDLK_BACKSPACE || k == SDLK_C || k == SDLK_K || k == SDLK_LSHIFT ? B : k == SDLK_TAB || k == SDLK_V || k == SDLK_I ? Y
             : k == SDLK_F2 || k == SDLK_U ? X
             : k == SDLK_F3 || k == SDLK_M ? MODS
+            : k == SDLK_F4 ? AMIIBO
             : k == SDLK_ESCAPE || k == SDLK_AC_BACK ? (page == Page::Home ? QUIT : B) : NONE);
       }
       if (e.type == SDL_EVENT_GAMEPAD_ADDED)
@@ -1585,7 +1594,8 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
             // the AYN Thor's pad gives its Back key (and Select) as this button: Back, as the page says
             : b == SDL_GAMEPAD_BUTTON_BACK ? (page == Page::Home ? QUIT : B)
 #endif
-            : b == SDL_GAMEPAD_BUTTON_NORTH ? X : b == SDL_GAMEPAD_BUTTON_LEFT_SHOULDER ? MODS : NONE);
+            : b == SDL_GAMEPAD_BUTTON_NORTH ? X : b == SDL_GAMEPAD_BUTTON_LEFT_SHOULDER ? MODS
+            : b == SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER ? AMIIBO : NONE);
       }
       if (e.type == SDL_EVENT_GAMEPAD_AXIS_MOTION && e.gaxis.axis <= SDL_GAMEPAD_AXIS_LEFTY) {
         const int axis = e.gaxis.axis, now = e.gaxis.value > 16000 ? 1 : e.gaxis.value < -16000 ? -1 : 0;
@@ -1641,6 +1651,11 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
         if (!picked.folder.empty()) use_roms(picked.folder);
         if (!picked.folder.empty() && page == Page::Welcome) end_welcome();
       }
+    }
+    {
+      std::lock_guard<std::mutex> hold(picked_amiibo.lock);
+      if (picked_amiibo.done && !picked_amiibo.folder.empty()) settings.amiibo = picked_amiibo.folder, save_settings(settings);
+      picked_amiibo.done = false;
     }
     if (!run && !prep)
       for (Game& g : games)
@@ -1805,7 +1820,7 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
       text(TOP, 28, 72, tr(kChoices_[option].label), {14, kInk, true});
       text(TOP, 28, 94, tr(kChoices_[option].about), {12, 0x3B4552, false, false, true}, 344);
 #if defined(_WIN32)
-      text(TOP, 22, 186, tr(L"Pris en compte au prochain lancement d'un jeu ; en jeu, F1 ouvre ces réglages. Tout désactivé : "
+      text(TOP, 22, 177, tr(L"Pris en compte au prochain lancement d'un jeu ; en jeu, F1 ouvre ces réglages. Tout désactivé : "
                             L"le jeu tel qu'il est sur la console."), {11, kMuted, false, false, true}, 356);
       bottom_bars(L"", tr(L"Retour"), tr(L"↑ ↓ : choisir      ← → : changer      B / Échap : retour"));
 #else
@@ -1817,10 +1832,14 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
       frame(BOTTOM, 152, 3, 78, 20, 1, 0xAEB8C4);
       text(BOTTOM, 191, 5, tr(L"Placer"), {12, kInk, false, false, false, CENTER});
 #if defined(_WIN32)
-      fill(BOTTOM, 6, 3, 140, 20, 0xFFFFFF);
-      frame(BOTTOM, 6, 3, 140, 20, 1, 0xAEB8C4);
-      text(BOTTOM, 76, 5, tr(L"Dossier ROM"), {12, kInk, false, false, false, CENTER}, 134);
-      text(TOP, 22, 220, tr(L"Dossier des ROM (L / F3 pour le changer) : ") + path_end(settings.roms, 28), {10, kMuted}, 356);
+      fill(BOTTOM, 6, 3, 66, 20, 0xFFFFFF);
+      frame(BOTTOM, 6, 3, 66, 20, 1, 0xAEB8C4);
+      text(BOTTOM, 39, 5, L"ROM", {12, kInk, false, false, false, CENTER}, 60);
+      fill(BOTTOM, 76, 3, 70, 20, 0xFFFFFF);
+      frame(BOTTOM, 76, 3, 70, 20, 1, 0xAEB8C4);
+      text(BOTTOM, 111, 5, L"amiibo", {12, kInk, false, false, false, CENTER}, 64);
+      text(TOP, 22, 207, tr(L"Dossier des ROM (L / F3 pour le changer) : ") + path_end(settings.roms, 28), {10, kMuted}, 356);
+      text(TOP, 22, 221, tr(L"Dossier des amiibo (R / F4 pour le changer) : ") + path_end(settings.amiibo, 28), {10, kMuted}, 356);
 #endif
       for (int i = option_top; i < std::min<int>(kChoices, option_top + kOptionRows); ++i) {
         const float y = 32 + (i - option_top) * 26.f;

@@ -648,6 +648,12 @@ int main(int argc, char** argv) {
                        ((window && !fixed_step && !scripted) || std::getenv("CTRN_CAMERA_TEST_PPM") != nullptr);
   // the PC's microphone as the console's while a game samples, in real time with a window. CTRN_NO_MIC=1: silence
   services.mic_on = window && !fixed_step && !scripted && std::getenv("CTRN_NO_MIC") == nullptr;
+  // CTRN_AMIIBO=<dump.bin>: that amiibo on the reader from the start (F1 lifts it or puts another)
+  if (const char* amiibo = std::getenv("CTRN_AMIIBO")) {
+    auto lock = kernel.lock();
+    services.amiibo_place(kernel, amiibo);
+    settings_look.amiibo = services.amiibo_file().wstring();
+  }
   // Mario Tennis Open (EUR) underruns its streaming voices when audio and guest scheduling run independently.
   // Advance through each DSP deadline in guest time while pacing the window by the host clock.
   const bool guest_deadlines = fixed_step || mario_tennis;
@@ -1234,6 +1240,11 @@ int main(int argc, char** argv) {
         // the right eye, or stops
         const auto apply_in_game = [&](const host::Look& l) {
           apply_look(l);
+          // the amiibo put on the reader or lifted; one that is no amiibo's dump is not put there
+          if (std::filesystem::path(l.amiibo) != services.amiibo_file()) {
+            services.amiibo_place(kernel, l.amiibo);
+            settings_look.amiibo = services.amiibo_file().wstring();
+          }
           gsp.set_stereo(l.stereo != 0);
           const float slider = l.stereo ? 1.0f : 0.0f;
           memory.write_any(0x1FF81080, &slider, 4);

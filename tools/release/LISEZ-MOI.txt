@@ -8,7 +8,7 @@ Il faut, une seule fois :
 Puis :
   1. Lancez ctrnative_menu.exe. Au premier lancement, il demande le dossier de vos ROM déchiffrées (.3ds ou .cci),
      ou garde le dossier « jeux » à côté de ce fichier. Seulement des copies de cartouches que vous possédez : rien
-     d'un jeu n'est fourni ici. Le dossier se change ensuite dans les réglages (bouton « Dossier ROM », L / F3).
+     d'un jeu n'est fourni ici. Le dossier se change ensuite dans les réglages (bouton « ROM », L / F3).
   2. Choisissez un jeu.
      Chaque jeu se prépare tout seul en arrière-plan, une fois pour toutes : traduction du code, compilation,
      puis shaders (quelques minutes par jeu). Un jeu lancé avant la fin montre une barre de chargement et
@@ -18,6 +18,12 @@ Langue : Réglages (Y ou Tab), première ligne. Automatique : celle de Windows. 
 (français, anglais, espagnol, allemand, italien, japonais, chinois simplifié et traditionnel, coréen, néerlandais,
 portugais, russe), pour le menu, les réglages en jeu (F1) et les jeux eux-mêmes (dans les langues qu'a une console
 de leur région). English: README.txt.
+
+amiibo : dans les réglages en jeu (F1), la ligne « amiibo » pose sur le lecteur de la console le dump d'un de vos
+amiibo (fichier .bin) ; la flèche gauche le retire. Ce qu'un jeu y écrit est gardé dans
+%LOCALAPPDATA%\ctrnative\user\amiibo : votre fichier n'est jamais modifié. Le dialogue s'ouvre dans le
+dossier « amiibo » à côté de ce fichier, un bon endroit pour vos dumps ; il se change dans les réglages du menu
+(bouton « amiibo », R / F4).
 
 Mods : touche L (manette) ou F3 dans le menu. Les mods du jeu choisi sur GameBanana, les plus téléchargés
 d'abord, chacun avec son image et sa description : A en installe un (archive vérifiée par GameBanana, sans

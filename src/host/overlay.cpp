@@ -4,6 +4,10 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <commdlg.h>
+#include <cstdlib>
+#include <filesystem>
+#pragma comment(lib, "comdlg32")
 #endif
 #if defined(_WIN32) || defined(__ANDROID__)
 #include <algorithm>
@@ -98,9 +102,46 @@ LRESULT CALLBACK on_message(int code, WPARAM wp, LPARAM lp) {
 }
 constexpr COLORREF kKey = RGB(255, 0, 255); // outside the panel: the game, seen as it is
 
+// after the look's rows, the amiibo on the console's reader (Windows): a dump chosen in Windows' file dialog
+constexpr int kAmiibo = kCount, kShown = kCount + 1;
+std::wstring label(int i) { return i == kAmiibo ? L"amiibo" : tr(kRows[i].label); }
+std::wstring value(int i) {
+  if (i != kAmiibo) return tr(kRows[i].values[get(*g.look, i)]);
+  return g.look->amiibo.empty() ? tr(L"Aucun") : std::filesystem::path(g.look->amiibo).stem().wstring();
+}
+bool chosen(int i) { return i == kAmiibo ? !g.look->amiibo.empty() : get(*g.look, i) != 0; }
+
+// Windows' dialog: the folder of the one on the reader, else the menu's amiibo folder (CTRN_AMIIBO_DIR), else
+// <cache>/amiibo (beside the user's folder)
+bool choose_amiibo(std::wstring& file) {
+  wchar_t path[MAX_PATH] = {};
+  std::wstring folder;
+  if (!file.empty()) wcsncpy_s(path, file.c_str(), _TRUNCATE);
+  else if (const wchar_t* dir = _wgetenv(L"CTRN_AMIIBO_DIR"); dir && *dir) folder = dir;
+  else if (const char* user = std::getenv("CTRN_USER_DIR")) folder = (std::filesystem::path(user).parent_path() / "amiibo").wstring();
+  const std::wstring title = tr(L"Poser un amiibo (fichier .bin)");
+  OPENFILENAMEW o{};
+  o.lStructSize = sizeof o;
+  o.hwndOwner = g_overlay;
+  o.lpstrFilter = L"amiibo (*.bin)\0*.bin\0*.*\0*.*\0";
+  o.lpstrFile = path;
+  o.nMaxFile = MAX_PATH;
+  o.lpstrInitialDir = folder.empty() || !std::filesystem::is_directory(folder) ? nullptr : folder.c_str();
+  o.lpstrTitle = title.c_str();
+  o.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+  if (!GetOpenFileNameW(&o)) return false;
+  file = path;
+  return true;
+}
+
 void change(int step) {
-  const int n = kRows[g.selected].count;
-  set(*g.look, g.selected, (get(*g.look, g.selected) + step + n) % n);
+  if (g.selected == kAmiibo) {
+    if (step < 0) g.look->amiibo.clear(); // lifted
+    else if (!choose_amiibo(g.look->amiibo)) return;
+  } else {
+    const int n = kRows[g.selected].count;
+    set(*g.look, g.selected, (get(*g.look, g.selected) + step + n) % n);
+  }
   (*g.apply)(*g.look);
 }
 
@@ -139,19 +180,20 @@ void paint(HWND w, HDC out) {
   const int m = int(10 * u);
   say(title, RGB(240, 243, 246), px + m, py + int(4 * u), px + pw - m, py + int(22 * u), tr(L"Réglages  ·  jeu en pause"),
       DT_SINGLELINE | DT_VCENTER);
-  g.row_top = py + 23 * u, g.row_h = 12.6f * u;
-  for (int i = 0; i < kCount; ++i) {
+  g.row_top = py + 23 * u, g.row_h = 11.8f * u;
+  for (int i = 0; i < kShown; ++i) {
     const int y = int(g.row_top + i * g.row_h), h = int(g.row_h) - 1;
     const bool on = i == g.selected;
     if (on) box(px + m / 2, y, pw - m, h, RGB(30, 136, 229));
-    const int v = get(*g.look, i);
-    say(on ? bold : normal, RGB(230, 234, 238), px + m, y, px + pw / 2 + m, y + h, tr(kRows[i].label), DT_SINGLELINE | DT_VCENTER);
-    say(on ? bold : normal, v ? (on ? RGB(255, 255, 255) : RGB(110, 180, 245)) : RGB(170, 180, 190), px + pw / 2, y,
-        px + pw - m, y + h, (on ? L"‹  " : L"") + std::wstring(tr(kRows[i].values[v])) + (on ? L"  ›" : L""),
-        DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+    say(on ? bold : normal, RGB(230, 234, 238), px + m, y, px + pw / 2 + m, y + h, label(i), DT_SINGLELINE | DT_VCENTER);
+    say(on ? bold : normal, chosen(i) ? (on ? RGB(255, 255, 255) : RGB(110, 180, 245)) : RGB(170, 180, 190), px + pw / 2, y,
+        px + pw - m, y + h, (on ? L"‹  " : L"") + value(i) + (on ? L"  ›" : L""),
+        DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_END_ELLIPSIS);
   }
-  const int about_y = int(g.row_top + kCount * g.row_h + 4 * u);
-  say(small, RGB(200, 207, 214), px + m, about_y, px + pw - m, py + ph - int(18 * u), tr(kRows[g.selected].about), DT_WORDBREAK);
+  const int about_y = int(g.row_top + kShown * g.row_h + 4 * u);
+  say(small, RGB(200, 207, 214), px + m, about_y, px + pw - m, py + ph - int(18 * u),
+      tr(g.selected == kAmiibo ? L"Pose un amiibo sur le lecteur de la console : Entrée choisit son fichier (.bin), ← le retire."
+                               : kRows[g.selected].about), DT_WORDBREAK);
   say(small, RGB(140, 150, 160), px + m, py + ph - int(17 * u), px + pw - m, py + ph - int(3 * u),
       tr(L"↑ ↓ choisir    ← → / Entrée changer    F1 / Échap reprendre"), DT_SINGLELINE | DT_CENTER | DT_VCENTER);
   BitBlt(out, 0, 0, cw, ch, dc, 0, 0, SRCCOPY);
@@ -164,8 +206,8 @@ void paint(HWND w, HDC out) {
 LRESULT CALLBACK proc(HWND w, UINT message, WPARAM wp, LPARAM lp) {
   switch (message) {
   case WM_KEYDOWN:
-    if (wp == VK_UP) g.selected = (g.selected + kCount - 1) % kCount;
-    if (wp == VK_DOWN) g.selected = (g.selected + 1) % kCount;
+    if (wp == VK_UP) g.selected = (g.selected + kShown - 1) % kShown;
+    if (wp == VK_DOWN) g.selected = (g.selected + 1) % kShown;
     if (wp == VK_LEFT) change(-1);
     if (wp == VK_RIGHT || wp == VK_RETURN || wp == VK_SPACE) change(1);
     if (wp == VK_ESCAPE || wp == VK_F1) g.closed = true;
@@ -173,7 +215,7 @@ LRESULT CALLBACK proc(HWND w, UINT message, WPARAM wp, LPARAM lp) {
     return 0;
   case WM_LBUTTONDOWN: {
     const int i = int((short(HIWORD(lp)) - g.row_top) / g.row_h);
-    if (short(HIWORD(lp)) >= g.row_top && i < kCount) {
+    if (short(HIWORD(lp)) >= g.row_top && i < kShown) {
       if (i == g.selected) change(1);
       g.selected = i;
       InvalidateRect(w, nullptr, FALSE);
@@ -251,8 +293,8 @@ bool overlay_run(Look& look, const std::function<void(const Look&)>& apply, cons
     // a gamepad: the console's buttons as picanative reads them (A 0, B 1, right 4, left 5, up 6, down 7)
     const unsigned now = buttons & ~before;
     before = buttons;
-    if (now & (1u << 6)) g.selected = (g.selected + kCount - 1) % kCount;
-    if (now & (1u << 7)) g.selected = (g.selected + 1) % kCount;
+    if (now & (1u << 6)) g.selected = (g.selected + kShown - 1) % kShown;
+    if (now & (1u << 7)) g.selected = (g.selected + 1) % kShown;
     if (now & (1u << 5)) change(-1);
     if (now & (1u << 4 | 1u << 0)) change(1);
     if (now & (1u << 1)) g.closed = true;

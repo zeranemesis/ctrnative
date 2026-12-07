@@ -106,8 +106,28 @@ private:
   uint64_t accel_reset_tick_ = 0, gyro_reset_tick_ = 0, accel_next_ = 0, gyro_next_ = 0;
   std::shared_ptr<Event> hid_events_[5];
   std::shared_ptr<Event> ir_events_[3]; // ir:USER's receive, send and connection status: never signaled, nothing plugged
-  std::shared_ptr<Event> nfc_events_[2]; // nfc:u's tag in range, out of range: never signaled, no amiibo
-  uint8_t nfc_state_ = 0;                 // nfc:u's tag state: 0 not initialized, 1 initialized, 2 scanning
+  // nfc:u, the amiibo reader: the tag found and gone events, its state (GetStatus), mode, connection, the game's
+  // data on the amiibo open
+  bool nfc(Kernel& kernel, Thread& thread, uint32_t* command);
+  void amiibo_found(Kernel& kernel);
+  void amiibo_save();
+  std::shared_ptr<Event> nfc_events_[2];
+  uint8_t nfc_state_ = 0, nfc_mode_ = 0, nfc_comm_ = 0;
+  bool nfc_open_ = false;
+  struct Amiibo {
+    std::filesystem::path file; // the player's dump; empty: none on the reader
+    std::vector<uint8_t> dump;
+    std::u16string name;
+    uint32_t access_id = 0; // a game's data on it: its id, written how many times, made, the bytes
+    uint16_t app_writes = 0;
+    bool created = false;
+    std::vector<uint8_t> app = std::vector<uint8_t>(0xD8);
+  } amiibo_;
+public:
+  // the amiibo the player puts on the reader (a .bin dump), or lifts (empty); with the kernel's lock held
+  void amiibo_place(Kernel& kernel, const std::filesystem::path& file);
+  const std::filesystem::path& amiibo_file() const { return amiibo_.file; }
+private:
   std::shared_ptr<SharedMemory> hid_shared_;
   // fs: the archives on host folders laid out as Zakuro lays them out, and their files' sessions
   bool fs_file(Kernel& kernel, uint32_t file, uint32_t* command);

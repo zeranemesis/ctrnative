@@ -1,0 +1,7 @@
+Posez ici les dumps de vos propres amiibo (fichiers .bin de 540 octets).
+En jeu, F1 puis la ligne « amiibo » : Entrée ouvre ce dossier, le fichier choisi est posé sur le lecteur de la
+console ; la flèche gauche le retire. Vos fichiers ne sont jamais modifiés. Autre dossier : réglages du menu, R / F4.
+
+Put the dumps of your own amiibo here (540-byte .bin files).
+In a game, F1 then the "amiibo" row: Enter opens this folder, and the chosen file is placed on the console's
+reader; the left arrow removes it. Your files are never changed. Another folder: the menu's settings, R / F4.

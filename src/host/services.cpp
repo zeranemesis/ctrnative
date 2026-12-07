@@ -8,6 +8,8 @@
 #include <cstdlib>
 #include <fstream>
 #include <cstring>
+#include <ctime>
+#include <random>
 #include <set>
 
 namespace host {
@@ -274,29 +276,7 @@ bool Services::handle(Kernel& kernel, Thread& thread, const std::string& service
     default: return false;
     }
   }
-  // the amiibo reader, as a New 3DS's built-in one with nothing on it: ready at once, scanning finds no tag
-  if (service == "nfc:u") {
-    switch (command) {
-    case 0x0001: nfc_state_ = 1; reply(c, command); return true; // Initialize
-    case 0x0002: nfc_state_ = 0; reply(c, command); return true; // Shutdown
-    case 0x0005: nfc_state_ = 2; reply(c, command); return true; // StartTagScanning
-    case 0x0006: case 0x0008:                                    // StopTagScanning, ResetTagScanState
-      nfc_state_ = nfc_state_ ? 1 : 0;
-      reply(c, command);
-      return true;
-    case 0x0003: case 0x0004: reply(c, command); return true; // StartCommunication, StopCommunication
-    case 0x000B: case 0x000C: { // GetTagInRangeEvent, GetTagOutOfRangeEvent
-      auto& event = nfc_events_[command - 0x000B];
-      if (!event) event = std::make_shared<Event>();
-      c[0] = header(command, 1, 2), c[1] = kOk, c[2] = 0, c[3] = kernel.add_handle(event);
-      return true;
-    }
-    case 0x000D: reply(c, command, {nfc_state_}); return true; // GetTagState
-    case 0x000F: reply(c, command, {2}); return true;          // CommunicationGetStatus: connected
-    case 0x0012: reply(c, command, {0}); return true;          // CommunicationGetResult: no error
-    default: return false;
-    }
-  }
+  if (service == "nfc:u" || service == "nfc:m") return nfc(kernel, thread, c); // the amiibo reader
   if (service == "srv:") {
     switch (command) {
     case 0x0001: reply(c, command); return true; // RegisterClient
@@ -2266,6 +2246,284 @@ bool Services::cecd(Kernel& kernel, uint32_t* c) {
     reply(c, command);
     for (int i = 2; i < 8; ++i) c[i] = 0;
     return true;
+  }
+}
+
+// nfc:u (nfc:m the same): a New 3DS's amiibo reader, with the amiibo the player put on it (F1: amiibo_place). An
+// amiibo is the dump of the player's own figure or card (.bin: the 540 bytes of its NTAG215), read without its keys:
+// what tells a game which amiibo it is (its UID, its model) is plain there; its owner, nickname and games' data are
+// encrypted, so it reads as the console owner's (their Mii), its nickname from the file's name, and the data a game
+// writes on it are kept here (<user>/amiibo/<UID>.bin): the player's dump is never written.
+// States, result words and layouts as Azahar's NFC service has them.
+namespace {
+constexpr uint32_t kNfcInvalidOperation = 0xC8A17600, kNfcNeedCreate = 0xC8A17620, kNfcAlreadyCreated = 0xC8A17630,
+                   kNfcAccessIdMismatch = 0xC8A17638, kNfcInvalidArgumentValue = 0xC8E17450,
+                   kNfcInvalidArgument = 0xC8E17451;
+// the reader's states (GetStatus)
+enum : uint8_t { kNfcOff, kNfcReady, kNfcSearching, kNfcFound, kNfcRemoved, kNfcMounted, kNfcPartlyMounted };
+constexpr uint32_t kAppArea = 0xD8; // a game's data on an amiibo
+constexpr uint32_t kAmiiboDump = 0x21C;
+
+// the static buffers a request sent: their address and size, in order
+std::vector<std::pair<uint32_t, uint32_t>> sent_statics(const uint32_t* c) {
+  std::vector<std::pair<uint32_t, uint32_t>> out;
+  const uint32_t first = 1 + (c[0] >> 6 & 0x3F), end = first + (c[0] & 0x3F);
+  for (uint32_t i = first; i < end;) {
+    const uint32_t d = c[i];
+    if ((d & 0xF) == 2) out.push_back({c[i + 1], d >> 14}), i += 2;
+    else if ((d & 0xF) == 0) i += 2 + (d >> 26); // handles (or the PID: one word)
+    else i += 2;                                 // a buffer mapped
+  }
+  return out;
+}
+
+// today, as the NFC service writes a date: year (16 bits), month, day
+void put_today(uint8_t* at) {
+  const std::time_t now = std::time(nullptr);
+  const std::tm* t = std::localtime(&now);
+  const uint16_t year = uint16_t(t ? t->tm_year + 1900 : 2000);
+  std::memcpy(at, &year, 2);
+  at[2] = uint8_t(t ? t->tm_mon + 1 : 1), at[3] = uint8_t(t ? t->tm_mday : 1);
+}
+
+std::filesystem::path amiibo_data_file(const std::vector<uint8_t>& dump) {
+  const char* user = std::getenv("CTRN_USER_DIR");
+  char name[20];
+  std::snprintf(name, sizeof name, "%02X%02X%02X%02X%02X%02X%02X.bin", dump[0], dump[1], dump[2], dump[3], dump[4], dump[5], dump[6]);
+  return std::filesystem::path(user ? user : "user") / "amiibo" / name;
+}
+} // namespace
+
+// what a game wrote on the amiibo, kept: "CTRA", the access id, the write counter, created, the 0xD8 bytes
+void Services::amiibo_save() {
+  std::vector<uint8_t> out(16 + kAppArea);
+  std::memcpy(out.data(), "CTRA", 4);
+  std::memcpy(out.data() + 4, &amiibo_.access_id, 4);
+  std::memcpy(out.data() + 8, &amiibo_.app_writes, 2);
+  out[10] = amiibo_.created;
+  std::memcpy(out.data() + 16, amiibo_.app.data(), kAppArea);
+  const std::filesystem::path file = amiibo_data_file(amiibo_.dump);
+  std::error_code ignored;
+  std::filesystem::create_directories(file.parent_path(), ignored);
+  std::ofstream(file, std::ios::binary).write(reinterpret_cast<const char*>(out.data()), std::streamsize(out.size()));
+}
+
+void Services::amiibo_place(Kernel& kernel, const std::filesystem::path& file) {
+  if (!amiibo_.file.empty()) { // the one there lifted: a game that read it sees it go
+    amiibo_ = Amiibo{};
+    if (nfc_state_ == kNfcFound || nfc_state_ == kNfcMounted || nfc_state_ == kNfcPartlyMounted) {
+      nfc_state_ = kNfcRemoved, nfc_open_ = false;
+      if (nfc_events_[0]) nfc_events_[0]->signaled = false;
+      if (nfc_events_[1]) kernel.signal(*nfc_events_[1]);
+    }
+    std::printf("[host] amiibo: lifted from the reader\n");
+  }
+  if (file.empty()) return;
+  std::ifstream in(file, std::ios::binary);
+  std::vector<uint8_t> dump((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  if (dump.size() < kAmiiboDump || dump[0x10] != 0xA5) { // NTAG215's user memory starts with A5
+    std::printf("[host] amiibo: %s is not an amiibo's dump (540 bytes, A5 at 0x10)\n", file.string().c_str());
+    return;
+  }
+  amiibo_.file = file, amiibo_.dump = std::move(dump);
+  // its nickname: the file's name, after the last " - " ("[AC] AF1 - Stitches"), 10 characters at most
+  std::u16string name = file.stem().u16string();
+  if (const size_t dash = name.rfind(u" - "); dash != std::u16string::npos && dash + 3 < name.size()) name = name.substr(dash + 3);
+  amiibo_.name = name.substr(0, 10);
+  std::ifstream kept(amiibo_data_file(amiibo_.dump), std::ios::binary);
+  std::vector<uint8_t> data((std::istreambuf_iterator<char>(kept)), std::istreambuf_iterator<char>());
+  if (data.size() == 16 + kAppArea && std::memcmp(data.data(), "CTRA", 4) == 0) {
+    std::memcpy(&amiibo_.access_id, data.data() + 4, 4);
+    std::memcpy(&amiibo_.app_writes, data.data() + 8, 2);
+    amiibo_.created = data[10] != 0;
+    std::memcpy(amiibo_.app.data(), data.data() + 16, kAppArea);
+  }
+  std::printf("[host] amiibo: %s on the reader (model %02X%02X%02X%02X%02X%02X%02X%02X)\n", file.filename().string().c_str(),
+              amiibo_.dump[0x54], amiibo_.dump[0x55], amiibo_.dump[0x56], amiibo_.dump[0x57], amiibo_.dump[0x58],
+              amiibo_.dump[0x59], amiibo_.dump[0x5A], amiibo_.dump[0x5B]);
+  if (nfc_state_ == kNfcSearching) amiibo_found(kernel);
+}
+
+// the reader, searching, finds the amiibo on it
+void Services::amiibo_found(Kernel& kernel) {
+  nfc_state_ = kNfcFound;
+  if (nfc_events_[1]) nfc_events_[1]->signaled = false;
+  if (nfc_events_[0]) kernel.signal(*nfc_events_[0]);
+}
+
+bool Services::nfc(Kernel& kernel, Thread& thread, uint32_t* c) {
+  const uint32_t command = c[0] >> 16;
+  static const bool log = std::getenv("CTRN_NFC_LOG") != nullptr; // each request, and the refused ones' result
+  if (log) std::printf("[host] nfc %04X (%08X) state %u\n", command, c[1], nfc_state_);
+  auto fail = [&](uint32_t result) {
+    if (log) std::printf("[host] nfc %04X refused: %08X\n", command, result);
+    reply(c, command);
+    c[1] = result;
+    return true;
+  };
+  // an answer of n bytes after the result, zeroed
+  auto answer = [&](uint32_t bytes) {
+    const uint32_t words = (bytes + 3) / 4;
+    c[0] = header(command, words + 1, 0), c[1] = kOk;
+    std::memset(c + 2, 0, words * 4);
+    return reinterpret_cast<uint8_t*>(c + 2);
+  };
+  const uint8_t* d = amiibo_.dump.data();
+  const bool on = nfc_state_ == kNfcFound || nfc_state_ == kNfcMounted || nfc_state_ == kNfcPartlyMounted;
+  const bool amiibo_mode = nfc_mode_ == 2, mounted = nfc_state_ == kNfcMounted;
+  // fill the 0xD8 bytes from data, the rest as the reader leaves it (random)
+  auto fill_app = [&](uint32_t address, uint32_t size) {
+    static std::mt19937 random{std::random_device{}()};
+    for (uint8_t& b : amiibo_.app) b = uint8_t(random());
+    kernel.memory().read(address, amiibo_.app.data(), size);
+    ++amiibo_.app_writes;
+  };
+  switch (command) {
+  case 0x0001: // Initialize(mode): 1 NTAG, 2 amiibo, 3 a train's tag
+    if (nfc_mode_) return fail(kNfcInvalidOperation);
+    if ((c[1] & 0xFF) < 1 || (c[1] & 0xFF) > 3) return fail(kNfcInvalidArgumentValue);
+    nfc_mode_ = uint8_t(c[1]);
+    if (nfc_mode_ != 3) nfc_state_ = kNfcReady;
+    reply(c, command);
+    return true;
+  case 0x0002: // Finalize(mode)
+    if ((c[1] & 0xFF) != nfc_mode_) return fail(kNfcInvalidOperation);
+    nfc_mode_ = 0, nfc_state_ = kNfcOff, nfc_comm_ = 0, nfc_open_ = false;
+    reply(c, command);
+    return true;
+  case 0x0003: // Connect
+    if (nfc_state_ != kNfcReady || nfc_comm_) return fail(kNfcInvalidOperation);
+    nfc_comm_ = 2;
+    reply(c, command);
+    return true;
+  case 0x0004: // Disconnect
+    if (!nfc_comm_) return fail(kNfcInvalidOperation);
+    nfc_comm_ = 0, nfc_state_ = kNfcReady, nfc_open_ = false;
+    reply(c, command);
+    return true;
+  case 0x0005: // StartDetection(protocols): an amiibo on the reader is found at once
+    if (nfc_mode_ != 1 && nfc_mode_ != 2) return fail(kNfcInvalidArgumentValue);
+    if (nfc_state_ != kNfcReady && nfc_state_ != kNfcRemoved && nfc_comm_ != 2) return fail(kNfcInvalidOperation);
+    nfc_state_ = kNfcSearching, nfc_open_ = false;
+    if (!amiibo_.file.empty()) amiibo_found(kernel);
+    reply(c, command);
+    return true;
+  case 0x0006: // StopDetection
+    if (on) {
+      if (nfc_events_[0]) nfc_events_[0]->signaled = false;
+      if (nfc_events_[1]) kernel.signal(*nfc_events_[1]);
+    } else if (nfc_state_ != kNfcSearching && nfc_state_ != kNfcRemoved) {
+      return fail(kNfcInvalidOperation);
+    }
+    nfc_state_ = kNfcReady, nfc_open_ = false;
+    reply(c, command);
+    return true;
+  case 0x0007: case 0x001A: // Mount, MountRom (its identification only)
+    if (nfc_state_ != kNfcFound) return fail(kNfcInvalidOperation);
+    nfc_state_ = command == 0x0007 ? kNfcMounted : kNfcPartlyMounted;
+    reply(c, command);
+    return true;
+  case 0x0008: // Unmount
+    if (nfc_state_ != kNfcMounted && nfc_state_ != kNfcPartlyMounted) return fail(kNfcInvalidOperation);
+    nfc_state_ = kNfcFound, nfc_open_ = false;
+    reply(c, command);
+    return true;
+  case 0x0009: // Flush: what the game wrote, kept
+    if (!mounted) return fail(kNfcInvalidOperation);
+    amiibo_save();
+    reply(c, command);
+    return true;
+  case 0x000B: case 0x000C: { // GetActivateEvent, GetDeactivateEvent: the tag found, the tag gone
+    auto& event = nfc_events_[command - 0x000B];
+    if (!event) event = std::make_shared<Event>();
+    c[0] = header(command, 1, 2), c[1] = kOk, c[2] = 0, c[3] = kernel.add_handle(event);
+    return true;
+  }
+  case 0x000D: reply(c, command, {nfc_state_}); return true;                   // GetStatus
+  case 0x000F: reply(c, command, {nfc_comm_ >= 2 ? 2u : nfc_comm_}); return true; // GetTargetConnectionStatus
+  case 0x0012: reply(c, command, {0}); return true;                             // GetConnectResult
+  case 0x0010: case 0x0011: { // GetTagInfo2 (0x60 bytes, zeros with no tag), GetTagInfo (0x2C)
+    if (command == 0x0011 && !on) return fail(kNfcInvalidOperation);
+    uint8_t* out = answer(command == 0x0010 ? 0x60 : 0x2C);
+    if (on) out[0] = 7, out[3] = 2, std::memcpy(out + 4, d, 7); // the UID's 7 bytes, a type 2 tag
+    return true;
+  }
+  case 0x0013: // OpenApplicationArea(access id)
+    if (!amiibo_mode || !mounted) return fail(kNfcInvalidOperation);
+    if (!amiibo_.created) return fail(kNfcNeedCreate);
+    if (c[1] != amiibo_.access_id) return fail(kNfcAccessIdMismatch);
+    nfc_open_ = true;
+    reply(c, command);
+    return true;
+  case 0x0014: { // CreateApplicationArea(access id, size, <data>)
+    if (!amiibo_mode || !mounted) return fail(kNfcInvalidOperation);
+    if (amiibo_.created) return fail(kNfcAlreadyCreated);
+    const auto statics = sent_statics(c);
+    const uint32_t size = statics.empty() ? 0 : std::min(c[2], statics.back().second);
+    if (size > kAppArea) return fail(kNfcInvalidArgumentValue);
+    if (nfc_open_) return fail(kNfcInvalidOperation);
+    fill_app(statics.empty() ? 0 : statics.back().first, size);
+    amiibo_.created = true, amiibo_.access_id = c[1];
+    amiibo_save();
+    reply(c, command);
+    return true;
+  }
+  case 0x0015: { // ReadApplicationArea(size)
+    if (!amiibo_mode || !mounted || !nfc_open_) return fail(kNfcInvalidOperation);
+    if (!amiibo_.created) return fail(kNfcNeedCreate);
+    uint32_t address = 0, capacity = 0;
+    static_buffer(kernel, thread, 0, address, capacity);
+    const uint32_t size = std::min({c[1], kAppArea, capacity});
+    if (size) kernel.memory().write(address, amiibo_.app.data(), size);
+    c[0] = header(command, 1, 2), c[1] = kOk, c[2] = static_descriptor(size, 0), c[3] = address;
+    return true;
+  }
+  case 0x0016: { // WriteApplicationArea(size, <tag's UID>, <data>): kept at the next Flush
+    if (!amiibo_mode || !mounted) return fail(kNfcInvalidOperation);
+    const auto statics = sent_statics(c);
+    const uint32_t size = statics.empty() ? 0 : std::min(c[1], statics.back().second);
+    if (!size) return fail(kNfcInvalidArgument);
+    if (size > kAppArea) return fail(kNfcInvalidArgumentValue);
+    if (!nfc_open_) return fail(kNfcInvalidOperation);
+    if (!amiibo_.created) return fail(kNfcNeedCreate);
+    fill_app(statics.back().first, size);
+    reply(c, command);
+    return true;
+  }
+  case 0x0017: { // GetNfpRegisterInfo: its owner's Mii, its nickname (UTF-16 big-endian), when it was registered
+    if (!amiibo_mode || !mounted) return fail(kNfcInvalidOperation);
+    uint8_t* out = answer(0xA8);
+    const std::vector<uint8_t> mii = owner_mii();
+    std::memcpy(out, mii.data(), std::min<size_t>(mii.size(), 0x60));
+    for (size_t i = 0; i < amiibo_.name.size(); ++i)
+      out[0x60 + i * 2] = uint8_t(amiibo_.name[i] >> 8), out[0x61 + i * 2] = uint8_t(amiibo_.name[i]);
+    put_today(out + 0x78);
+    return true;
+  }
+  case 0x0018: { // GetNfpCommonInfo
+    if (!amiibo_mode || !mounted) return fail(kNfcInvalidOperation);
+    uint8_t* out = answer(0x40);
+    put_today(out);
+    std::memcpy(out + 4, &amiibo_.app_writes, 2);
+    out[6] = d[0x54], out[7] = d[0x55], out[8] = d[0x56]; // character (as on the tag), variant
+    out[9] = d[0x5A];                                     // series
+    out[10] = d[0x59], out[11] = d[0x58];                 // model number (big-endian on the tag)
+    out[12] = d[0x57], out[13] = d[0x13];                 // type, version
+    out[14] = kAppArea;
+    return true;
+  }
+  case 0x0019: // InitializeCreateInfo: 0x3C bytes, zeros
+    if (!amiibo_mode) return fail(kNfcInvalidOperation);
+    answer(0x3C);
+    return true;
+  case 0x001B: { // GetIdentificationBlock: which amiibo it is
+    if (nfc_state_ != kNfcMounted && nfc_state_ != kNfcPartlyMounted) return fail(kNfcInvalidOperation);
+    uint8_t* out = answer(0x36);
+    out[0] = d[0x54], out[1] = d[0x55], out[2] = d[0x56], out[3] = d[0x5A];
+    out[4] = d[0x59], out[5] = d[0x58], out[6] = d[0x57];
+    return true;
+  }
+  default: return false;
   }
 }
 
