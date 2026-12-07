@@ -118,11 +118,12 @@ private:
     char path[256] = {};
     uint32_t config[32] = {};
     char plugin_path[256] = {}; // the plugin last loaded
-    // the functions handed to it (copied up to their NOP, 32 words at most) and their arguments
-    std::vector<uint32_t> exe_load, swap_save, swap_load;
-    uint32_t exe_load_pa = 0, exe_load_args[4] = {}, swap_args[4] = {};
+    // the functions handed to it are copied into rosalina's code (Kernel::rosalina_slot); set or not, their arguments
+    bool exe_load_set = false, swap_set = false;
+    uint32_t exe_load_args[4] = {}, swap_args[4] = {};
     char swap_file[256] = {};
   } plg_;
+  bool next_game_unpatched_ = false; // Luma's loader 0x100 (DisableNextGamePatch): no /luma/titles patch on the next game
   std::shared_ptr<Arbiter> plg_arbiter_;
   uint32_t plg_arbiter_handle_ = 0;
   void amiibo_found(Kernel& kernel);

@@ -317,6 +317,10 @@ public:
   uint32_t luma_version_ = 13u << 24 | 3u << 16 | 2u << 8; // SYSTEM_VERSION; the SD's boot.firm's when it says
   uint32_t luma_commit_ = 0;                                // its commit hash (GetSystemInfo 0x10000, 1)
   SystemModule* system_module(uint32_t pid);
+  // rosalina's three 32-word function slots its plugin loader copies a caller's functions into (Luma's swapFunc.s:
+  // saveSwapFunc 0, loadSwapFunc 1, loadExeFunc 2, each "bx lr" then 31 NOPs as built): their bytes in its code set's
+  // pages, nullptr without them
+  uint8_t* rosalina_slot(int which);
   // the kernel as code run by Luma's CustomBackdoor sees it (make_kernel_view): 0 until one asks
   uint32_t svc_table_ = 0;
   void make_kernel_view();

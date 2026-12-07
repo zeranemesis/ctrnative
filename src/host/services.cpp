@@ -278,6 +278,11 @@ bool Services::handle(Kernel& kernel, Thread& thread, const std::string& service
   }
   if (service == "nfc:u" || service == "nfc:m") return nfc(kernel, thread, c); // the amiibo reader
   if (service == "plg:ldr") return plgldr(kernel, c);                           // Luma3DS's plugin loader
+  if (service == "Loader" && c[0] == header(0x100, 0, 0)) { // Luma3DS's loader: DisableNextGamePatch
+    next_game_unpatched_ = true;
+    c[0] = header(0x100, 1, 0), c[1] = kOk;
+    return true;
+  }
   if (service == "srv:") {
     switch (command) {
     case 0x0001: reply(c, command); return true; // RegisterClient
@@ -814,17 +819,40 @@ bool Services::handle(Kernel& kernel, Thread& thread, const std::string& service
       std::printf("[host] the cartridge in the slot: %016llx v%u\n", static_cast<unsigned long long>(card.title), card.version);
       return card;
     }();
+    // an update installed on the SD card (CTRN_UPDATE, a .cia): its TMD's title and version, its contents' size
+    static const Cartridge update = [] {
+      Cartridge title;
+      const char* path = std::getenv("CTRN_UPDATE");
+      std::ifstream in(path ? path : "", std::ios::binary); // the ANSI code page, as getenv gives it
+      uint32_t sizes[6] = {}; // the CIA's header: its size, type and version, cert chain, ticket, TMD, meta
+      uint8_t tmd[0x240 + 0xC4] = {};
+      if (!in.read(reinterpret_cast<char*>(sizes), sizeof sizes)) return title;
+      auto align = [](uint64_t x) { return (x + 63) & ~uint64_t{63}; };
+      uint64_t content = 0;
+      in.read(reinterpret_cast<char*>(&content), 8);
+      in.seekg(align(sizes[0]) + align(sizes[2]) + align(sizes[3]));
+      if (!in.read(reinterpret_cast<char*>(tmd), sizeof tmd)) return title;
+      const uint32_t signature = uint32_t{tmd[0]} << 24 | tmd[1] << 16 | tmd[2] << 8 | tmd[3];
+      const uint32_t body = signature == 0x10003 ? 0x240 : signature == 0x10004 ? 0x140 : signature == 0x10005 ? 0x80 : 0;
+      if (!body) return title;
+      for (int i = 0; i < 8; ++i) title.title = title.title << 8 | tmd[body + 0x4C + i]; // big-endian, as the TMD keeps it
+      title.version = static_cast<uint16_t>(tmd[body + 0x9C] << 8 | tmd[body + 0x9D]);
+      title.size = content;
+      std::printf("[host] installed on the SD card: %016llx v%u\n", static_cast<unsigned long long>(title.title), title.version);
+      return title;
+    }();
     const uint32_t media = c[1] & 0xFF, count = c[2], ids = c[4], infos = c[6];
     std::vector<uint8_t> out(count * 0x18);
     uint32_t result = kOk;
     for (uint32_t i = 0; i < count && result == kOk; ++i) {
       uint64_t id = 0;
       kernel.memory().read(ids + i * 8, &id, 8);
-      if (media != 2 || !cartridge.title || id != cartridge.title) result = 0xD8A083FA; // AM's "not found"
+      const Cartridge& t = media == 2 ? cartridge : update;
+      if (media == 0 || !t.title || id != t.title) result = 0xD8A083FA; // AM's "not found"
       else {
-        std::memcpy(out.data() + i * 0x18, &cartridge.title, 8);    // AM_TitleEntry: titleID, size, version
-        std::memcpy(out.data() + i * 0x18 + 8, &cartridge.size, 8);
-        std::memcpy(out.data() + i * 0x18 + 16, &cartridge.version, 2);
+        std::memcpy(out.data() + i * 0x18, &t.title, 8);    // AM_TitleEntry: titleID, size, version
+        std::memcpy(out.data() + i * 0x18 + 8, &t.size, 8);
+        std::memcpy(out.data() + i * 0x18 + 16, &t.version, 2);
       }
     }
     if (result == kOk && count) kernel.memory().write(infos, out.data(), static_cast<uint32_t>(out.size()));
@@ -1230,7 +1258,7 @@ bool Services::ldr_ro(Kernel& kernel, uint32_t* c) {
 
 bool Services::answer_neutrally(const std::string& service, uint32_t* c) {
   static const bool strict = std::getenv("CTRN_STRICT") != nullptr;
-  static const char* const core[] = {"fs:", "FS", "gsp::", "dsp::", "APT:", "srv:", "hid:", "y2r:", "ldr:", "csnd:", "err:", "plg:"};
+  static const char* const core[] = {"fs:", "FS", "gsp::", "dsp::", "APT:", "srv:", "hid:", "y2r:", "ldr:", "csnd:", "err:", "plg:", "Loader"};
   if (strict) return false;
   for (const char* prefix : core)
     if (service.rfind(prefix, 0) == 0) return false;
@@ -2422,18 +2450,20 @@ bool Services::plgldr(Kernel& kernel, uint32_t* c) {
   }
   const char* user = std::getenv("CTRN_USER_DIR");
   const std::filesystem::path user_params = std::filesystem::path(user ? user : "user") / "sdmc" / "luma" / "plugins" / "user_param.bin";
-  // a function Luma copies from the caller's physical memory, word by word up to a NOP (0xE320F000), 32 words at most
-  auto copy_function = [&](uint32_t pa, std::vector<uint32_t>& to) {
-    to.clear();
-    const uint8_t* at = kernel.memory().physical(pa & ~(1u << 31), 32 * 4);
-    for (int i = 0; at && i < 32; ++i) {
-      uint32_t word;
-      std::memcpy(&word, at + i * 4, 4);
-      if (word == 0xE320F000) return true;
-      to.push_back(word);
+  // a function Luma copies from the caller's physical memory into one of rosalina's slots, word by word up to a NOP
+  // (0xE320F000), 32 words at most (more: refused, what was copied left there); "bx lr" alone when reset.
+  // shortcut: without rosalina's code set here (no Luma boot.firm on the SD) it is refused as too large
+  auto copy_function = [&](uint32_t pa, int slot) {
+    uint8_t* to = kernel.rosalina_slot(slot);
+    const uint8_t* from = kernel.memory().physical(pa & ~(1u << 31), 32 * 4);
+    for (int i = 0; to && from && i < 32; ++i) {
+      if (from[i * 4] == 0x00 && from[i * 4 + 1] == 0xF0 && from[i * 4 + 2] == 0x20 && from[i * 4 + 3] == 0xE3) return true;
+      std::memcpy(to + i * 4, from + i * 4, 4);
     }
-    to.clear();
     return false;
+  };
+  auto reset_function = [&](int slot) {
+    if (uint8_t* to = kernel.rosalina_slot(slot)) std::memcpy(to, "\x1E\xFF\x2F\xE1", 4); // bx lr
   };
   constexpr uint32_t kInvalidAddress = 0xD8E077F5, kTooLarge = 0xD8E077E9; // RM_LDR's RD_INVALID_ADDRESS, RD_TOO_LARGE
   switch (command) {
@@ -2460,10 +2490,8 @@ bool Services::plgldr(Kernel& kernel, uint32_t* c) {
       if (!file_out) file_out.open(user_params, std::ios::binary | std::ios::out);
       file_out.write(reinterpret_cast<char*>(file), sizeof file);
     }
-    if (plg_.strategy == 1) { // PLG_STRATEGY_MODE3: the application memory mode switched for the next game
-      std::printf("[host] plg:ldr: the mode 3 memory strategy is not native yet\n");
-      return false;
-    }
+    // PLG_STRATEGY_MODE3: loader's override makes the next game start in memory mode 3 (SYSMODE_DEV2, 80 MiB for the
+    // application); kept in plg_.strategy for when that game starts
     reply(c, command);
     return true;
   }
@@ -2478,15 +2506,16 @@ bool Services::plgldr(Kernel& kernel, uint32_t* c) {
     return true;
   case 11: reply(c, command); return true; // Rosalina's menu blocked or not: no menu here
   case 12: {
-    plg_.swap_save.clear(), plg_.swap_load.clear(), std::memset(plg_.swap_args, 0, sizeof plg_.swap_args);
+    reset_function(0), reset_function(1), std::memset(plg_.swap_args, 0, sizeof plg_.swap_args);
     c[0] = header(12, 1, 0);
     if (!c[1] || !c[2]) { c[1] = kInvalidAddress; return true; }
     kernel.memory().read(c[4], plg_.swap_args, sizeof plg_.swap_args);
-    if (!copy_function(c[1], plg_.swap_save) || !copy_function(c[2], plg_.swap_load)) {
-      plg_.swap_save.clear(), plg_.swap_load.clear();
+    if (!copy_function(c[1], 0) || !copy_function(c[2], 1)) {
+      reset_function(0), reset_function(1), std::memset(plg_.swap_args, 0, sizeof plg_.swap_args);
       c[1] = kTooLarge;
       return true;
     }
+    plg_.swap_set = true;
     char name[256] = {};
     kernel.memory().read(c[6], name, 255);
     if (name[0]) std::memcpy(plg_.swap_file, name, sizeof name);
@@ -2494,13 +2523,17 @@ bool Services::plgldr(Kernel& kernel, uint32_t* c) {
     return true;
   }
   case 13: {
-    plg_.exe_load.clear(), plg_.exe_load_pa = 0, std::memset(plg_.exe_load_args, 0, sizeof plg_.exe_load_args);
+    reset_function(2), std::memset(plg_.exe_load_args, 0, sizeof plg_.exe_load_args);
     c[0] = header(13, 1, 0);
     if (!c[1]) { c[1] = kInvalidAddress; return true; }
     kernel.memory().read(c[3], plg_.exe_load_args, sizeof plg_.exe_load_args);
-    if (!copy_function(c[1], plg_.exe_load)) { c[1] = kTooLarge; return true; }
-    plg_.exe_load_pa = c[1] & ~(1u << 31);
-    std::printf("[host] plg:ldr: the plugin's load function, %zu words\n", plg_.exe_load.size());
+    if (!copy_function(c[1], 2)) {
+      reset_function(2), std::memset(plg_.exe_load_args, 0, sizeof plg_.exe_load_args);
+      c[1] = kTooLarge;
+      return true;
+    }
+    plg_.exe_load_set = true;
+    std::printf("[host] plg:ldr: the plugin's load function copied into rosalina's loadExeFunc\n");
     c[1] = kOk;
     return true;
   }

@@ -522,6 +522,24 @@ Kernel::SystemModule* Kernel::system_module(uint32_t pid) {
   return rosalina_.get();
 }
 
+uint8_t* Kernel::rosalina_slot(int which) {
+  SystemModule* m = system_module(0x21);
+  if (!m || which < 0 || which > 2) return nullptr;
+  static uint32_t found = ~0u; // the offset of the first slot in .text, looked for once
+  uint8_t* text = memory_.physical(m->physical, m->span);
+  const uint32_t size = std::min(m->span, m->image.text_pages * 0x1000u);
+  if (found == ~0u) {
+    found = 0;
+    auto word = [&](uint32_t at) { uint32_t v; std::memcpy(&v, text + at, 4); return v; };
+    for (uint32_t at = 0; at + 3 * 128 <= size && !found; at += 4) {
+      bool slots = true;
+      for (uint32_t i = 0; i < 96 && slots; ++i) slots = word(at + i * 4) == (i % 32 ? 0xE320F000u : 0xE12FFF1Eu);
+      if (slots) found = at + 1; // + 1: 0 stays "none"
+    }
+  }
+  return found ? text + found - 1 + which * 128 : nullptr;
+}
+
 void Kernel::make_kernel_view() {
   if (svc_table_) return;
   for (const uint32_t at : {kKernelCode, kKernelProcess, kCoreContext}) {
@@ -2023,6 +2041,18 @@ void Kernel::svc(Thread& self, uint32_t number) {
     {
       char why[64];
       std::snprintf(why, sizeof why, "svc b3 (ControlProcess) op %u is not native yet", r[1]);
+      stop(why);
+      c.exit = EXIT_UNWIND;
+      return;
+    }
+  case 0x7C: // KernelSetState(type, a, b, c)
+    if (r[0] == 0x10080) { // Luma3DS's: Rosalina's thread redirection off or on; no Rosalina thread runs here
+      r[0] = kOk;
+      break;
+    }
+    {
+      char why[64];
+      std::snprintf(why, sizeof why, "svc 7c (KernelSetState) type %x is not native yet", r[0]);
       stop(why);
       c.exit = EXIT_UNWIND;
       return;
