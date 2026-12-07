@@ -111,6 +111,7 @@ private:
   bool nfc(Kernel& kernel, Thread& thread, uint32_t* command);
   // plg:ldr, Luma3DS's plugin loader (Rosalina's, version 1.0.3): what a launcher sets for the next plugin it loads
   bool plgldr(Kernel& kernel, uint32_t* command);
+  bool ps_aes(Kernel& kernel, uint32_t* command); // ps:ps EncryptDecryptAes
   struct PluginLoader {
     bool enabled = false, user_params = false;
     uint8_t no_flash = 0, strategy = 0, persistent = 0;

@@ -3,6 +3,7 @@
 #include "pc_mic.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -10,6 +11,7 @@
 #include <cstring>
 #include <ctime>
 #include <random>
+#include <map>
 #include <set>
 
 namespace host {
@@ -278,17 +280,9 @@ bool Services::handle(Kernel& kernel, Thread& thread, const std::string& service
   }
   if (service == "nfc:u" || service == "nfc:m") return nfc(kernel, thread, c); // the amiibo reader
   if (service == "plg:ldr") return plgldr(kernel, c);                           // Luma3DS's plugin loader
-  // ps:ps EncryptDecryptAes(size, size, IV, algorithm, key type, input, output): the console's AES engine and its
-  // keyslots. shortcut: no console keys here, the run stops saying which it needs (CTGP-7's plugin unpacks its code
-  // so), upgrade with the keys of the player's own console
-  if (service == "ps:ps" && c[0] == header(4, 8, 4)) {
-    char why[160];
-    std::snprintf(why, sizeof why, "ps:ps EncryptDecryptAes (algorithm %u, key type %u, %u bytes) needs the console's "
-                  "AES keys: not native yet", c[7], c[8], c[1]);
-    kernel.stop(why);
-    c[0] = header(4, 1, 4), c[1] = 0xD9001830;
-    return true;
-  }
+  // ps:ps EncryptDecryptAes(size, size, IV, algorithm, key type, input, output): the console's AES engine, with the
+  // keys of the player's own console (aes_keys.txt); CTGP-7's plugin unpacks its code so
+  if (service == "ps:ps" && c[0] == header(4, 8, 4)) return ps_aes(kernel, c);
   if (service == "Loader" && c[0] == header(0x100, 0, 0)) { // Luma3DS's loader: DisableNextGamePatch
     next_game_unpatched_ = true;
     c[0] = header(0x100, 1, 0), c[1] = kOk;
@@ -2652,6 +2646,196 @@ void Services::load_plugin(Kernel& kernel) {
   // Luma's hook at the game's entry: r0 the saved instructions' address in its own stub, nothing the plugin reads
   kernel.run_first(0x07000100, 0);
   std::printf("[host] plugin %s loaded (checksum %08x): its entry runs before the game's\n", path.string().c_str(), sum);
+}
+
+namespace {
+
+// AES-128, the console's AES engine's cipher (FIPS-197), for ps:ps
+struct Aes {
+  uint8_t round[176];
+  static const uint8_t* sbox(bool inverse) {
+    static uint8_t s[256], inv[256];
+    static const bool made = [] {
+      auto rotl = [](uint8_t x, int n) { return static_cast<uint8_t>(x << n | x >> (8 - n)); };
+      uint8_t p = 1, q = 1;
+      do { // p runs through the field's elements, q through their inverses
+        p = static_cast<uint8_t>(p ^ (p << 1) ^ (p & 0x80 ? 0x1B : 0));
+        q ^= static_cast<uint8_t>(q << 1), q ^= static_cast<uint8_t>(q << 2), q ^= static_cast<uint8_t>(q << 4);
+        if (q & 0x80) q ^= 0x09;
+        s[p] = static_cast<uint8_t>(q ^ rotl(q, 1) ^ rotl(q, 2) ^ rotl(q, 3) ^ rotl(q, 4) ^ 0x63);
+      } while (p != 1);
+      s[0] = 0x63;
+      for (int i = 0; i < 256; ++i) inv[s[i]] = static_cast<uint8_t>(i);
+      return true;
+    }();
+    (void)made;
+    return inverse ? inv : s;
+  }
+  static uint8_t mul(uint8_t a, uint8_t b) {
+    uint8_t p = 0;
+    for (; b; b >>= 1, a = static_cast<uint8_t>(a << 1 ^ (a & 0x80 ? 0x1B : 0)))
+      if (b & 1) p ^= a;
+    return p;
+  }
+  explicit Aes(const uint8_t key[16]) {
+    const uint8_t* s = sbox(false);
+    std::memcpy(round, key, 16);
+    uint8_t rcon = 1;
+    for (int i = 16; i < 176; i += 4) {
+      uint8_t t[4] = {round[i - 4], round[i - 3], round[i - 2], round[i - 1]};
+      if (i % 16 == 0) {
+        const uint8_t first = t[0];
+        t[0] = static_cast<uint8_t>(s[t[1]] ^ rcon), t[1] = s[t[2]], t[2] = s[t[3]], t[3] = s[first];
+        rcon = mul(rcon, 2);
+      }
+      for (int j = 0; j < 4; ++j) round[i + j] = round[i - 16 + j] ^ t[j];
+    }
+  }
+  void encrypt(uint8_t b[16]) const {
+    const uint8_t* s = sbox(false);
+    for (int i = 0; i < 16; ++i) b[i] ^= round[i];
+    for (int r = 1; r <= 10; ++r) {
+      uint8_t t[16];
+      for (int i = 0; i < 16; ++i) t[i] = s[b[(i + 4 * (i % 4)) % 16]]; // SubBytes, ShiftRows
+      for (int c = 0; c < 4 && r < 10; ++c) { // MixColumns
+        uint8_t* col = t + 4 * c;
+        const uint8_t a0 = col[0], a1 = col[1], a2 = col[2], a3 = col[3];
+        col[0] = mul(a0, 2) ^ mul(a1, 3) ^ a2 ^ a3, col[1] = a0 ^ mul(a1, 2) ^ mul(a2, 3) ^ a3;
+        col[2] = a0 ^ a1 ^ mul(a2, 2) ^ mul(a3, 3), col[3] = mul(a0, 3) ^ a1 ^ a2 ^ mul(a3, 2);
+      }
+      for (int i = 0; i < 16; ++i) b[i] = t[i] ^ round[16 * r + i];
+    }
+  }
+  void decrypt(uint8_t b[16]) const {
+    const uint8_t* inv = sbox(true);
+    for (int i = 0; i < 16; ++i) b[i] ^= round[160 + i];
+    for (int r = 9; r >= 0; --r) {
+      uint8_t t[16];
+      for (int i = 0; i < 16; ++i) t[(i + 4 * (i % 4)) % 16] = inv[b[i]]; // InvShiftRows, InvSubBytes
+      for (int i = 0; i < 16; ++i) t[i] ^= round[16 * r + i];
+      for (int c = 0; c < 4 && r > 0; ++c) { // InvMixColumns
+        uint8_t* col = t + 4 * c;
+        const uint8_t a0 = col[0], a1 = col[1], a2 = col[2], a3 = col[3];
+        col[0] = mul(a0, 14) ^ mul(a1, 11) ^ mul(a2, 13) ^ mul(a3, 9);
+        col[1] = mul(a0, 9) ^ mul(a1, 14) ^ mul(a2, 11) ^ mul(a3, 13);
+        col[2] = mul(a0, 13) ^ mul(a1, 9) ^ mul(a2, 14) ^ mul(a3, 11);
+        col[3] = mul(a0, 11) ^ mul(a1, 13) ^ mul(a2, 9) ^ mul(a3, 14);
+      }
+      std::memcpy(b, t, 16);
+    }
+  }
+};
+
+// FIPS-197's example (appendix C.1), once: a cipher that does not give it is not used
+bool aes_checked() {
+  static const bool ok = [] {
+    uint8_t key[16], block[16];
+    for (int i = 0; i < 16; ++i) key[i] = static_cast<uint8_t>(i), block[i] = static_cast<uint8_t>(i * 0x11);
+    const uint8_t expected[16] = {0x69, 0xc4, 0xe0, 0xd8, 0x6a, 0x7b, 0x04, 0x30, 0xd8, 0xcd, 0xb7, 0x80, 0x70, 0xb4, 0xc5, 0x5a};
+    const Aes aes(key);
+    aes.encrypt(block);
+    if (std::memcmp(block, expected, 16) != 0) return false;
+    aes.decrypt(block);
+    for (int i = 0; i < 16; ++i)
+      if (block[i] != i * 0x11) return false;
+    return true;
+  }();
+  return ok;
+}
+
+// a keyslot's normal key from the player's console's keys (aes_keys.txt as Azahar keeps it: slot0xNNKeyN, else
+// KeyX and KeyY through the console's key scrambler); false without it
+bool console_key(uint32_t slot, uint8_t key[16]) {
+  static std::map<std::string, std::array<uint8_t, 16>> keys = [] {
+    std::map<std::string, std::array<uint8_t, 16>> read;
+    std::filesystem::path path;
+    if (const char* given = std::getenv("CTRN_AES_KEYS")) path = given;
+    else if (const char* appdata = std::getenv("APPDATA")) path = std::filesystem::path(appdata) / "Azahar" / "sysdata" / "aes_keys.txt";
+    std::ifstream in(path);
+    for (std::string line; std::getline(in, line);) {
+      const size_t equal = line.find('=');
+      if (equal == std::string::npos || line.size() < equal + 33) continue;
+      std::array<uint8_t, 16> value;
+      bool hex = true;
+      for (int i = 0; i < 16 && hex; ++i) {
+        unsigned byte;
+        hex = std::sscanf(line.c_str() + equal + 1 + 2 * i, "%2x", &byte) == 1, value[i] = static_cast<uint8_t>(byte);
+      }
+      std::string name = line.substr(0, equal);
+      for (char& ch : name) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+      if (hex) read[name] = value;
+    }
+    std::printf("[host] the console's AES keys: %zu from %s\n", read.size(), path.string().c_str());
+    return read;
+  }();
+  char name[24];
+  std::snprintf(name, sizeof name, "slot0x%02xkeyn", slot);
+  if (auto found = keys.find(name); found != keys.end()) return std::memcpy(key, found->second.data(), 16), true;
+  std::snprintf(name, sizeof name, "slot0x%02xkeyx", slot);
+  const auto x = keys.find(name);
+  std::snprintf(name, sizeof name, "slot0x%02xkeyy", slot);
+  const auto y = keys.find(name);
+  if (x == keys.end() || y == keys.end()) return false;
+  // the scrambler: ((KeyX <<< 2) ^ KeyY) + C <<< 87, 128-bit big-endian numbers
+  using U = unsigned __int128;
+  auto number = [](const uint8_t* b) { U v = 0; for (int i = 0; i < 16; ++i) v = v << 8 | b[i]; return v; };
+  auto rotl = [](U v, int n) { return v << n | v >> (128 - n); };
+  const uint8_t constant[16] = {0x1F, 0xF9, 0xE9, 0xAA, 0xC5, 0xFE, 0x04, 0x08, 0x02, 0x45, 0x91, 0xDC, 0x5D, 0x52, 0x76, 0x8A};
+  U normal = rotl((rotl(number(x->second.data()), 2) ^ number(y->second.data())) + number(constant), 87);
+  for (int i = 15; i >= 0; --i) key[i] = static_cast<uint8_t>(normal), normal >>= 8;
+  return true;
+}
+
+} // namespace
+
+bool Services::ps_aes(Kernel& kernel, uint32_t* c) {
+  const uint32_t size = c[1], algorithm = c[7], type = c[8], from = c[10], to = c[12];
+  // the key types' keyslots (3dbrew, PS:EncryptDecryptAes)
+  static const uint8_t slots[10] = {0x0D, 0x2D, 0x31, 0x38, 0x32, 0x39, 0x2E, 0, 0x36, 0x39};
+  uint8_t key[16];
+  const char* missing = !aes_checked() ? "the cipher fails its own check"
+                        : type > 9 || !slots[type] ? "an unknown key type"
+                        : algorithm > 3 ? "CCM (algorithms 4 and 5) is not native yet"
+                        : !console_key(slots[type], key) ? "the console's key for it is not in aes_keys.txt (CTRN_AES_KEYS, else Azahar's)"
+                        : nullptr;
+  if (missing) {
+    char why[200];
+    std::snprintf(why, sizeof why, "ps:ps EncryptDecryptAes (algorithm %u, key type %u): %s", algorithm, type, missing);
+    kernel.stop(why);
+    c[0] = header(4, 1, 0), c[1] = 0xD9001830;
+    return true;
+  }
+  const Aes aes(key);
+  uint8_t iv[16];
+  std::memcpy(iv, c + 3, 16);
+  std::vector<uint8_t> data(size & ~15u);
+  kernel.memory().read(from, data.data(), static_cast<uint32_t>(data.size()));
+  for (size_t at = 0; at < data.size(); at += 16) {
+    uint8_t* block = data.data() + at;
+    if (algorithm == 0) { // CBC encrypt
+      for (int i = 0; i < 16; ++i) block[i] ^= iv[i];
+      aes.encrypt(block);
+      std::memcpy(iv, block, 16);
+    } else if (algorithm == 1) { // CBC decrypt
+      uint8_t cipher[16];
+      std::memcpy(cipher, block, 16);
+      aes.decrypt(block);
+      for (int i = 0; i < 16; ++i) block[i] ^= iv[i];
+      std::memcpy(iv, cipher, 16);
+    } else { // CTR, its counter big-endian
+      uint8_t stream[16];
+      std::memcpy(stream, iv, 16);
+      aes.encrypt(stream);
+      for (int i = 0; i < 16; ++i) block[i] ^= stream[i];
+      for (int i = 15; i >= 0 && ++iv[i] == 0; --i) {}
+    }
+  }
+  kernel.memory().write(to, data.data(), static_cast<uint32_t>(data.size()));
+  // the IV or counter where the operation left it, then the two buffers back
+  c[0] = header(4, 5, 4), c[1] = kOk;
+  std::memcpy(c + 2, iv, 16);
+  c[6] = (size << 4) | 0xA, c[7] = from, c[8] = (size << 4) | 0xC, c[9] = to;
+  return true;
 }
 
 bool Services::plgldr(Kernel& kernel, uint32_t* c) {
