@@ -706,6 +706,7 @@ int main(int argc, char** argv) {
       setpriority(PRIO_PROCESS, 0, -10);
 #endif
       auto next_at = std::chrono::steady_clock::now();
+      std::chrono::steady_clock::time_point shown_last{}; // when an image of the queue was last handed over
       while (!engine_pacer_stop.load(std::memory_order_relaxed)) {
         bool display_paced = false;
         // Android: the next picture at CTRN_PRESENT_OFFSET_US (3000 by default) after one of the display's own
@@ -761,10 +762,22 @@ int main(int argc, char** argv) {
           });
           lk.unlock();
           if (came) continue;
+#if defined(__ANDROID__)
+          // No image for this refresh: the last one handed over again. With a picture every other refresh only (a
+          // step's images but one given up), Android held each hand-over 11 to 13 ms, the renderer kept meanwhile:
+          // the game's requests waited behind it, its next step was late again and the images stayed given up
+          // (Mario Kart 7 on the AYN Thor: 60 images a second for 3 to 14 s after its start, or a whole race, with
+          // one in ten shown 25 to 33 ms; 244 hand-overs held in 30 s). Not through a loading (none for 0.1 s).
+          // CTRN_NO_PRESENT_AGAIN=1: not done.
+          static const bool again = std::getenv("CTRN_NO_PRESENT_AGAIN") == nullptr;
+          if (again && engine_interp.exact() && std::chrono::steady_clock::now() - shown_last < std::chrono::milliseconds(100))
+            pn_window_present_again(window);
+#endif
           next_at += std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(1.0 / std::max(1.0, engine_interp.pace_hz())));
           std::this_thread::sleep_until(next_at);
           continue;
         }
+        shown_last = std::chrono::steady_clock::now();
         {
           static double least_wait = 1e9;
           static int waits = 0;
