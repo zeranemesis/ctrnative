@@ -140,6 +140,10 @@ static void rw_matrix(Context *ctx, uint32_t pc, uint32_t native) {
     if (g_rw_draw) {
         const uint32_t from = ctx->r[1];
         const uint32_t key = from + 0x20000u >= ctx->r[13] && from <= ctx->r[13] + 0x20000u ? rw_stack_name(ctx->r[14]) : 0u;
+        if (key && native == 22u) { /* no keyed 4x4 native (77 writes a 3x4): the game's own copy, not placed */
+            CALL(RECOMP_ORIGINAL(0x00182064));
+            return;
+        }
         ctx->r[3] = key;
         ctx->r[12] = key ? 77u : native;
         SVC(pc, 0xF0u);
