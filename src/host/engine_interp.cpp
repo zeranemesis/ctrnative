@@ -523,6 +523,8 @@ uint32_t EngineInterp::plan_tick(bool single) {
   for (; at <= 1.0 + 1e-3 && tick_alphas_.size() < 12; at += refresh) tick_alphas_.push_back(static_cast<float>(std::min(at, 1.0)));
   display_phase_ = at - 1.0;
   if (single_steps_ == 0) ++calm_steps_;
+  if (!gave_up_now_) slow_steps_ = 0; // the step before kept all its images
+  gave_up_now_ = false;
   if (single_steps_ > 0) {
     if (--single_steps_ == 0) {
       // back up by one level whatever the step's work was (it counts the wait for the queue too: 7 ms a step on the
@@ -896,6 +898,15 @@ uint64_t EngineInterp::subframe_pace(bool& skip_to_last, bool by_first_refresh) 
   if (past_first || past_refresh || too_many || elapsed_s + reserve_s >= tick_period_s_) {
     skip_to_last = true;
     ++subframes_skipped_;
+    // images too long for all of the step's, three steps in a row: the next steps planned with as many as fit, the
+    // latest of them (as the cap of the late steps), for a second. Without, every step gave up all the ones between:
+    // Mario Golf World Tour, 8.2 ms an image on the course, showed 2 of its 5 (70 images a second at 144), where 4 fit
+    if (too_many && exact_ && !past_first && !past_refresh && ema_sub_s_ > 0.0 && !gave_up_now_ && ++slow_steps_ >= 3) {
+      const uint32_t fits = std::max(1u, static_cast<uint32_t>(tick_period_s_ / ema_sub_s_));
+      if (fits >= 2 && fits < cur_count_ && (single_steps_ == 0 || fits < image_cap_))
+        image_cap_ = fits, single_steps_ = std::max(1u, static_cast<uint32_t>(native_tick_hz_ + 0.5)), calm_steps_ = 0;
+    }
+    gave_up_now_ = true;
     // CTRN_ENGINE_SKIP_LOG=1: each image given up, where in the step and why
     static const bool log = std::getenv("CTRN_ENGINE_SKIP_LOG") != nullptr;
     if (log) std::fprintf(stderr, "[engine-skip] after image %u: %.1f ms into the step, this image %.1f ms, usual %.1f, kept back %.1f; %u images, the rest would end at %.1f, to be done by %.1f%c",

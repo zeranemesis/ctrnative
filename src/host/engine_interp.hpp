@@ -287,6 +287,8 @@ private:
   // how many images those steps keep: 2 first (measured in Mario Kart 7's start of race, three images overran
   // the step by under a millisecond and two fit), 1 if a step is late again while at 2
   uint32_t image_cap_ = 2;
+  uint32_t slow_steps_ = 0;  // steps in a row whose images between were given up, too long (subframe_pace)
+  bool gave_up_now_ = false; // this step's were
   // One late step alone is a hiccup (a texture loaded) and changes nothing; a second within a second lowers the
   // cap. The cap is raised again only when the step's measured work (update to last image shown, without the wait
   // for the display) says one more image fits: trying blindly cost a 33 ms step every half second.
