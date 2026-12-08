@@ -71,6 +71,10 @@ public:
   // panel blocks the game writes once a step (Mario Party The Top 100's ropes), and the matrices the game copies into
   // its list itself (a one-bone palette, its size a 3x4's); the ones the natives write are theirs to place
   void drawn_by_game_but_matrices() { drawn_by_game_palettes(), but_matrices_ = true; }
+  // the places the natives wrote matrices at, kept for the whole step (native 51, 10): each image's list lies apart and
+  // runs after all the step's draws (Pokemon Rumble World); forgotten at each image's start, the list pass blended a
+  // second time what the natives had placed and each image showed the one before
+  void set_placed_by_step(bool on) { placed_by_step_ = on; }
   // The images of a step the game draws and runs at once, at its draw (natives 51, 8 and 9): on the console, that
   // step's list runs at the next step's end and its picture is shown at the end of the one after, a step later than
   // these images reach the queue. The queue holds each of them that long (main.cpp's engine pacer), as the console.
@@ -347,6 +351,7 @@ private:
   bool but_matrices_ = false;  // with palettes_only_: the list pass blends all but the matrices the natives placed
   std::atomic<bool> hold_step_{false}; // set_hold_step (read by the pacer's thread)
   std::unordered_set<uint32_t> placed_at_; // but_matrices_: where in the list (physical) the natives put this image's matrices
+  bool placed_by_step_ = false;            // set_placed_by_step: placed_at_ holds the whole step's
   bool pure_replay_ = false;
   bool calc_raw_ = false;
   bool camera_at_send_ = false;

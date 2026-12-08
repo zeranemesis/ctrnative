@@ -285,6 +285,7 @@ uint32_t EngineInterp::tick_start(bool cmdlist_mode) {
   step_from_ns_.store(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count(), std::memory_order_relaxed);
   step_busy_.store(true, std::memory_order_relaxed);
   if (cmdlist_mode) cmdlist_mode_ = true;
+  placed_at_.clear();
   if (reset_requested_.exchange(false, std::memory_order_relaxed)) {
     prev_mtx34_.clear();
     curr_mtx34_.clear();
@@ -584,7 +585,7 @@ void EngineInterp::calc_replay(uint32_t cursor_addr) {
 
 void EngineInterp::subframe_begin(uint32_t sub, uint32_t count) {
   mark(3);
-  placed_at_.clear();
+  if (!placed_by_step_) placed_at_.clear();
   drawn_ = false;
   image_tick_ = tick_time_;
   sub_start_ = Clock::now();
