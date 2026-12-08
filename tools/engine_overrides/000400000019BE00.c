@@ -29,6 +29,8 @@ static int ctrn_bottom_every(void) {
  * indexes the game has just turned) handed to f_001159E4, then to the host's queue. The step's last image is the
  * game's own list; the game's show of it at the next step is the same buffers again. nngx's state 0x00485980
  * (+0x11 running, +0x12, +0x18, +0xA0 the list run).
+ * That replay is now the way only where the redraw below is not taken (MPSR_REJOUE=1, a list not empty at the draw, a
+ * list still running). Before (bench-ref/avant-manques/000400000019BE00.c.avant-redessin): the replay only.
  */
 
 enum {
@@ -85,9 +87,147 @@ static int mpsr_show(Context *ctx, uint32_t display, uint32_t left, uint32_t rig
     return ok;
 }
 
+/* ---- The redraw (Super Mario 3D Land's way): the game's own draw at every image ----
+ * The step's scene is written by one call, gfx->vt[8](gfx, 0) (from 0x00104FE8, called at 0x00104214 after the step's updates;
+ * Mario Party: The Top 100's way, the same engine): it fills the list the step writes into (gfx+0xF0 + [gfx+0xF8]*4, its nngx list at +4),
+ * empty before it, whole after it (the scene, its transfers); nothing after it in the step adds to it. Here that call
+ * is made once per image added, the list run, waited for, the picture its transfers made shown (native 54, 7), its
+ * header put back empty; then the game's own draw, its list run and shown at once the same way, and the frame's end
+ * does not run it again (0x00115898 at lr 0x00108DFC: run twice, the game would take two steps a step). The matrices
+ * the draw sends through nw::gfx's 0x00208FC8 (3x4) and 0x00209004 (4x4) are placed by the host at the image's time;
+ * what the game writes once a step into the list (bone palettes, the ropes' vertex arrays, vectors, panels) is
+ * blended by the host's list pass (native 51, 9).
+ * shortcut: the step's picture comes a step (33 ms) sooner than on the console (whose frame's end shows the picture
+ * of the list run the step before), the images added before it going towards it; to keep the console's delay, the
+ * images would have to be held a step. MPSR_REJOUE=1: the replay below only. */
+enum { MPSR_GFX_PTR = 0x00462468u, MPSR_DRAW_RET = 0x00104218u, MPSR_HEADER = 0x60u, MPSR_CALLS = 1024 };
+static uint32_t g_mpsr_draw = 0u;  /* the scene is being written: the matrices sent are the host's to place */
+static uint32_t g_mpsr_gen = 0u;   /* the draw's number: the ranks below start again at each */
+static uint32_t g_mpsr_fresh = 0u; /* the list the step's last draw wrote, already run and shown: the frame's end's run skipped */
+static uint32_t g_mpsr_ok = 0u;
+static uint32_t g_mpsr_call_lr[MPSR_CALLS], g_mpsr_call_gen[MPSR_CALLS], g_mpsr_call_n[MPSR_CALLS];
+/* A matrix copied on the stack has no address of its own: named by the call that sends it and its rank among that
+ * call's in this draw. shortcut: an object appearing or leaving shifts the ranks of its call site for that step. */
+static uint32_t mpsr_stack_name(uint32_t lr) {
+    uint32_t h = lr * 2654435761u >> 22;
+    for (uint32_t probe = 0; probe < 32u; ++probe, h = (h + 1u) & (MPSR_CALLS - 1u)) {
+        if (g_mpsr_call_gen[h] != g_mpsr_gen) g_mpsr_call_gen[h] = g_mpsr_gen, g_mpsr_call_lr[h] = lr, g_mpsr_call_n[h] = 0u;
+        else if (g_mpsr_call_lr[h] != lr) continue;
+        const uint32_t name = (lr * 0x9E3779B1u) ^ (++g_mpsr_call_n[h] * 0x85EBCA77u);
+        return name ? name : 1u;
+    }
+    return 0u;
+}
+
+RECOMP_OVERRIDE(0x0027C67C) {
+    if (g_mpsr_draw) {
+        const uint32_t from = ctx->r[1];
+        const uint32_t key = from + 0x20000u >= ctx->r[13] && from <= ctx->r[13] + 0x20000u ? mpsr_stack_name(ctx->r[14]) : 0u;
+        ctx->r[3] = key;
+        ctx->r[12] = key ? 77u : 21u;
+        SVC(0x0027C67Cu, 0xF0u);
+        if (ctx->r[12] != 0) RETURN_TO(ctx->r[14]);
+    }
+    CALL(RECOMP_ORIGINAL(0x0027C67C));
+}
+
+RECOMP_OVERRIDE(0x0027C6B8) {
+    if (g_mpsr_draw) {
+        ctx->r[12] = 22u;
+        SVC(0x0027C6B8u, 0xF0u);
+        if (ctx->r[12] != 0) RETURN_TO(ctx->r[14]);
+    }
+    CALL(RECOMP_ORIGINAL(0x0027C6B8));
+}
+
+/* a list run as the game's nngxRunCmdlist does, waited for, the picture its transfers made given to the host's queue */
+static void mpsr_image(Context *ctx, uint32_t cl) {
+    g_mpsr_ok = 0u;
+    mem_write8(ctx, MPSR_G_NNGX + 0x11u, 0u);
+    mem_write8(ctx, MPSR_G_NNGX + 0x12u, 0u);
+    g_mpsr_reenter = 1u;
+    ctx->r[0] = cl;
+    int ok = mpsr_call_arm(ctx, MPSR_RUN);
+    if (ok) ok = mpsr_call_arm(ctx, MPSR_WAIT);
+    g_mpsr_reenter = 0u;
+    ctx->r[12] = 53u; /* subframe_end */
+    SVC(0x00104FE8u, 0xF0u);
+    if (!ok) return;
+    ctx->r[0] = 7u; /* the top screen's picture this list's transfer made */
+    ctx->r[12] = 54u;
+    SVC(0x00104FE8u, 0xF0u);
+    g_mpsr_ok = 1u;
+}
+
+/* 0x00104FE8: the scene's draw, gfx->vt[8](gfx, 0) */
+RECOMP_OVERRIDE(0x00104FE8) {
+    const uint32_t saved_lr = ctx->r[14], gfx = mem_read32(ctx, MPSR_GFX_PTR);
+    g_mpsr_fresh = 0u;
+    const uint32_t cl = gfx ? mem_read32(ctx, gfx + 0xF0u + mem_read32(ctx, gfx + 0xF8u) * 4u) + 4u : 0u;
+    const uint32_t draw = gfx ? mem_read32(ctx, mem_read32(ctx, gfx) + 8u) : 0u; /* gfx->vt[8], as the game calls it */
+    if (saved_lr != MPSR_DRAW_RET || !draw || cl == 4u ||
+        mem_read32(ctx, cl + 0xCu) || mem_read32(ctx, cl + 0x20u) || mem_read32(ctx, cl + 0x2Cu) != 0x300u ||
+        mem_read8(ctx, MPSR_G_NNGX + 0x11u) || getenv("MPSR_REJOUE")) {
+        CALL(RECOMP_ORIGINAL(0x00104FE8));
+        return;
+    }
+    ctx->r[12] = 50u; /* engine mode on? (marks it used by the game) */
+    SVC(0x00104FE8u, 0xF0u);
+    const uint32_t enabled = ctx->r[12] ? ctx->r[0] : 0u;
+    ctx->r[14] = saved_lr;
+    if (!enabled) {
+        CALL(RECOMP_ORIGINAL(0x00104FE8));
+        return;
+    }
+    ctx->r[0] = 9u; /* the game draws every image; the host blends all its lists hold but the matrices (ropes' vertices, panels) */
+    ctx->r[12] = 51u;
+    SVC(0x00104FE8u, 0xF0u);
+    const uint32_t sub_count = ctx->r[0] ? ctx->r[0] : 1u;
+    uint32_t keep_r[16], keep_vfp[32];
+    const uint8_t keep_n = ctx->n, keep_z = ctx->z, keep_c = ctx->c, keep_v = ctx->v;
+    for (uint32_t i = 0; i < 16u; ++i) keep_r[i] = ctx->r[i];
+    for (uint32_t i = 0; i < 32u; ++i) keep_vfp[i] = ctx->vfp[i];
+    uint32_t header[MPSR_HEADER / 4u];
+    for (uint32_t w = 0; w < MPSR_HEADER / 4u; ++w) header[w] = mem_read32(ctx, cl + w * 4u);
+    const uint8_t saved_18 = mem_read8(ctx, MPSR_G_NNGX + 0x18u);
+
+    for (uint32_t sub = 0;; ++sub) {
+        const uint32_t last = sub + 1u >= sub_count;
+        ctx->r[0] = sub;
+        ctx->r[1] = sub_count;
+        ctx->r[12] = 52u;
+        SVC(0x00104FE8u, 0xF0u);
+        for (uint32_t i = 0; i < 16u; ++i) ctx->r[i] = keep_r[i];
+        for (uint32_t i = 0; i < 32u; ++i) ctx->vfp[i] = keep_vfp[i];
+        ctx->n = keep_n, ctx->z = keep_z, ctx->c = keep_c, ctx->v = keep_v;
+        ctx->r[0] = gfx, ctx->r[1] = 0u;
+        g_mpsr_draw = 1u, ++g_mpsr_gen;
+        int ok = mpsr_call_arm(ctx, draw);
+        g_mpsr_draw = 0u;
+        if (ok) mpsr_image(ctx, cl), ok = (int)g_mpsr_ok;
+        if (!ok) return;
+        if (last) break;
+        /* the list empty again for the next image, as it was before the draw */
+        for (uint32_t w = 0; w < MPSR_HEADER / 4u; ++w) mem_write32(ctx, cl + w * 4u, header[w]);
+        mem_write8(ctx, MPSR_G_NNGX + 0x18u, saved_18);
+        mem_write8(ctx, MPSR_G_NNGX + 0x11u, 0u);
+        mem_write8(ctx, MPSR_G_NNGX + 0x12u, 0u);
+        ctx->r[12] = 63u; /* straight to the last image when late */
+        SVC(0x00104FE8u, 0xF0u);
+        if (ctx->r[2] && sub + 2u < sub_count) sub = sub_count - 2u;
+    }
+    g_mpsr_fresh = cl;
+    for (uint32_t i = 4; i < 14u; ++i) ctx->r[i] = keep_r[i];
+    RETURN_TO(saved_lr);
+}
+
 /* nngxRunCmdlist(r0 = list) */
 RECOMP_OVERRIDE(0x00115898) {
     const uint32_t saved_lr = ctx->r[14], cur_cl = ctx->r[0], gfx = ctx->r[4];
+    if (!g_mpsr_reenter && g_mpsr_fresh && saved_lr == MPSR_RET && cur_cl == g_mpsr_fresh) {
+        g_mpsr_fresh = 0u; /* the step's last image: already run and shown after its draw */
+        RETURN_TO(saved_lr);
+    }
     if (g_mpsr_reenter || saved_lr != MPSR_RET) {
         CALL(RECOMP_ORIGINAL(0x00115898));
         return;

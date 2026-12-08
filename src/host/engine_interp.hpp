@@ -64,9 +64,13 @@ public:
   void set_exact(bool on) { exact_ = on; }
   // a step whose images the game draws itself: the lists are not paired by rank any more (left on by a replayed step
   // before it, the pairing placed the matrices of the images drawn a second time, one step late)
-  void drawn_by_game() { cmdlist_mode_ = false, palettes_only_ = false; }
+  void drawn_by_game() { cmdlist_mode_ = false, palettes_only_ = false, but_matrices_ = false; }
   // the game draws each image and the lists run go through the list pass for their bone palettes only (native 51, 8)
-  void drawn_by_game_palettes() { cmdlist_mode_ = true, palettes_only_ = true, pure_replay_ = false; }
+  void drawn_by_game_palettes() { cmdlist_mode_ = true, palettes_only_ = true, but_matrices_ = false, pure_replay_ = false; }
+  // the same, the list pass blending all but the 3x4 and 4x4 matrices (native 51, 9): the vertex arrays, vectors and
+  // panel blocks the game writes once a step (Mario Party The Top 100's ropes), and the matrices the game copies into
+  // its list itself (a one-bone palette, its size a 3x4's); the ones the natives write are theirs to place
+  void drawn_by_game_but_matrices() { drawn_by_game_palettes(), but_matrices_ = true; }
   bool exact() const { return exact_; }
   // How often the queued images are to be shown: the display's rate when they are one per refresh (exact),
   // else the count of images per step times the game's rate.
@@ -335,6 +339,8 @@ private:
   uint32_t plan_tick(bool single);
   bool cmdlist_mode_ = false;
   bool palettes_only_ = false; // the list pass blends the bone palettes only, the rest placed by the game's draw
+  bool but_matrices_ = false;  // with palettes_only_: the list pass blends all but the matrices the natives placed
+  std::unordered_set<uint32_t> placed_at_; // but_matrices_: where in the list (physical) the natives put this image's matrices
   bool pure_replay_ = false;
   bool calc_raw_ = false;
   bool camera_at_send_ = false;

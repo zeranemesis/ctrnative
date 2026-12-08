@@ -584,6 +584,7 @@ void EngineInterp::calc_replay(uint32_t cursor_addr) {
 
 void EngineInterp::subframe_begin(uint32_t sub, uint32_t count) {
   mark(3);
+  placed_at_.clear();
   drawn_ = false;
   image_tick_ = tick_time_;
   sub_start_ = Clock::now();
@@ -1289,6 +1290,7 @@ static void write_pica_mtx44_cmd(Memory& m, uint32_t dst, uint32_t header, const
 
 bool EngineInterp::write_mtx34_cmd(uint32_t dst, uint32_t src, uint32_t header, uint32_t sp, uint32_t lr, uint32_t key) {
   if (!active()) return false;
+  if (but_matrices_) placed_at_.insert(memory_.to_physical(dst));
   float cur[3][4];
   memory_.read(src, cur, sizeof cur);
   const bool heap = key || is_heap_addr(src, sp);
@@ -1363,6 +1365,7 @@ bool EngineInterp::write_mtx34_data(uint32_t dst, uint32_t src, uint32_t sp, uin
 
 bool EngineInterp::write_mtx44_cmd(uint32_t dst, uint32_t src, uint32_t header, uint32_t sp) {
   if (!active()) return false;
+  if (but_matrices_) placed_at_.insert(memory_.to_physical(dst));
   float cur[4][4];
   memory_.read(src, cur, sizeof cur);
   const bool heap = is_heap_addr(src, sp);
@@ -2013,7 +2016,7 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
       // the texture combiner stages' constant colours and the blend colour (fades, flashes, tints: RGBA8), each on its
       // way between the steps as the 1-2 vec4 uniforms below; a channel that jumps leaves the colour at the step's.
       // Off by default (CTRN_INTERP_VEC).
-      if ((vec_mask & 2) && !palettes_only_ && ((hdr >> 16) & 0xFu) == 0xFu && reg <= 0x103u && last_reg >= 0x0C3u) {
+      if ((vec_mask & 2) && (!palettes_only_ || but_matrices_) && ((hdr >> 16) & 0xFu) == 0xFu && reg <= 0x103u && last_reg >= 0x0C3u) {
         for (uint32_t k = 0; k <= extra; ++k) {
           const uint32_t r = consec ? reg + k : reg;
           if (r != 0x0C3u && r != 0x0CBu && r != 0x0D3u && r != 0x0DBu && r != 0x0F3u && r != 0x0FBu && r != 0x103u) continue;
@@ -2053,7 +2056,7 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
           }
         }
       }
-      if (vtx_on && !palettes_only_ && reg <= 0x22Fu && last_reg >= 0x200u) {
+      if (vtx_on && (!palettes_only_ || but_matrices_) && reg <= 0x22Fu && last_reg >= 0x200u) {
         const uint32_t mask = (hdr >> 16) & 0xFu;
         const uint32_t bits = ((mask & 1u) ? 0xFFu : 0u) | ((mask & 2u) ? 0xFF00u : 0u) |
                               ((mask & 4u) ? 0xFF0000u : 0u) | ((mask & 8u) ? 0xFF000000u : 0u);
@@ -2088,11 +2091,12 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
         const bool is_f24 = !cur_f32;
         const uint32_t wpr = is_f24 ? 3u : 4u;
         const uint32_t nvec4 = (nwords % wpr == 0u) ? (nwords / wpr) : 0u;
-        const bool is_m34 = !palettes_only_ && (nvec4 == 3u);
-        const bool is_m44 = !palettes_only_ && (nvec4 == 4u);
+        const bool mtx_ours = !palettes_only_ || (but_matrices_ && !placed_at_.count(cur_phys + static_cast<uint32_t>(i * 4u)));
+        const bool is_m34 = mtx_ours && (nvec4 == 3u);
+        const bool is_m44 = mtx_ours && (nvec4 == 4u);
         const bool is_pal = (nvec4 >= 6u && nvec4 <= 96u && (nvec4 % 3u) == 0u);
-        const bool is_vec = !palettes_only_ && (vec_mask & 1) && (nvec4 == 1u || nvec4 == 2u);
-        const bool is_blk = !palettes_only_ && (vec_mask & 4) && !is_f24 && nvec4 >= 5u && nvec4 <= 32u && !is_pal;
+        const bool is_vec = (!palettes_only_ || but_matrices_) && (vec_mask & 1) && (nvec4 == 1u || nvec4 == 2u);
+        const bool is_blk = (!palettes_only_ || but_matrices_) && (vec_mask & 4) && !is_f24 && nvec4 >= 5u && nvec4 <= 32u && !is_pal;
         if (g_moved_dbg_on && build_cache && !(is_m34 || is_m44 || is_pal || is_vec || is_blk)) ++g_moved_dbg[4u << 8 | (nwords & 0xFFu)][1];
         if (is_m34 || is_m44 || is_pal || is_vec || is_blk) {
           // Key by (pass, cur_reg, nvec4, texture_addresses, per-texture ordinal) — NOT draw_idx!
