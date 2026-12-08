@@ -32,6 +32,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
+#include <optional>
 #include <vector>
 #include <map>
 
@@ -703,15 +704,22 @@ int main(int argc, char** argv) {
   std::atomic<bool> presenter_stop{false};
   std::thread presenter;
   std::atomic<bool> engine_pacer_stop{false};
-  std::mutex age_mu; // CTRN_ENGINE_PRESENT_LOG: the button-read time of each image waiting in the queue
-  std::deque<std::chrono::steady_clock::time_point> age_ticks;
+  // each image of the queue's notes, by the tag it carries in the queue: when it was put there, and when the game read
+  // the buttons for it (CTRN_ENGINE_PRESENT_LOG, CTRN_PRESENT_NS_LOG). Kept in lists beside the queue, a list cleared
+  // when nothing was shown (while the image being queued had its notes already) left each wait counted against a later
+  // image: the shortest wait read 2 ms with one image more waiting (Mario Golf World Tour, 39 ms from the buttons in
+  // one run, 25 in the next)
+  struct QueueNote {
+    std::chrono::steady_clock::time_point made, tick;
+  };
+  std::mutex age_mu;
+  std::map<uint64_t, QueueNote> queue_notes;
+  uint64_t queue_tags = 0;
   // An exact game's images wait in the queue for however long the first present happened to leave them: 5 ms of age
   // for nothing on the PC at 144 (the presents cannot be drawn sooner: each takes its time). The host's refresh is
   // moved instead, by what the queue's thread asks here (ns, later when positive): the game's steps, and the images
   // with them, come that much later, until the shortest wait of half a second of presents is 2 ms.
-  std::deque<std::chrono::steady_clock::time_point> made_at; // when each image of the queue was put in it
   std::atomic<int64_t> refresh_shift_ns{0};
-  std::deque<long long> queued_ticks; // CTRN_PRESENT_NS_LOG: each queued image's step time (ns)
   std::thread engine_pacer;
   std::mutex engine_pacer_mu;
   std::condition_variable engine_pacer_cv;
@@ -751,10 +759,7 @@ int main(int argc, char** argv) {
             display_paced = true;
             // the newest picture only: one made while another waited replaces it (not an exact game's: each of its
             // images is one refresh's, and those of a step are made together)
-            if (const int dropped = engine_interp.exact() ? 0 : pn_window_queue_keep(window, 1)) {
-              std::lock_guard<std::mutex> lk(age_mu);
-              for (int k = 0; k < dropped && !queued_ticks.empty(); ++k) queued_ticks.pop_front();
-            }
+            if (!engine_interp.exact()) pn_window_queue_keep(window, 1);
           }
         }
         const auto present_from = std::chrono::steady_clock::now();
@@ -764,16 +769,18 @@ int main(int argc, char** argv) {
           std::lock_guard lk(engine_pacer_mu);
           queued_before = engine_queued;
         }
-        const int rem = pn_window_present_queued(window);
+        uint64_t tag = 0;
+        const int rem = pn_window_present_queued_tagged(window, &tag);
+        std::optional<QueueNote> note; // the shown image's (the older ones' were given up with them)
+        {
+          std::lock_guard<std::mutex> lk(age_mu);
+          if (const auto it = queue_notes.find(tag); tag && it != queue_notes.end()) note = it->second, queue_notes.erase(queue_notes.begin(), std::next(it));
+        }
         if (std::getenv("CTRN_ENGINE_PRESENT_LOG")) {
           const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - present_from).count();
           if (ms > 2.0) std::fprintf(stderr, "[engine-slow-show] %.2f ms%c", ms, 10);
         }
         if (rem < 0) {
-          {
-            std::lock_guard<std::mutex> lk(age_mu);
-            made_at.clear();
-          }
           // No image at its time: awaited CTRN_PRESENT_GRACE_US (2000 by default) past it and shown as it comes, still
           // in its refresh of the display; the clock is kept. Not there by then, its refresh is lost and it is shown
           // at the next time. Waited for 8 ms whatever came and the clock started again from there, an image a
@@ -795,13 +802,9 @@ int main(int argc, char** argv) {
         {
           static double least_wait = 1e9;
           static int waits = 0;
-          {
-            std::lock_guard<std::mutex> lk(age_mu);
-            if (!made_at.empty()) {
-              waited_ms = std::chrono::duration<double, std::milli>(present_from - made_at.front()).count();
-              least_wait = std::min(least_wait, waited_ms);
-              made_at.pop_front();
-            }
+          if (note) {
+            waited_ms = std::chrono::duration<double, std::milli>(present_from - note->made).count();
+            least_wait = std::min(least_wait, waited_ms);
           }
           if (++waits >= static_cast<int>(engine_interp.pace_hz() * 0.5)) {
             static const bool shifting = std::getenv("CTRN_NO_REFRESH_SHIFT") == nullptr;
@@ -817,11 +820,7 @@ int main(int argc, char** argv) {
         if (std::getenv("CTRN_ENGINE_PRESENT_LOG")) { // when the queue showed an image, and how many wait in it
           static auto shown = std::chrono::steady_clock::now();
           const auto at = std::chrono::steady_clock::now();
-          double age = -1.0; // since the game read the buttons for this image
-          {
-            std::lock_guard<std::mutex> lk(age_mu);
-            if (!age_ticks.empty()) age = std::chrono::duration<double, std::milli>(at - age_ticks.front()).count(), age_ticks.pop_front();
-          }
+          const double age = note ? std::chrono::duration<double, std::milli>(at - note->tick).count() : -1.0; // since the game read the buttons for this image
           double place = -1.0; // where in the display's refresh the present was asked (ms after its start)
           if (int64_t d_at = 0, d_lasts = 0; pn_display_refresh(&d_at, &d_lasts) && d_lasts > 0) {
             int64_t off = (std::chrono::duration_cast<std::chrono::nanoseconds>(present_from.time_since_epoch()).count() - d_at) % d_lasts;
@@ -834,11 +833,7 @@ int main(int argc, char** argv) {
         {
           static const bool ns_log = std::getenv("CTRN_PRESENT_NS_LOG") != nullptr;
           if (ns_log) {
-            long long tick = 0;
-            {
-              std::lock_guard<std::mutex> lk(age_mu);
-              if (!queued_ticks.empty()) tick = queued_ticks.front(), queued_ticks.pop_front();
-            }
+            const long long tick = note ? std::chrono::duration_cast<std::chrono::nanoseconds>(note->tick.time_since_epoch()).count() : 0;
             if (tick) std::fprintf(stderr, "[present-ns] %lld %lld%c", tick,
                                    static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()), 10);
           }
@@ -861,12 +856,6 @@ int main(int argc, char** argv) {
         if (++presents >= static_cast<int>(nominal_hz * 1.5)) {
           if (engine_interp.exact() && lowest >= 2 && lowest < (1 << 20)) {
             const int dropped = pn_window_queue_keep(window, rem - (lowest - 1));
-            {
-              std::lock_guard<std::mutex> lk(age_mu);
-              for (int k = 0; k < dropped && !age_ticks.empty(); ++k) age_ticks.pop_front();
-              for (int k = 0; k < dropped && !queued_ticks.empty(); ++k) queued_ticks.pop_front();
-              for (int k = 0; k < dropped && !made_at.empty(); ++k) made_at.pop_front();
-            }
             if (std::getenv("CTRN_ENGINE_PRESENT_LOG"))
               std::fprintf(stderr, "[engine-queue] %d or more waiting for 1.5 s: %d given up%c", lowest, dropped, 10);
           }
@@ -1145,11 +1134,6 @@ int main(int argc, char** argv) {
       const auto now = std::chrono::steady_clock::now();
       if (mode >= 2) std::fprintf(stderr, "[engine-present] %.2f ms a %.3f%c", std::chrono::duration<double, std::milli>(now - last).count(), alpha, 10);
       last = now;
-      if (mode >= 2) {
-        std::lock_guard<std::mutex> lk(age_mu);
-        if (age_ticks.size() == 8) age_ticks.pop_front(); // the queue drops its oldest image at 8 too
-        age_ticks.push_back(engine_interp.shown_tick());
-      }
     }
     if (mode == 4) gsp_show_pictures(); // Gsp shows them, each at the end of its transfers
     int64_t display_at = 0, display_lasts = 0;
@@ -1158,22 +1142,16 @@ int main(int argc, char** argv) {
     // display (37 ms from the buttons either way) and pictures lost when two fell in one refresh.
     static const bool pacing = std::getenv("CTRN_PRESENT_PACED") != nullptr;
     const bool paced = mode == 1 && pacing && pn_display_refresh(&display_at, &display_lasts);
-    if (paced || mode >= 2) { // CTRN_PRESENT_NS_LOG: when the buttons were read for each image the queue is to show
-      static const bool ns_log = std::getenv("CTRN_PRESENT_NS_LOG") != nullptr;
-      if (ns_log) {
-        std::lock_guard<std::mutex> lk(age_mu);
-        if (queued_ticks.size() == 8) queued_ticks.pop_front();
-        queued_ticks.push_back(std::chrono::duration_cast<std::chrono::nanoseconds>(engine_interp.shown_tick().time_since_epoch()).count());
-      }
-    }
     if (window && !fixed_step && mode != 4) {
       if (mode >= 2 || paced) {
+        uint64_t tag;
         {
           std::lock_guard<std::mutex> lk(age_mu);
-          if (made_at.size() == 8) made_at.pop_front(); // the queue drops its oldest image at 8 too
-          made_at.push_back(std::chrono::steady_clock::now());
+          tag = ++queue_tags;
+          queue_notes[tag] = {std::chrono::steady_clock::now(), engine_interp.shown_tick()};
+          while (queue_notes.size() > 16) queue_notes.erase(queue_notes.begin()); // the queue holds 8
         }
-        pn_window_enqueue_frame(window, screens.data());
+        pn_window_enqueue_frame_tagged(window, screens.data(), tag);
         ensure_engine_pacer();
         {
           std::lock_guard lk(engine_pacer_mu);
