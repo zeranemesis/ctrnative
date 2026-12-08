@@ -656,6 +656,7 @@ int main(int argc, char** argv) {
   services.module = &module;
   services.program_id = program_id;
   services.language = console_language(rom.regions); // the player's language, as a console of the game's region has it
+  services.region = console_region(rom.regions);
   host::Gsp gsp(kernel, engine);
   host::EngineInterp engine_interp(memory);
   gfx_natives.set_engine_interp(&engine_interp);

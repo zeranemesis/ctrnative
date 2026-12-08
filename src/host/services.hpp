@@ -87,9 +87,14 @@ private:
   // a camera port's picture at the next refresh, into the game's buffer
   void camera_picture(Kernel& kernel, unsigned port);
 
-  // the console's settings (as the runtime had them for Zakuro)
-  static constexpr uint8_t kRegionEurope = 2;
 public:
+  // the console's settings: its region (CFG's: 2 Europe, set by main from the game's, console_region in tr.hpp), its
+  // country as that region's (the United States, the United Kingdom...)
+  uint8_t region = 2;
+  uint8_t country() const {
+    static const uint8_t kCountry[7] = {1, 49, 110, 65, 160, 136, 128};
+    return region < 7 ? kCountry[region] : 110;
+  }
   uint8_t language = 2; // CFG's: 2 French; set by main from the player's (console_language in tr.hpp)
 private:
   // StreetPass: idle, two events the service keeps

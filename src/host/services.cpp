@@ -770,7 +770,7 @@ bool Services::handle(Kernel& kernel, Thread& thread, const std::string& service
     switch (command) {
     case 0x0001: case 0x0002: reply(c, command, {0}); return true;       // HasLoggedIn, IsOnline: no
     case 0x0005: reply(c, command, {0, 0, 0, 0}); return true;          // GetMyFriendKey: never registered online
-    case 0x0007: reply(c, command, {kRegionEurope | 110u << 8 | uint32_t{language} << 24, 1}); return true; // GetMyProfile: region, country (UK), area, language; platform
+    case 0x0007: reply(c, command, {region | uint32_t{country()} << 8 | uint32_t{language} << 24, 1}); return true; // GetMyProfile: region, country, area, language; platform
     case 0x0008: case 0x0011: { // GetMyPresence, GetFriendKeyList(_, count): an empty presence, no friend
       static_buffer(kernel, thread, 0, address, capacity);
       const uint32_t size = std::min(command == 0x0008 ? 0x12Cu : c[2] * 16, capacity);
@@ -1526,7 +1526,7 @@ bool Services::cfg(Kernel& kernel, uint32_t* c) {
     case 0x000A0001: put(0, 1), put(1, 1); break; // birthday
     case 0x000A0002: put(0, language); break;
     case 0x000B0000:
-    case 0x000B0001: put(3, 110); break; // country: United Kingdom
+    case 0x000B0001: put(3, country()); break; // country: the region's (the United Kingdom in Europe)
     case 0x000D0000: put(0, 1), put(1, 1); break; // EULA version
     case 0x00070001: put(0, 1); break;              // sound: stereo
     case 0x00050005: { // the stereo camera's parameters (zeroes turn the 3D camera into NaN)
@@ -1540,9 +1540,9 @@ bool Services::cfg(Kernel& kernel, uint32_t* c) {
     reply(c, command);
     return true;
   }
-  case 0x0002: reply(c, command, {kRegionEurope}); return true;             // SecureInfoGetRegion
+  case 0x0002: reply(c, command, {region}); return true;                   // SecureInfoGetRegion
   case 0x0003: reply(c, command, {0x33415A55, 0x00005255}); return true;   // GenHashConsoleUnique
-  case 0x0004: reply(c, command, {0}); return true;                        // GetRegionCanadaUSA
+  case 0x0004: reply(c, command, {region == 1 ? 1u : 0u}); return true;    // GetRegionCanadaUSA
   case 0x0005: reply(c, command, {0}); return true;                        // GetSystemModel: old 3DS
   case 0x0006: reply(c, command, {1}); return true;                        // not a 2DS
   default: return false;
