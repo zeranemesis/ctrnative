@@ -51,6 +51,7 @@ public:
   bool active() const { return enabled() && in_frame_; }
   bool cmdlist_mode() const { return enabled() && cmdlist_mode_; }
   bool pure_replay() const { return enabled() && pure_replay_; }
+  bool palettes_only() const { return palettes_only_; }
   // What the game's step (procCalc_) writes into the command list itself (Mario Kart 7: its particles) is in the
   // step's first image only: kept as the game's own bytes (no host marks, calc_raw), and written again at the
   // head of each further image's list before the game draws it.
@@ -63,7 +64,9 @@ public:
   void set_exact(bool on) { exact_ = on; }
   // a step whose images the game draws itself: the lists are not paired by rank any more (left on by a replayed step
   // before it, the pairing placed the matrices of the images drawn a second time, one step late)
-  void drawn_by_game() { cmdlist_mode_ = false; }
+  void drawn_by_game() { cmdlist_mode_ = false, palettes_only_ = false; }
+  // the game draws each image and the lists run go through the list pass for their bone palettes only (native 51, 8)
+  void drawn_by_game_palettes() { cmdlist_mode_ = true, palettes_only_ = true, pure_replay_ = false; }
   bool exact() const { return exact_; }
   // How often the queued images are to be shown: the display's rate when they are one per refresh (exact),
   // else the count of images per step times the game's rate.
@@ -331,6 +334,7 @@ private:
   double display_phase_ = 0.0; // where the display's next refresh falls in the next step (of a step); 0: not yet
   uint32_t plan_tick(bool single);
   bool cmdlist_mode_ = false;
+  bool palettes_only_ = false; // the list pass blends the bone palettes only, the rest placed by the game's draw
   bool pure_replay_ = false;
   bool calc_raw_ = false;
   bool camera_at_send_ = false;

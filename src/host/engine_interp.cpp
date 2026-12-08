@@ -790,7 +790,7 @@ void EngineInterp::subframe_present(int mode) {
   }
   shown_tick_ = mode > 0 && mode != 3 ? image_tick_ : prev_image_tick_;
   ++subframes_drawn_;
-  if (mode == 2) pure_replay_ = true;
+  if (mode == 2 && !palettes_only_) pure_replay_ = true; // a list drawn again for each image is no replay
   // the step's last image when no refresh of the display falls on it: drawn, never shown
   const bool hidden = is_last_ && hidden_last_;
   if (mode > 0 && mode != 3) {
@@ -2013,7 +2013,7 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
       // the texture combiner stages' constant colours and the blend colour (fades, flashes, tints: RGBA8), each on its
       // way between the steps as the 1-2 vec4 uniforms below; a channel that jumps leaves the colour at the step's.
       // Off by default (CTRN_INTERP_VEC).
-      if ((vec_mask & 2) && ((hdr >> 16) & 0xFu) == 0xFu && reg <= 0x103u && last_reg >= 0x0C3u) {
+      if ((vec_mask & 2) && !palettes_only_ && ((hdr >> 16) & 0xFu) == 0xFu && reg <= 0x103u && last_reg >= 0x0C3u) {
         for (uint32_t k = 0; k <= extra; ++k) {
           const uint32_t r = consec ? reg + k : reg;
           if (r != 0x0C3u && r != 0x0CBu && r != 0x0D3u && r != 0x0DBu && r != 0x0F3u && r != 0x0FBu && r != 0x103u) continue;
@@ -2053,7 +2053,7 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
           }
         }
       }
-      if (vtx_on && reg <= 0x22Fu && last_reg >= 0x200u) {
+      if (vtx_on && !palettes_only_ && reg <= 0x22Fu && last_reg >= 0x200u) {
         const uint32_t mask = (hdr >> 16) & 0xFu;
         const uint32_t bits = ((mask & 1u) ? 0xFFu : 0u) | ((mask & 2u) ? 0xFF00u : 0u) |
                               ((mask & 4u) ? 0xFF0000u : 0u) | ((mask & 8u) ? 0xFF000000u : 0u);
@@ -2088,11 +2088,11 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
         const bool is_f24 = !cur_f32;
         const uint32_t wpr = is_f24 ? 3u : 4u;
         const uint32_t nvec4 = (nwords % wpr == 0u) ? (nwords / wpr) : 0u;
-        const bool is_m34 = (nvec4 == 3u);
-        const bool is_m44 = (nvec4 == 4u);
+        const bool is_m34 = !palettes_only_ && (nvec4 == 3u);
+        const bool is_m44 = !palettes_only_ && (nvec4 == 4u);
         const bool is_pal = (nvec4 >= 6u && nvec4 <= 96u && (nvec4 % 3u) == 0u);
-        const bool is_vec = (vec_mask & 1) && (nvec4 == 1u || nvec4 == 2u);
-        const bool is_blk = (vec_mask & 4) && !is_f24 && nvec4 >= 5u && nvec4 <= 32u && !is_pal;
+        const bool is_vec = !palettes_only_ && (vec_mask & 1) && (nvec4 == 1u || nvec4 == 2u);
+        const bool is_blk = !palettes_only_ && (vec_mask & 4) && !is_f24 && nvec4 >= 5u && nvec4 <= 32u && !is_pal;
         if (g_moved_dbg_on && build_cache && !(is_m34 || is_m44 || is_pal || is_vec || is_blk)) ++g_moved_dbg[4u << 8 | (nwords & 0xFFu)][1];
         if (is_m34 || is_m44 || is_pal || is_vec || is_blk) {
           // Key by (pass, cur_reg, nvec4, texture_addresses, per-texture ordinal) — NOT draw_idx!
