@@ -460,3 +460,10 @@ RECOMP_OVERRIDE(0x00247A34) {
     if (getenv("MPT_LOG")) fprintf(stderr, "[mpt] abort lr=%08x%c", ctx->r[14], 10);
     CALL(RECOMP_ORIGINAL(0x00247A34));
 }
+
+/* mod_mgh443 +0xD714: the return from the call at +0xD710 (an import), "mov r0, #3", then +0xD718. 3dsrecomp starts a
+ * function at +0xD718 (the code after reached from elsewhere) and leaves that one instruction to no function: the
+ * return found no code (the tour's mini-game mgh443 stopped there). Named here, it is a function start of its own. */
+RECOMP_OVERRIDE_IN(mod_mgh443, 0x0000D714) {
+    CALL(RECOMP_ORIGINAL_IN(mod_mgh443, 0x0000D714));
+}

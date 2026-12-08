@@ -1458,6 +1458,10 @@ void Kernel::svc(Thread& self, uint32_t number) {
       }
       const uint32_t address = linear_base_ + (physical - Memory::kFcram);
       memory_.map(address, physical, size, true);
+      // the same pages at 0x30000000 + (physical - FCRAM), the linear mapping of the kernel 8.0 on: a game made for it
+      // converts a GPU (physical) address back with it (Mario Party: The Top 100's mgh414 read its flags' vertices
+      // there, at the physical address + 0x10000000)
+      memory_.map(kLinearNew + (physical - Memory::kFcram), physical, size, true);
       r[0] = kOk, r[1] = address;
     } else if (op == 3) {
       // the heap: physically contiguous from the top, not zeroed (as Zakuro)
@@ -1478,6 +1482,7 @@ void Kernel::svc(Thread& self, uint32_t number) {
             region.used[(physical - region.base) / 0x1000] = false;
       }
       memory_.unmap(addr0, size);
+      if (addr0 >= linear_base_ && addr0 - linear_base_ < Memory::kFcramSize) memory_.unmap(kLinearNew + (addr0 - linear_base_), size);
       r[0] = kOk, r[1] = addr0;
     } else if (op == 4) { // map: alias addr1 at addr0
       const uint32_t physical = memory_.to_physical(addr1);
@@ -1915,6 +1920,14 @@ void Kernel::svc(Thread& self, uint32_t number) {
     }
     r[0] = kOk;
     after_request(self, lock);
+    break;
+  }
+  case 0x29: { // GetHandleInfo(_, handle, type) -> s64: 0 the process's creation (in ticks), 1 its references
+    uint64_t value = 0;
+    if (r[2] == 0) value = 0;        // the console counts from the process's start: this one started at tick 0
+    else if (r[2] == 1) value = 1;   // the references to it, less the one asking
+    else { r[0] = 0xD8E007EDu; break; } // a type not known: the console's "invalid enum value"
+    r[0] = kOk, r[1] = static_cast<uint32_t>(value), r[2] = static_cast<uint32_t>(value >> 32);
     break;
   }
   case 0x2A: { // GetSystemInfo(_, type, param) -> s64

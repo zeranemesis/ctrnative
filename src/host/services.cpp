@@ -1117,6 +1117,14 @@ bool Services::apt(Kernel& kernel, Thread& thread, uint32_t* c) {
     c[5] = static_descriptor(size, 0), c[6] = address, c[7] = static_descriptor(hmac, 1), c[8] = hmac_address;
     return true;
   }
+  case 0x0045: { // GetWirelessRebootInfo(size): what download play left for a title restarted by it; none here, zeros
+    uint32_t address, capacity;
+    static_buffer(kernel, thread, 0, address, capacity);
+    const uint32_t size = std::min({c[1], 0x1000u, capacity});
+    if (size) kernel.memory().write(address, std::vector<uint8_t>(size).data(), size);
+    c[0] = header(0x0045, 1, 2), c[1] = kOk, c[2] = static_descriptor(size, 0), c[3] = address;
+    return true;
+  }
   case 0x0046: case 0x0047: reply(c, command, {0, 0}); return true;
   case 0x004B: reply(c, command, {0}); return true;                      // AppletUtility
   case 0x004F: kernel.core1_limit = c[2], reply(c, command); return true; // SetAppCpuTimeLimit: the system core's share
