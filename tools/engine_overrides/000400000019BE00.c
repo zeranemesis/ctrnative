@@ -97,9 +97,8 @@ static int mpsr_show(Context *ctx, uint32_t display, uint32_t left, uint32_t rig
  * the draw sends through nw::gfx's 0x00208FC8 (3x4) and 0x00209004 (4x4) are placed by the host at the image's time;
  * what the game writes once a step into the list (bone palettes, the ropes' vertex arrays, vectors, panels) is
  * blended by the host's list pass (native 51, 9).
- * shortcut: the step's picture comes a step (33 ms) sooner than on the console (whose frame's end shows the picture
- * of the list run the step before), the images added before it going towards it; to keep the console's delay, the
- * images would have to be held a step. MPSR_REJOUE=1: the replay below only. */
+ * The console's frame's end shows the picture of the list run the step before: the host's queue holds these images a
+ * step (native 51, 9: hold_seconds), as the console. MPSR_REJOUE=1: the replay below only. */
 enum { MPSR_GFX_PTR = 0x00462468u, MPSR_DRAW_RET = 0x00104218u, MPSR_HEADER = 0x60u, MPSR_CALLS = 1024 };
 static uint32_t g_mpsr_draw = 0u;  /* the scene is being written: the matrices sent are the host's to place */
 static uint32_t g_mpsr_gen = 0u;   /* the draw's number: the ranks below start again at each */
@@ -140,6 +139,36 @@ RECOMP_OVERRIDE(0x0027C6B8) {
     CALL(RECOMP_ORIGINAL(0x0027C6B8));
 }
 
+/* The right eye left out while the 3D slider is at 0, as the replay below does: the game draws it at every step (the
+ * requests after the top screen's first transfer up to its second, to another picture of the same size), never seen
+ * then; in Mario Party: Star Rush it was 4 lists of 10 an image, its images given up when late. */
+static void mpsr_one_eye(Context *ctx, uint32_t cl) {
+    const uint32_t req_arr = mem_read32(ctx, cl + 0x18u), n = mem_read32(ctx, cl + 0x20u);
+    if (mem_read32(ctx, 0x1FF81080u) || !req_arr || !n || n > MPSR_REQS || mem_read32(ctx, cl + 0x24u) ||
+        mem_read32(ctx, cl + 0x28u))
+        return;
+    uint32_t top[2] = {0u, 0u}, tops = 0u, from = 0u, to = 0u;
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t r = req_arr + i * MPSR_REQ_WORDS * 4u;
+        if ((mem_read32(ctx, r) & 0xFFu) != 3u) continue;
+        if (mem_read32(ctx, r + 16u) >> 16 == 0x0140u) { /* the bottom screen's */
+            const uint32_t a = req_arr + top[0] * MPSR_REQ_WORDS * 4u, c = req_arr + top[1] * MPSR_REQ_WORDS * 4u;
+            if (tops == 2u && mem_read32(ctx, a + 8u) != mem_read32(ctx, c + 8u) &&
+                mem_read32(ctx, a + 16u) == mem_read32(ctx, c + 16u))
+                from = top[0] + 1u, to = top[1] + 1u;
+            break;
+        }
+        if (tops == 2u) break; /* not the layout known */
+        top[tops++] = i;
+    }
+    if (!to) return;
+    uint32_t kept = from;
+    for (uint32_t i = to; i < n; ++i, ++kept)
+        for (uint32_t w = 0; w < MPSR_REQ_WORDS; ++w)
+            mem_write32(ctx, req_arr + (kept * MPSR_REQ_WORDS + w) * 4u, mem_read32(ctx, req_arr + (i * MPSR_REQ_WORDS + w) * 4u));
+    mem_write32(ctx, cl + 0x20u, kept);
+}
+
 /* a list run as the game's nngxRunCmdlist does, waited for, the picture its transfers made given to the host's queue */
 static void mpsr_image(Context *ctx, uint32_t cl) {
     g_mpsr_ok = 0u;
@@ -147,6 +176,7 @@ static void mpsr_image(Context *ctx, uint32_t cl) {
     mem_write8(ctx, MPSR_G_NNGX + 0x12u, 0u);
     g_mpsr_reenter = 1u;
     ctx->r[0] = cl;
+    mpsr_one_eye(ctx, cl);
     int ok = mpsr_call_arm(ctx, MPSR_RUN);
     if (ok) ok = mpsr_call_arm(ctx, MPSR_WAIT);
     g_mpsr_reenter = 0u;

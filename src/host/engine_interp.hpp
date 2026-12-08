@@ -71,6 +71,11 @@ public:
   // panel blocks the game writes once a step (Mario Party The Top 100's ropes), and the matrices the game copies into
   // its list itself (a one-bone palette, its size a 3x4's); the ones the natives write are theirs to place
   void drawn_by_game_but_matrices() { drawn_by_game_palettes(), but_matrices_ = true; }
+  // The images of a step the game draws and runs at once, at its draw (natives 51, 8 and 9): on the console, that
+  // step's list runs at the next step's end and its picture is shown at the end of the one after, a step later than
+  // these images reach the queue. The queue holds each of them that long (main.cpp's engine pacer), as the console.
+  void set_hold_step(bool on) { hold_step_ = on; }
+  double hold_seconds() const { return hold_step_ && native_tick_hz_ > 0.0 ? 1.0 / native_tick_hz_ : 0.0; }
   bool exact() const { return exact_; }
   // How often the queued images are to be shown: the display's rate when they are one per refresh (exact),
   // else the count of images per step times the game's rate.
@@ -340,6 +345,7 @@ private:
   bool cmdlist_mode_ = false;
   bool palettes_only_ = false; // the list pass blends the bone palettes only, the rest placed by the game's draw
   bool but_matrices_ = false;  // with palettes_only_: the list pass blends all but the matrices the natives placed
+  std::atomic<bool> hold_step_{false}; // set_hold_step (read by the pacer's thread)
   std::unordered_set<uint32_t> placed_at_; // but_matrices_: where in the list (physical) the natives put this image's matrices
   bool pure_replay_ = false;
   bool calc_raw_ = false;

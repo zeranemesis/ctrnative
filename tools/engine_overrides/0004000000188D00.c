@@ -22,9 +22,9 @@
  * is at the image's time (by the address the game reads it from), and blends the skeletons' palettes in each list
  * run (native 51, 8: nw::gfx copies them whole into the list, no matrix call of their own; without it the poses
  * moved once a step).
- * shortcut: each picture is shown as soon as its list ran, the game's own way showing it at the next step's end
- * (its display a step behind its list): the step's picture comes a step (33 ms) sooner than on the console, the
- * images added before it going towards it. To keep the console's delay, the images would have to be held a step.
+ * Each picture is given to the host's queue as soon as its list ran, the game's own way showing it at the next step's
+ * end (its display a step behind its list): the host's queue holds the images a step (native 51, 8: hold_seconds),
+ * as the console.
  * A step without that draw (0x0076E5C8 said no) has its list replayed, the old way (below).
  * nngx state 0x0034B648: +0x9C the bound list, +0x11 running, +0x12, +0xA0 the list run.
  * Before (bench-ref/avant-manques/0004000000188D00.c.avant-redessin): the finished command list replayed (mode 3).
@@ -32,9 +32,9 @@
  * shortcut: the whole list is run at every image (the bottom screen's requests too, no request left out as the
  * Mario Golf World Tour override does): leaving them out changed the top screen's images (dark/bright alternation,
  * cause not found). The cost is the bottom screen drawn K times a step.
- * shortcut: a screen that fades with a per-run feedback (the title's logo glow, about 0.41 a run) fades K times
- * faster a step: the surface it lives in is on the GPU and was not found (the top and bottom framebuffers copied
- * back with texture copy requests changed nothing).
+ * The title's logo glow (drawn over the color buffer the step before left, never cleared) faded K times faster a step
+ * with the replayed list; with the redraw, the step's images end as the game's own at its rate (title and menu: 70
+ * steps' last images the same to the pixel as at 30 Hz).
  */
 
 enum { MSS_G_NNGX = 0x0034B648u, MSS_SENTINEL = 0x002BBBA0u, MSS_GFX_PTR = 0x0800AD3Cu, MSS_SHOW = 0x0073330Cu };

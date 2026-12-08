@@ -772,6 +772,25 @@ int main(int argc, char** argv) {
             if (!engine_interp.exact()) pn_window_queue_keep(window, 1);
           }
         }
+        // the images drawn a step ahead of the console's (EngineInterp::hold_seconds): the oldest one shown once it
+        // has waited that long, the display left as it is until then; the queue keeps that many more
+        const double hold_s = engine_interp.exact() ? engine_interp.hold_seconds() : 0.0;
+        const int hold_images = hold_s > 0.0 ? std::min(5, static_cast<int>(hold_s * engine_interp.pace_hz() + 0.5)) : 0;
+        if (hold_s > 0.0) {
+          std::optional<std::chrono::steady_clock::time_point> made;
+          {
+            std::lock_guard<std::mutex> lk(age_mu);
+            if (!queue_notes.empty()) made = queue_notes.begin()->second.made;
+          }
+          const auto due_at = made ? *made + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(hold_s)) : next_at;
+          if (made && due_at > next_at + std::chrono::milliseconds(1)) {
+            next_at += std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(1.0 / std::max(1.0, engine_interp.pace_hz())));
+            const auto now = std::chrono::steady_clock::now();
+            if (next_at < now - std::chrono::milliseconds(50)) next_at = now;
+            std::this_thread::sleep_until(next_at);
+            continue;
+          }
+        }
         const auto present_from = std::chrono::steady_clock::now();
         double waited_ms = -1.0; // this image in the queue (CTRN_ENGINE_PRESENT_LOG)
         uint64_t queued_before;
@@ -819,7 +838,7 @@ int main(int argc, char** argv) {
           if (++waits >= static_cast<int>(engine_interp.pace_hz() * 0.5)) {
             static const bool shifting = std::getenv("CTRN_NO_REFRESH_SHIFT") == nullptr;
             if (shifting && engine_interp.exact() && pn_display_refresh_hz() <= 0.0 && least_wait < 1e8) {
-              const double shift_ms = std::clamp((least_wait - 2.0) * 0.5, -0.5, 0.5);
+              const double shift_ms = std::clamp((least_wait - 1000.0 * hold_s - 2.0) * 0.5, -0.5, 0.5);
               refresh_shift_ns.fetch_add(static_cast<int64_t>(shift_ms * 1e6), std::memory_order_relaxed);
               if (std::getenv("CTRN_ENGINE_PRESENT_LOG"))
                 std::fprintf(stderr, "[engine-queue] shortest wait %.2f ms: the refresh moved %.2f ms%c", least_wait, shift_ms, 10);
@@ -862,7 +881,7 @@ int main(int argc, char** argv) {
         // display without a picture, and on the AYN Thor one was given up every 4 s and a refresh missed as often.
         // Shown faster instead, the presents could not be: each takes its time.
         static int presents = 0, lowest = 1 << 20;
-        lowest = std::min(lowest, rem);
+        lowest = std::min(lowest, rem - hold_images);
         if (++presents >= static_cast<int>(nominal_hz * 1.5)) {
           if (engine_interp.exact() && lowest >= 2 && lowest < (1 << 20)) {
             const int dropped = pn_window_queue_keep(window, rem - (lowest - 1));
@@ -872,7 +891,7 @@ int main(int argc, char** argv) {
           presents = 0, lowest = 1 << 20;
         }
         // Gently trim cadence if queue exceeds 1 logic tick so latency stays low with zero drops.
-        const double pace_hz = rem > static_cast<int>(k_sub) ? nominal_hz * 1.12 : nominal_hz;
+        const double pace_hz = rem - hold_images > static_cast<int>(k_sub) ? nominal_hz * 1.12 : nominal_hz;
         const auto step = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
             std::chrono::duration<double>(1.0 / pace_hz));
         next_at += step;
