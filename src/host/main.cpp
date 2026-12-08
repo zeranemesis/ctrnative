@@ -495,6 +495,15 @@ int main(int argc, char** argv) {
 
   // the engine draws from the game's physical memory, and owns the window
   char message[512] = {};
+  // the console's motion from the window: the tilt keys (F2 upright, F3/F4 turning at 90 degrees a second), then a
+  // gamepad's own sensors and the mouse (pn_input's gyro and accel)
+  const auto motion_of = [](const pn_input& in, host::Services::Input& to) {
+    if (in.tilt_vertical) to.accel[1] = 0.0f, to.accel[2] = -1.0f;
+    if (in.accel_on) std::copy(in.accel, in.accel + 3, to.accel);
+    to.gyro[in.tilt_vertical ? 2 : 1] = 90.0f * in.tilt_yaw;
+    if (in.gyro_on)
+      for (int i = 0; i < 3; ++i) to.gyro[i] += in.gyro[i];
+  };
   pn_engine* engine = pn_create_ex(
       [](void* user, uint32_t address, uint32_t size) { return static_cast<host::Memory*>(user)->physical(address, size); },
       // CTRN_UNCACHED=1: no surfaces kept on the GPU, every one read back (4 times slower; captures
@@ -1345,11 +1354,7 @@ int main(int argc, char** argv) {
     if (!fixed_step) host::test_stall();
     host::Services::Input frame_input{input.buttons, input.circle_x, input.circle_y, input.touch_x, input.touch_y,
                                       input.touching != 0};
-    if (input.tilt_vertical) {
-      frame_input.accel[1] = 0.0f;
-      frame_input.accel[2] = -1.0f;
-    }
-    frame_input.gyro[input.tilt_vertical ? 2 : 1] = 90.0f * input.tilt_yaw;
+    motion_of(input, frame_input);
     test_input.apply(frames, frame_input);
     // real time: the window presents after the kernel's lock is let go (the game's code runs meanwhile; the engine
     // has its own lock). Fixed step: under it, each picture what the game had made at that refresh exactly
@@ -1654,8 +1659,7 @@ int main(int argc, char** argv) {
       }
       host::Services::Input pad{between.buttons, between.circle_x, between.circle_y, between.touch_x, between.touch_y,
                                 between.touching != 0};
-      if (between.tilt_vertical) pad.accel[1] = 0.0f, pad.accel[2] = -1.0f;
-      pad.gyro[between.tilt_vertical ? 2 : 1] = 90.0f * between.tilt_yaw;
+      motion_of(between, pad);
       test_input.apply(frames, pad);
       auto lock = kernel.lock();
       services.hid(kernel, pad);
