@@ -183,6 +183,7 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int, char**) {
   setenv("CTRN_AMIIBO_DIR", (base + "/amiibo").c_str(), 0);
   setenv("CTRN_REPORT_DIR", (base + "/rapports-plantage").c_str(), 0);
   setenv("PN_PAD_MAP", (base + "/manette.txt").c_str(), 0); // the gamepad's buttons the player chose, for every game
+  setenv("PN_MOTION_CAL", (base + "/capteurs.txt").c_str(), 0); // the motion sensors' calibration, lying flat
   {
     std::error_code ignored;
     std::filesystem::create_directories(base + "/amiibo", ignored);
