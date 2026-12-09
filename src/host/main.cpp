@@ -527,7 +527,14 @@ int main(int argc, char** argv) {
     const std::string recipes = (std::filesystem::path(argv[1]).parent_path() / "pipelines.pnpl").string();
     std::printf("[host] %u GPU pipelines of earlier runs made again ahead\n", pn_warm_pipelines(engine, recipes.c_str()));
     // Fixed step waits for the pipelines it actually draws with.
-    if (!std::getenv("CTRN_FIXED_STEP")) pn_warm_some(engine, 10000000);
+    // Android: all of them before the game starts (one compiled during the game is a stop of 9 to 81 ms). A PC's are
+    // made ahead when the game is built (CTRN_WARM_ONLY): 10 s at most here, the rest as the game needs them
+#if defined(__ANDROID__)
+    constexpr uint32_t kWarmTime = UINT32_MAX;
+#else
+    constexpr uint32_t kWarmTime = 10000000;
+#endif
+    if (!std::getenv("CTRN_FIXED_STEP")) pn_warm_some(engine, kWarmTime);
   }
   // CTRN_WARM_ONLY=1 (tools/ctrn.py, once the game is built): the pipelines made, kept in the GPU's disk cache, and
   // nothing run. The game's first launch then finds them there instead of compiling them (minutes for the games of
@@ -754,6 +761,8 @@ int main(int argc, char** argv) {
       setpriority(PRIO_PROCESS, 0, -10);
 #endif
       auto next_at = std::chrono::steady_clock::now();
+      std::chrono::steady_clock::time_point shown_last{}; // when an image of the queue was last handed over
+      std::chrono::steady_clock::time_point held_last{};  // when the system last held a hand-over (its queue full)
       while (!engine_pacer_stop.load(std::memory_order_relaxed)) {
         bool display_paced = false;
         // Android: the next picture at CTRN_PRESENT_OFFSET_US (3000 by default) after one of the display's own
@@ -808,9 +817,10 @@ int main(int argc, char** argv) {
           std::lock_guard<std::mutex> lk(age_mu);
           if (const auto it = queue_notes.find(tag); tag && it != queue_notes.end()) note = it->second, queue_notes.erase(queue_notes.begin(), std::next(it));
         }
-        if (std::getenv("CTRN_ENGINE_PRESENT_LOG")) {
+        {
           const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - present_from).count();
-          if (ms > 2.0) std::fprintf(stderr, "[engine-slow-show] %.2f ms%c", ms, 10);
+          if (ms > 2.0 && std::getenv("CTRN_ENGINE_PRESENT_LOG")) std::fprintf(stderr, "[engine-slow-show] %.2f ms%c", ms, 10);
+          if (rem >= 0 && ms > 4.0) held_last = std::chrono::steady_clock::now();
         }
         if (rem < 0) {
           // No image at its time: awaited CTRN_PRESENT_GRACE_US (2000 by default) past it and shown as it comes, still
@@ -827,10 +837,27 @@ int main(int argc, char** argv) {
           });
           lk.unlock();
           if (came) continue;
+#if defined(__ANDROID__)
+          // No image for this refresh: the last one handed over again. With a picture every other refresh only (a
+          // step's images but one given up), Android held each hand-over 11 to 13 ms, the renderer kept meanwhile:
+          // the game's requests waited behind it, its next step was late again and the images stayed given up
+          // (Mario Kart 7 on the AYN Thor: 60 images a second for 3 to 14 s after its start, or a whole race, with
+          // one in ten shown 25 to 33 ms; 244 hand-overs held in 30 s). Not through a loading (none for 0.1 s).
+          // CTRN_NO_PRESENT_AGAIN=1: not done.
+          static const bool again = std::getenv("CTRN_NO_PRESENT_AGAIN") == nullptr;
+          // Nor for CTRN_PRESENT_AGAIN_REST_MS (250 by default) after a hand-over the system held over 4 ms: its queue
+          // is full, one more keeps it so, and each hand-over after it is held a refresh with the renderer kept (Mario
+          // Kart 7 on the AYN Thor: 16 of a game's 46 steps over 36 ms, the game's requests waiting up to 93 ms).
+          static const auto rest = std::chrono::milliseconds(std::getenv("CTRN_PRESENT_AGAIN_REST_MS") ? std::atoll(std::getenv("CTRN_PRESENT_AGAIN_REST_MS")) : 250);
+          const auto now_again = std::chrono::steady_clock::now();
+          if (again && engine_interp.exact() && now_again - shown_last < std::chrono::milliseconds(100) && now_again - held_last >= rest)
+            pn_window_present_again(window);
+#endif
           next_at += std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(1.0 / std::max(1.0, engine_interp.pace_hz())));
           std::this_thread::sleep_until(next_at);
           continue;
         }
+        shown_last = std::chrono::steady_clock::now();
         {
           static double least_wait = 1e9;
           static int waits = 0;
@@ -1233,6 +1260,35 @@ int main(int argc, char** argv) {
   double idle_at = 0, engine_at = 0;
   const host::TestInput test_input;
   const host::Cheats cheats; // CTRN_CHEATS, CTRN_CHEATS_ON: none on by default
+#if defined(__ANDROID__)
+  // Android: a picture (320x240, bytes R G B A) in the bottom screen's framebuffer (stored a column at a time from the
+  // bottom, as save_screen reads it), for the in-game menu and the keyboard; the game's own bytes are kept the first
+  // time and put back by a null picture
+  const auto bottom_picture = [&](const pn_screen& s, std::vector<uint8_t>& kept, const uint8_t* rgba) {
+    static const uint32_t bpp[] = {4, 3, 2, 2, 2, 2, 2, 2};
+    const uint32_t f = s.format & 7, px = bpp[f], stride = s.stride ? s.stride : 240 * px, size = stride * 320;
+    if (!s.address) return;
+    if (kept.empty()) pn_sync_for_cpu(engine, s.address, size), pn_sync_for_cpu(engine, s.address, size);
+    uint8_t* fb = memory.physical(s.address, size);
+    if (!fb) return;
+    if (kept.empty()) kept.assign(fb, fb + size);
+    pn_cpu_wrote(engine, s.address, size); // before the write: what the GPU still owes memory there comes first
+    if (!rgba) std::memcpy(fb, kept.data(), size);
+    else
+      for (uint32_t x = 0; x < 320; ++x)
+        for (uint32_t y = 0; y < 240; ++y) {
+          const uint8_t* c = rgba + (y * 320 + x) * 4;
+          uint8_t* p = fb + x * stride + (239 - y) * px;
+          const uint16_t v = f == 2 ? uint16_t((c[0] >> 3) << 11 | (c[1] >> 2) << 5 | c[2] >> 3)
+                           : f == 3 ? uint16_t((c[0] >> 3) << 11 | (c[1] >> 3) << 6 | (c[2] >> 3) << 1 | 1)
+                                    : uint16_t((c[0] >> 4) << 12 | (c[1] >> 4) << 8 | (c[2] >> 4) << 4 | 15);
+          if (f == 0) p[0] = 0xFF, p[1] = c[2], p[2] = c[1], p[3] = c[0];
+          else if (f == 1) p[0] = c[2], p[1] = c[1], p[2] = c[0];
+          else p[0] = uint8_t(v), p[1] = uint8_t(v >> 8);
+        }
+    pn_cpu_flushed(engine, s.address, size); // the screen's picture made from these bytes is forgotten: made again
+  };
+#endif
 #if defined(_WIN32)
   static const char* watch_env = std::getenv("CTRN_WATCH_WRITE");
   if (watch_env) AddVectoredExceptionHandler(1, watch_writes), g_watch.kernel = &kernel, g_watch.module = &module;
@@ -1293,34 +1349,10 @@ int main(int argc, char** argv) {
           memory.write_any(0x1FF81080, &slider, 4);
         };
 #if defined(__ANDROID__)
-        // the menu's picture in the bottom screen's framebuffer (stored a column at a time from the bottom, as
-        // save_screen reads it), the game's own bytes kept and put back at the end
+        // the menu's picture in the bottom screen's framebuffer, the game's own bytes kept and put back at the end
         std::vector<uint8_t> kept;
-        host::overlay_show = [&](const uint8_t* rgba) {
-          static const uint32_t bpp[] = {4, 3, 2, 2, 2, 2, 2, 2};
-          const pn_screen& s = screens[1];
-          const uint32_t f = s.format & 7, px = bpp[f], stride = s.stride ? s.stride : 240 * px, size = stride * 320;
-          if (!s.address) return;
-          if (kept.empty()) pn_sync_for_cpu(engine, s.address, size), pn_sync_for_cpu(engine, s.address, size);
-          uint8_t* fb = memory.physical(s.address, size);
-          if (!fb) return;
-          if (kept.empty()) kept.assign(fb, fb + size);
-          pn_cpu_wrote(engine, s.address, size); // before the write: what the GPU still owes memory there comes first
-          if (!rgba) std::memcpy(fb, kept.data(), size);
-          else
-            for (uint32_t x = 0; x < 320; ++x)
-              for (uint32_t y = 0; y < 240; ++y) {
-                const uint8_t* c = rgba + (y * 320 + x) * 4;
-                uint8_t* p = fb + x * stride + (239 - y) * px;
-                const uint16_t v = f == 2 ? uint16_t((c[0] >> 3) << 11 | (c[1] >> 2) << 5 | c[2] >> 3)
-                                 : f == 3 ? uint16_t((c[0] >> 3) << 11 | (c[1] >> 3) << 6 | (c[2] >> 3) << 1 | 1)
-                                          : uint16_t((c[0] >> 4) << 12 | (c[1] >> 4) << 8 | (c[2] >> 4) << 4 | 15);
-                if (f == 0) p[0] = 0xFF, p[1] = c[2], p[2] = c[1], p[3] = c[0];
-                else if (f == 1) p[0] = c[2], p[1] = c[1], p[2] = c[0];
-                else p[0] = uint8_t(v), p[1] = uint8_t(v >> 8);
-              }
-          pn_cpu_flushed(engine, s.address, size); // the screen's picture made from these bytes is forgotten: made again
-        };
+        host::overlay_show = [&](const uint8_t* rgba) { bottom_picture(screens[1], kept, rgba); };
+        host::overlay_window = window;
 #endif
         const bool stay = host::overlay_run(settings_look, apply_in_game, [&](unsigned& buttons) {
           pn_input now{};
@@ -1356,11 +1388,19 @@ int main(int argc, char** argv) {
         {
           auto lock = kernel.lock();
           const auto screens = gsp.screens();
+#if defined(__ANDROID__)
+          // the keyboard's picture on the bottom screen, as the in-game menu's; its keys are touched there
+          std::vector<uint8_t> kept;
+          host::overlay_show = [&](const uint8_t* rgba) { bottom_picture(screens[1], kept, rgba); };
+#endif
           open = services.keyboard_answer(kernel, [&](host::KeyboardAsk& ask, std::u16string& text, int& button) {
             return host::keyboard_run(ask, text, button, [&](unsigned& buttons) {
               pn_input now{};
               const bool still = pn_window_poll(window, &now) != 0;
               buttons = now.buttons;
+#if defined(__ANDROID__)
+              host::overlay_touch = {now.touching != 0, now.touch_x, now.touch_y};
+#endif
               if (still) pn_window_present(window, screens.data());
               return still;
             });

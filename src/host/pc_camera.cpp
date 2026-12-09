@@ -101,6 +101,62 @@ void read_loop() {
   }
   running = false;
 }
+#elif defined(__ANDROID__)
+#include <SDL3/SDL.h>
+#include <cstring>
+
+namespace host::pc_camera {
+namespace {
+std::mutex mu;
+std::vector<uint8_t> picture;
+int pw = 0, ph = 0;
+std::atomic<bool> wanted{false}, running{false};
+std::thread reader_thread;
+
+// Android: a camera of the device through SDL, which asks the player's permission the first time (CAMERA in the
+// manifest): the one on the back (the console's outer cameras look away from the player), else the first. Read
+// while wanted, closed at the end
+void read_loop() {
+  int count = 0;
+  SDL_CameraID* ids = SDL_InitSubSystem(SDL_INIT_CAMERA) ? SDL_GetCameras(&count) : nullptr;
+  SDL_CameraID chosen = ids && count > 0 ? ids[0] : 0;
+  for (int i = 0; i < count; ++i)
+    if (SDL_GetCameraPosition(ids[i]) == SDL_CAMERA_POSITION_BACK_FACING) {
+      chosen = ids[i];
+      break;
+    }
+  SDL_Camera* camera = chosen ? SDL_OpenCamera(chosen, nullptr) : nullptr;
+  SDL_free(ids);
+  std::printf("[camera] %s%c", camera ? "the device's camera on" : "no camera on this device: black pictures", 10);
+  std::fflush(stdout);
+  std::vector<uint8_t> frame;
+  while (camera && wanted.load() && SDL_GetCameraPermissionState(camera) >= 0) {
+    SDL_Surface* got = SDL_AcquireCameraFrame(camera, nullptr); // none yet (or the permission still asked): waited for
+    if (!got) {
+      SDL_Delay(5);
+      continue;
+    }
+    if (SDL_Surface* rgb = SDL_ConvertSurface(got, SDL_PIXELFORMAT_RGB24)) {
+      frame.resize(size_t(rgb->w) * rgb->h * 3);
+      for (int y = 0; y < rgb->h; ++y)
+        std::memcpy(frame.data() + size_t(y) * rgb->w * 3, static_cast<const uint8_t*>(rgb->pixels) + size_t(y) * rgb->pitch, size_t(rgb->w) * 3);
+      {
+        std::lock_guard lock(mu);
+        picture.swap(frame), pw = rgb->w, ph = rgb->h;
+      }
+      SDL_DestroySurface(rgb);
+    }
+    SDL_ReleaseCameraFrame(camera, got);
+  }
+  if (camera) SDL_CloseCamera(camera);
+  {
+    std::lock_guard lock(mu);
+    picture.clear(), pw = ph = 0;
+  }
+  running = false;
+}
+#endif
+#if defined(_WIN32) || defined(__ANDROID__)
 } // namespace
 
 void run(bool on) {
@@ -135,9 +191,10 @@ bool latest(std::vector<uint8_t>& rgb, int& width, int& height) {
 
 } // namespace host::pc_camera
 
+
 #else
 namespace host::pc_camera {
-// shortcut: no camera on Android yet (black pictures), until the NDK's camera is read
+// shortcut: no camera elsewhere (black pictures)
 void run(bool) {}
 bool latest(std::vector<uint8_t>&, int&, int&) { return false; }
 } // namespace host::pc_camera

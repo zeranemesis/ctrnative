@@ -26,7 +26,7 @@ if (ANDROID)
   set_source_files_properties("${HOST_DIR}/main.cpp" PROPERTIES COMPILE_DEFINITIONS main=host_main)
   target_include_directories(ctrnative PRIVATE "${SDL3_INCLUDE}")
   target_link_libraries(ctrnative PRIVATE "${PICANATIVE_ANDROID_BUILD}/libpicanative_engine.so"
-                        "${PICANATIVE_ANDROID_BUILD}/SDL3/libSDL3.so" dl log android jnigraphics)
+                        "${PICANATIVE_ANDROID_BUILD}/SDL3/libSDL3.so" dl log android jnigraphics mediandk)
 else ()
   add_executable(ctrnative ${HOST_SOURCES})
   # the engine's C interface, its DLLs next to the host

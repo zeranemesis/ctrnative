@@ -105,9 +105,67 @@ void take(int16_t* out, uint32_t count, double rate) {
 
 } // namespace host::pc_mic
 
+#elif defined(__ANDROID__)
+#include <SDL3/SDL.h>
+
+namespace host::pc_mic {
+namespace {
+constexpr int kRate = 32000;
+std::mutex mu;
+std::atomic<SDL_AudioStream*> opened{nullptr}; // the device's recording, handed out at the rate the game last asked
+double out_rate = 0;
+bool wanted = false;
+std::thread opener;
+} // namespace
+
+// Android: the device's microphone through SDL, which asks the player's permission the first time (RECORD_AUDIO in
+// the manifest); refused or none: silence. Opened and closed on a thread of its own: SDL asks through Java, and a
+// game's thread (run on a stack of the host's making) cannot be attached to it (the app was ended: 2026-12-07)
+void run(bool on) {
+  std::lock_guard lock(mu);
+  if (on == wanted) return;
+  wanted = on;
+  if (opener.joinable()) opener.join();
+  opener = std::thread([on] {
+    if (!on) {
+      SDL_DestroyAudioStream(opened.exchange(nullptr));
+      return;
+    }
+    const SDL_AudioSpec spec{SDL_AUDIO_S16, 1, kRate};
+    SDL_AudioStream* made = SDL_InitSubSystem(SDL_INIT_AUDIO) ? SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_RECORDING, &spec, nullptr, nullptr) : nullptr;
+    if (made) SDL_ResumeAudioStreamDevice(made);
+    std::printf("[mic] %s%c", made ? "the device's microphone on" : "no microphone (or not allowed): silence", 10);
+    opened = made;
+  });
+  if (on) out_rate = kRate;
+  else opener.join(); // off: closed before the game goes on (take reads it under this lock)
+}
+
+void take(int16_t* out, uint32_t count, double rate) {
+  std::lock_guard lock(mu);
+  int got = 0;
+  if (SDL_AudioStream* stream = opened.load()) {
+    if (rate != out_rate && rate >= 1000) { // SDL resamples to the game's rate
+      const SDL_AudioSpec to{SDL_AUDIO_S16, 1, static_cast<int>(rate)};
+      SDL_SetAudioStreamFormat(stream, nullptr, &to);
+      out_rate = rate;
+    }
+    // at most a quarter second waiting: the game hears what is said now, not long ago
+    static int16_t old[4096];
+    for (int waiting = SDL_GetAudioStreamAvailable(stream) / 2; waiting > static_cast<int>(out_rate / 4) + static_cast<int>(count);) {
+      const int dropped = SDL_GetAudioStreamData(stream, old, std::min(waiting - static_cast<int>(out_rate / 4), 4096) * 2) / 2;
+      if (dropped <= 0) break;
+      waiting -= dropped;
+    }
+    got = std::max(0, SDL_GetAudioStreamData(stream, out, static_cast<int>(count) * 2) / 2);
+  }
+  std::memset(out + got, 0, (count - static_cast<uint32_t>(got)) * sizeof *out);
+}
+} // namespace host::pc_mic
+
 #else
 namespace host::pc_mic {
-// shortcut: no microphone on Android yet (silence), until AAudio records
+// shortcut: no microphone elsewhere (silence)
 void run(bool) {}
 void take(int16_t* out, uint32_t count, double) { std::memset(out, 0, count * sizeof *out); }
 } // namespace host::pc_mic

@@ -6,6 +6,7 @@
 #include <ctime>
 #include <deque>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <thread>
 
@@ -13,6 +14,8 @@
 #include <fcntl.h>
 #include <io.h>
 extern char** _environ;
+#else
+#include <unistd.h> // environ
 #endif
 
 namespace host::report {
@@ -72,6 +75,8 @@ void start(const std::string& rom, const std::string& module) {
   tee(0, 1, stdout), tee(1, 2, stderr);
   g_on = true;
   std::atexit(finish); // whichever way main returns
+#elif defined(__ANDROID__)
+  g_on = true; // the output is a file there (host.log, android.cpp): read back for a report
 #endif
 }
 
@@ -89,9 +94,20 @@ void finish() {
 }
 
 std::string write(const std::string& reason) {
-#if defined(_WIN32)
   if (!g_on) return {};
+#if defined(_WIN32)
   finish(); // everything written so far kept; what follows goes straight to the original output
+  char** variables = _environ;
+#else
+  // Android: host.log holds the whole output, but only until the app starts again: its end read back and kept
+  g_on = false;
+  std::fflush(stdout), std::fflush(stderr);
+  {
+    std::ifstream log("/proc/self/fd/1");
+    for (std::string line; std::getline(log, line);) line += '\n', keep(0, line.data(), int(line.size()));
+  }
+  char** variables = environ;
+#endif
   namespace fs = std::filesystem;
   std::error_code ignored;
   fs::path dir;
@@ -107,7 +123,7 @@ std::string write(const std::string& reason) {
   if (!out) return {};
   std::fprintf(out, "Rapport de plantage ctrnative\nDate : %s\nJeu : %s\nModule : %s\nHote construit le : %s %s\nCause : %s\n\nReglages :\n",
                stamp, g_rom.c_str(), g_module.c_str(), __DATE__, __TIME__, reason.c_str());
-  for (char** e = _environ; e && *e; ++e)
+  for (char** e = variables; e && *e; ++e)
     if (!std::strncmp(*e, "CTRN_", 5) || !std::strncmp(*e, "PN_", 3)) std::fprintf(out, "  %s\n", *e);
   std::lock_guard<std::mutex> lock(g_mutex);
   std::fprintf(out, "\nLes %zu dernieres lignes ecrites par l'hote :\n", g_lines.size());
@@ -118,10 +134,6 @@ std::string write(const std::string& reason) {
   std::fprintf(stderr, "[host] crash report: %s\n", path.string().c_str());
   std::fflush(stderr);
   return path.string();
-#else
-  (void)reason;
-  return {}; // shortcut: Android keeps the whole output in host.log already, no report file there yet
-#endif
 }
 
 } // namespace host::report

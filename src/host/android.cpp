@@ -179,6 +179,14 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int, char**) {
   setenv("CTRN_USER_DIR", (game + "/user").c_str(), 0);
   setenv("PICANATIVE_CACHE_DIR", (game + "/cache").c_str(), 0);
   setenv("CTRN_SYSDATA", (base + "/sysdata").c_str(), 0); // the console's system data: <title id>.romfs (the PC's sysdata folders)
+  // the player's amiibo dumps (the in-game menu goes through them) and the crash reports: one folder each for every game
+  setenv("CTRN_AMIIBO_DIR", (base + "/amiibo").c_str(), 0);
+  setenv("CTRN_REPORT_DIR", (base + "/rapports-plantage").c_str(), 0);
+  setenv("PN_PAD_MAP", (base + "/manette.txt").c_str(), 0); // the gamepad's buttons the player chose, for every game
+  {
+    std::error_code ignored;
+    std::filesystem::create_directories(base + "/amiibo", ignored);
+  }
   setenv("CTRN_LAYOUT", "large", 0); // the Thor's 16:9 screen: the top screen large, the bottom one beside it
   // the module is found by name in the app's libraries; shaders.pnvs and pipelines.pnpl, beside its name, in the game's folder
   if (chdir(game.c_str()) != 0) std::printf("[android] %s: no such folder, shaders and pipelines not kept\n", game.c_str());
