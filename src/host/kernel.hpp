@@ -204,7 +204,10 @@ public:
   // what the more urgent threads do meanwhile (the GPU's interrupts it brings, handled at once; the sound thread they
   // held up a whole audio frame lost a buffer's end, Pokémon X's stream then added a buffer still queued: a frozen
   // game). Less urgent threads still move time on (one polling memory waits for it)
-  void set_time_still(const Thread* drawing) { time_still_ = drawing; }
+  // `self`, the thread asking (the drawing one): its slice so far is charged as it ran, still or not; charged at the
+  // slice's end by what held then, an image's whole drawing was (Pokémon Super Mystery Dungeon: steps of one refresh
+  // became two, 795 steps in 1500 refreshes against 855)
+  void set_time_still(const Thread* drawing, Thread& self);
   bool still_for(const Thread& t) const { return time_still_ && t.priority <= time_still_->priority; }
   // the percentage of the system core the application's threads may have (APT SetAppCpuTimeLimit), with the lock
   uint32_t core1_limit = 0;

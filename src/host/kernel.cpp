@@ -1257,6 +1257,15 @@ void Kernel::fit_slice(Thread& self) {
   self.grant = static_cast<int32_t>(std::clamp<uint64_t>(cycles, kBudget / 256, kBudget));
 }
 
+void Kernel::set_time_still(const Thread* drawing, Thread& self) {
+  if (virtual_ && drawing != time_still_) {
+    const int32_t left = std::clamp<int32_t>(self.ctx.budget, 0, self.grant);
+    if (!still_for(self)) vt_ns_ += cycles_ns(self.grant - left);
+    self.grant = left; // the slice ends where it did: what is left of it is charged from here
+  }
+  time_still_ = drawing;
+}
+
 void Kernel::end_thread(Thread& thread) {
   thread.state = Thread::State::Dead;
   thread.waiting.clear();
