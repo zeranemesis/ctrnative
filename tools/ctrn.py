@@ -1049,6 +1049,8 @@ ENGINE_PROFILES = {
     0x0004000000137800: ("pdz_144hz.c",       30),  # Puzzle & Dragons Z + Super Mario Bros. Edition (EUR)
     0x00040000000D0900: ("art_academy_144hz.c", 60),  # Pokemon Art Academy (EUR)
     0x0004000000167800: ("ykw1_144hz.c",      30),  # Yo-kai Watch (EUR)
+    0x000400000019AB00: ("ykw2_144hz.c",      30),  # Yo-kai Watch 2 Bony Spirits (EUR)
+    0x000400000019AC00: ("ykw2_144hz.c",      30),  # Yo-kai Watch 2 Fleshy Souls (EUR), same code
 }
 
 
