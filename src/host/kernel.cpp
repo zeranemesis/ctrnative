@@ -2276,6 +2276,9 @@ void Kernel::svc(Thread& self, uint32_t number) {
     break;
   }
   case 0x3C: { // Break
+    // who broke: the game's abort, an unhandled exception's terminate, a failed assertion each call it from their own place
+    std::fprintf(stderr, "[kernel] svcBreak(%u) from lr %08x (last dispatch %08x), r1-r3 %08x %08x %08x\n", r[0], r[14],
+                 self.last_pc, r[1], r[2], r[3]);
     char why[64];
     std::snprintf(why, sizeof why, "the game broke (svcBreak %u)", r[0]);
     stop(why);
@@ -2283,6 +2286,12 @@ void Kernel::svc(Thread& self, uint32_t number) {
     return;
   }
   case 0x3D: // OutputDebugString(text, length): nothing on a retail console (no debugger to read it)
+    static const bool shown = std::getenv("CTRN_DEBUG_STRINGS") != nullptr;
+    if (shown && r[1] && r[1] < 4096) { // to read what a game says before it breaks
+      std::string text(r[1], '\0');
+      memory_.read(r[0], text.data(), r[1]);
+      std::fprintf(stderr, "[game] %s\n", text.c_str());
+    }
     break;
   case 0xFF: // not a console svc: the bridge's time slice ran out inside decompiled code
     give_way(self, lock);

@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
 /* what the record pass changes of its own state is put back before each image's record pass as the step's own found
  * it, and after the last as the step left it: the 2D sprites' count (0x009567E0), nngx's state (0x00AC9FE0, its
@@ -330,6 +331,102 @@ RECOMP_OVERRIDE(0x00193D34) {
     CALL(RECOMP_ORIGINAL(0x00193D34));
 }
 
+/* the effects' particles: f_007D8500 and f_007D8308 build a particle's four corners (r2) at each draw, from what the
+ * step's logic left in it once a step: its age (+0x14, 16.16), life left, scale, turn (+0x5C), places and alphas, from
+ * +0x18 to +0x1C0. A particle keeps its slot from a step to the next (the intro's halo: 18 to 25 of them, turning). In
+ * an image before the last, each one the step before drew too (its age one step older) has each of its floats that
+ * moved put where it was at the image's time, between the step before's and the step's, then given back (a word that
+ * is no float of a sane size, a pointer or a count, left as it is); one born this step is drawn as the step left it */
+enum { PMD_PTCL = 1024, PMD_PTCL_AGE = 0x14u, PMD_PTCL_FROM = 0x18u, PMD_PTCL_F = (0x1C4 - 0x18) / 4, PMD_PTCL_TURN = 0x5Cu };
+#define g_pmd_ptcl_at(f) (PMD_PTCL_FROM + (f) * 4u)
+static int pmd_sane(float x) { const float m = fabsf(x); return x == 0.0f || (m >= 1e-6f && m <= 1e5f); }
+struct pmd_ptcl { uint32_t addr, step[2], age[2], v[2][PMD_PTCL_F]; }; /* [1]: the step's, [0]: the step before's */
+static struct pmd_ptcl g_pmd_ptcl[PMD_PTCL];
+static uint32_t g_pmd_stepno = 0u;
+static float g_pmd_alpha = 1.0f;
+/* before the build: the particle's values kept (the step's own draw) or placed at the image's time; 1: to give back */
+static int pmd_ptcl_in(Context *ctx, struct pmd_ptcl **out) {
+    const uint32_t p = ctx->r[2], age = mem_read32(ctx, p + PMD_PTCL_AGE);
+    struct pmd_ptcl *e = *out = &g_pmd_ptcl[(p >> 7) & (PMD_PTCL - 1u)];
+    if (!g_pmd_adding) { /* the step's own draw: its values kept, the step before's moved down */
+        if (e->addr != p) memset(e, 0, sizeof *e), e->addr = p;
+        if (e->step[1] != g_pmd_stepno) {
+            e->step[0] = e->step[1], e->age[0] = e->age[1];
+            memcpy(e->v[0], e->v[1], sizeof e->v[0]);
+        }
+        e->step[1] = g_pmd_stepno, e->age[1] = age;
+        for (uint32_t f = 0; f < PMD_PTCL_F; ++f) e->v[1][f] = mem_read32(ctx, p + g_pmd_ptcl_at(f));
+        return 0;
+    }
+    if (e->addr != p || e->step[1] != g_pmd_stepno || e->step[0] + 1u != g_pmd_stepno || e->age[1] != age ||
+        age <= e->age[0] || age - e->age[0] > 0x40000u)
+        return 0;
+    for (uint32_t f = 0; f < PMD_PTCL_F; ++f) {
+        const float a = pmd_f(e->v[0][f]), b = pmd_f(e->v[1][f]);
+        if (e->v[0][f] != e->v[1][f] && pmd_sane(a) && pmd_sane(b) && fabsf(b - a) < (g_pmd_ptcl_at(f) == PMD_PTCL_TURN ? 3.0f : 64.0f))
+            mem_write32(ctx, p + g_pmd_ptcl_at(f), pmd_bits(a + (b - a) * g_pmd_alpha));
+    }
+    return 1;
+}
+static void pmd_ptcl_out(Context *ctx, const struct pmd_ptcl *e) {
+    for (uint32_t f = 0; f < PMD_PTCL_F; ++f) mem_write32(ctx, e->addr + g_pmd_ptcl_at(f), e->v[1][f]);
+}
+/* a particle's six vertices (36 bytes each) go to one of two buffers, the other one at each image: the step's images all
+ * run at its end (f_00790248), so the images drawn after one take its buffer again. The vertices each image wrote, kept
+ * (slot 0: the step's own, 1 + k: the k-th image before it), put back just before its list runs */
+enum { PMD_VIMG = 10, PMD_VBLK = 1024, PMD_VBYTES = 0x40000 };
+struct pmd_vimg { uint32_t gen, n, used, at[PMD_VBLK], len[PMD_VBLK]; uint8_t bytes[PMD_VBYTES]; };
+static struct pmd_vimg g_pmd_vimg[PMD_VIMG];
+static uint32_t g_pmd_vslot = 0u, g_pmd_vout = 0u, g_pmd_vstride = 0u, g_pmd_vgen[PMD_VIMG];
+RECOMP_OVERRIDE(0x007D8224) { /* the corners written: where, and the vertices' size */
+    if (!g_pmd_vout) g_pmd_vout = ctx->r[1], g_pmd_vstride = mem_read32(ctx, ctx->r[13] + 0xCu);
+    CALL(RECOMP_ORIGINAL(0x007D8224));
+}
+static void pmd_vkeep(Context *ctx) {
+    struct pmd_vimg *v = &g_pmd_vimg[g_pmd_vslot];
+    if (v->gen != g_pmd_gen) v->gen = g_pmd_gen, v->n = v->used = 0u;
+    const uint32_t len = 6u * g_pmd_vstride;
+    if (!g_pmd_vout || g_pmd_vstride < 12u || g_pmd_vstride > 64u || v->n == PMD_VBLK || v->used + len > PMD_VBYTES) return;
+    v->at[v->n] = g_pmd_vout, v->len[v->n++] = len, v->used += len;
+}
+/* the vertices as the image's draw left them: its colours and texture places are written after the corners */
+static void pmd_vsnap(Context *ctx, uint32_t slot, uint32_t gen) {
+    struct pmd_vimg *v = &g_pmd_vimg[slot];
+    if (v->gen != gen) return;
+    for (uint32_t b = 0, o = 0; b < v->n; o += v->len[b++])
+        for (uint32_t i = 0; i < v->len[b]; ++i) v->bytes[o + i] = mem_read8(ctx, v->at[b] + i);
+}
+static void pmd_vput(Context *ctx, uint32_t slot, uint32_t gen) {
+    const struct pmd_vimg *v = &g_pmd_vimg[slot];
+    if (slot >= PMD_VIMG || v->gen != gen) return;
+    for (uint32_t b = 0, o = 0; b < v->n; o += v->len[b++])
+        for (uint32_t i = 0; i < v->len[b]; ++i) mem_write8(ctx, v->at[b] + i, v->bytes[o + i]);
+}
+RECOMP_OVERRIDE(0x007D8500) {
+    struct pmd_ptcl *e;
+    const int back = pmd_ptcl_in(ctx, &e);
+    CALL(RECOMP_ORIGINAL(0x007D8500));
+    if (back) pmd_ptcl_out(ctx, e);
+}
+RECOMP_OVERRIDE(0x007D8308) {
+    struct pmd_ptcl *e;
+    const int back = pmd_ptcl_in(ctx, &e);
+    CALL(RECOMP_ORIGINAL(0x007D8308));
+    if (back) pmd_ptcl_out(ctx, e);
+}
+/* f_007DAA40 / f_007DAA8C: a particle's corners built (f_007D8308 / f_007D8500), its last two vertices copied from
+ * them (f_007DA9FC): its six vertices as the image leaves them */
+RECOMP_OVERRIDE(0x007DAA40) {
+    g_pmd_vout = 0u;
+    CALL(RECOMP_ORIGINAL(0x007DAA40));
+    pmd_vkeep(ctx);
+}
+RECOMP_OVERRIDE(0x007DAA8C) {
+    g_pmd_vout = 0u;
+    CALL(RECOMP_ORIGINAL(0x007DAA8C));
+    pmd_vkeep(ctx);
+}
+
 RECOMP_OVERRIDE(0x006502F4) {
     const uint32_t a0 = ctx->r[0], a1 = ctx->r[1], saved_lr = ctx->r[14];
     if (g_pmd_inner || saved_lr != PMD_RECORD_LR) {
@@ -369,7 +466,7 @@ RECOMP_OVERRIDE(0x006502F4) {
     ctx->r[1] = g_pmd_count;
     ctx->r[12] = 52u;
     SVC(0x006502F4u, 0xF0u);
-    ++g_pmd_gen;
+    ++g_pmd_gen, ++g_pmd_stepno;
     g_pmd_inner = 1u, g_pmd_draw = 1u;
     ctx->r[0] = a0, ctx->r[1] = a1, ctx->r[2] = ctx->r[3] = 0u;
     g_pmd_region[2][0] = mem_read32(ctx, PMD_DISPLAY_PTR);
@@ -421,6 +518,8 @@ RECOMP_OVERRIDE(0x00665ECC) {
     if (mem_read32(ctx, PMD_DISPLAY_PTR) != g_pmd_region[2][0]) g_pmd_spans_ok = 0u; /* never seen */
     pmd_snap(ctx, g_pmd_after);
     pmd_spans();
+    g_pmd_vgen[0] = g_pmd_gen;
+    pmd_vsnap(ctx, 0u, g_pmd_gen);
     g_pmd_adding = 1u;
     for (uint32_t sub = 0; sub + 1u < count && g_pmd_spans_ok && at + need <= room && header[3] == header[5]; ++sub) {
         ctx->r[0] = sub;
@@ -428,12 +527,15 @@ RECOMP_OVERRIDE(0x00665ECC) {
         ctx->r[12] = 52u;
         SVC(0x00665ECCu, 0xF0u);
         const float alpha = pmd_f(ctx->r[0]); /* the image's place between the step before and the step */
+        g_pmd_alpha = alpha;
         for (uint32_t k = 0; k < g_pmd_nspans; ++k)
             for (uint32_t i = g_pmd_span[k][0]; i < g_pmd_span[k][1]; ++i)
                 *pmd_at(ctx, i) = g_pmd_before[i];
         mem_write32(ctx, list + 0xCu, at), mem_write32(ctx, list + 0x14u, at);
         mem_write32(ctx, PMD_CURSOR, base + at);
         ++g_pmd_gen;
+        g_pmd_vslot = 1u + g_pmd_pending < PMD_VIMG - 1u ? 1u + g_pmd_pending : PMD_VIMG - 1u; /* the last: never put back */
+        if (g_pmd_vslot < PMD_VIMG - 1u) g_pmd_vgen[g_pmd_vslot] = g_pmd_gen;
         g_pmd_inner = 1u, g_pmd_draw = 1u;
         /* no 2D drawn: its layers are the step's own (below), and its drawing moves the text's fades on */
         if (g_pmd_2d) mem_write32(ctx, g_pmd_2d + PMD_2D_COUNT, 0u);
@@ -456,7 +558,8 @@ RECOMP_OVERRIDE(0x00665ECC) {
                 mem_write32(ctx, list + 0x20u, before + n2);
             }
         }
-        g_pmd_draw = 0u, g_pmd_inner = 0u;
+        if (g_pmd_vslot < PMD_VIMG - 1u) pmd_vsnap(ctx, g_pmd_vslot, g_pmd_gen);
+        g_pmd_draw = 0u, g_pmd_inner = 0u, g_pmd_vslot = 0u;
         if (!ok) return;
         const uint32_t n = mem_read32(ctx, list + 0x20u), arr = mem_read32(ctx, list + 0x18u), end = mem_read32(ctx, list + 0xCu);
         const uint32_t mine = n > own_n ? n - own_n : 0u;
@@ -508,6 +611,12 @@ RECOMP_OVERRIDE(0x00790248) {
             ctx->r[12] = 52u;
             SVC(0x00790248u, 0xF0u);
             const uint32_t nj = pmd_jobs(g_pmd_kept[k], g_pmd_kept_n[k]);
+            if (1u + k < PMD_VIMG - 1u) { /* its particles' vertices, the lists before run first (a quiet job 0x101) */
+                for (uint32_t w = 0; w < 8u; ++w) mem_write32(ctx, scratch + w * 4u, w ? 0u : 0x101u);
+                ctx->r[0] = scratch, ctx->r[12] = 80u;
+                SVC(0x00790248u, 0xF0u);
+                pmd_vput(ctx, 1u + k, g_pmd_vgen[1u + k]);
+            }
             ctx->r[12] = 75u; /* the bottom screen: the last picture made */
             SVC(0x00790248u, 0xF0u);
             for (uint32_t j = 0; j < nj; ++j) {
@@ -522,6 +631,10 @@ RECOMP_OVERRIDE(0x00790248) {
             ctx->r[12] = 54u;
             SVC(0x00790248u, 0xF0u);
         }
+        for (uint32_t w = 0; w < 8u; ++w) mem_write32(ctx, scratch + w * 4u, w ? 0u : 0x101u);
+        ctx->r[0] = scratch, ctx->r[12] = 80u;
+        SVC(0x00790248u, 0xF0u);
+        pmd_vput(ctx, 0u, g_pmd_vgen[0]);
         ctx->r[0] = g_pmd_count - 1u; /* the step's own image again */
         ctx->r[1] = g_pmd_count;
         ctx->r[12] = 52u;
