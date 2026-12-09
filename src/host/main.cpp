@@ -5,6 +5,7 @@
 #include "profiler.hpp"
 #include "cheats.hpp"
 #include "dsp.hpp"
+#include "csnd.hpp"
 #include "engine_interp.hpp"
 #include "gfx_native.hpp"
 #include "gsp.hpp"
@@ -664,11 +665,13 @@ int main(int argc, char** argv) {
   gsp.set_stereo(settings_look.stereo != 0);
   engine_interp.set_subframe_mode_callback([&](bool on) { pn_engine_set_subframe_mode(engine, on ? 1 : 0); });
   host::Dsp dsp(kernel);
+  host::Csnd csnd(kernel);
   host::Y2r y2r;
   host::native = {&kernel, &gsp, &dsp, &services}; // the native API the platform layer calls
   kernel.set_services([&](host::Kernel& k, host::Thread& t, const std::string& name, uint32_t* command) {
     if (name == "gsp::Gpu") return gsp.handle(t, command);
     if (name == "dsp::DSP") return dsp.handle(t, command);
+    if (name == "csnd:SND") return csnd.handle(t, command);
     if (name == "y2r:u") return y2r.handle(k, command);
     return services.handle(k, t, name, command) || services.answer_neutrally(name, command);
   });
@@ -1033,6 +1036,7 @@ int main(int argc, char** argv) {
           auto lock = kernel.lock();
           dsp.audio_frame();
           samples = dsp.take_output();
+          csnd.mix(samples); // the CSND unit's channels, on the same codec
           kernel.wake();
         }
         if (window && !samples.empty())
