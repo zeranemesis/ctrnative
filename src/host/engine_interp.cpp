@@ -1723,7 +1723,10 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
   // FAST PATH for pure GPU-replayed command lists on sub = 1..K-1:
   // ONLY used when pure_replay_ is true (command list bytes are immutable across sub-frames).
   // CPU-rebuilt command lists (OoT3D, MM3D, etc.) always run the full scan and record curr_cl_* on is_last_.
-  if (pure_replay_ && cur_sub_idx_ > 0u && pass < pass_cache_.size()) {
+  // the same with native 51's mode 10 for the images before the step's own when the game drew each at the same place
+  // (Super Pokemon Rumble: each put there before it runs): the same list but the matrices the natives placed, the
+  // first image's scan done again at each cost 0.4 ms (the step's own, elsewhere, is scanned in full as before)
+  if ((pure_replay_ || (placed_by_step_ && !is_last_)) && cur_sub_idx_ > 0u && pass < pass_cache_.size()) {
     const PassCache& pc = pass_cache_[pass];
     if (pc.valid && pc.phys_addr == phys_addr && pc.size == size) {
       if (!placed()) return false; // curr_cl_* already recorded on sub == 0, alpha == 1.0 needs no patch
@@ -1781,8 +1784,10 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
   // FULL SCAN PATH:
   // - In pure_replay_ mode: runs on sub == 0 to build pass_cache_ and populate curr_cl_* once per tick.
   // - In CPU-rebuilt mode (OoT3D, MM3D, etc.): runs on every sub-frame and records curr_cl_* ONLY on is_last_.
-  const bool build_cache = pure_replay_ && !is_last_ && cur_sub_idx_ == 0u;
-  const bool record_curr = is_last_ || build_cache;
+  // - With mode 10 (placed_by_step_): on the first image before the step's own, for the images after it at the same
+  //   place; the step's values recorded from the step's own list only (is_last_), as before.
+  const bool build_cache = (pure_replay_ || placed_by_step_) && !is_last_ && cur_sub_idx_ == 0u;
+  const bool record_curr = is_last_ || (build_cache && pure_replay_);
   const uint32_t patch_start = static_cast<uint32_t>(active_cmd_patches_.size());
   uint32_t hits_in_pass = 0;
 
