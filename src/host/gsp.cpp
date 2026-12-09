@@ -349,6 +349,16 @@ void Gsp::run_quiet(uint32_t id, const uint32_t* d) {
     }
     return;
   }
+  if (id == 0x00) { // RequestDma, as run_ring does, without its interrupt: the textures a step's list sends before its
+    // draws, sent before its images drawn ahead of it (Super Pokemon Rumble entering an area)
+    Memory& m = kernel_.memory();
+    std::vector<uint8_t> bytes(d[2]);
+    pn_sync_for_cpu(engine_, physical(d[0]), d[2]);
+    pn_cpu_wrote(engine_, physical(d[1]), d[2]);
+    m.read(d[0], bytes.data(), d[2]);
+    m.write(d[1], bytes.data(), d[2]);
+    return;
+  }
   Job job{};
   job.id = id;
   std::copy(d, d + 7, job.d);

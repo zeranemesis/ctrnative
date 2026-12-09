@@ -82,6 +82,9 @@ static inline int spr_call_arm(Context *ctx, uint32_t entry) {
 static int spr_job(const uint32_t *r, uint32_t *j) {
     for (uint32_t w = 0; w < 8u; ++w) j[w] = 0u;
     switch (r[0] & 0xFFu) {
+    case 0u: /* a copy to the GPU's memory (source, destination, size) */
+        j[0] = 0x00u, j[1] = r[1], j[2] = r[2], j[3] = r[3];
+        return 1;
     case 1u:
         j[0] = 0x01u, j[1] = r[1], j[2] = r[2];
         return 1;
@@ -341,7 +344,12 @@ static void spr_images(Context *ctx, double deadline) {
         for (uint32_t w = 0; w < SPR_REQ_WORDS; ++w) reqs[k * SPR_REQ_WORDS + w] = mem_read32(ctx, arr + (k * SPR_REQ_WORDS + w) * 4u);
     g_spr_reqs_n = n, g_spr_reqs_sum = 0u;
     for (uint32_t k = 0; k < n * SPR_REQ_WORDS && n <= SPR_REQS; ++k) g_spr_reqs_sum = g_spr_reqs_sum * 31u + reqs[k];
-    const uint32_t top_end = n && n <= SPR_REQS && (reqs[0] & 0xFFu) == 1u && reqs[1] == base ? reqs[2] : 0u;
+    /* the top screen's commands: first, or after the copies to the GPU's memory of a step that sends new textures (an
+     * area entered: its images were all left out, a hole of 35 ms) */
+    uint32_t f = 0u;
+    while (f < n && n <= SPR_REQS && (reqs[f * SPR_REQ_WORDS] & 0xFFu) == 0u) ++f;
+    const uint32_t top_end = n && n <= SPR_REQS && f < n && (reqs[f * SPR_REQ_WORDS] & 0xFFu) == 1u &&
+                             reqs[f * SPR_REQ_WORDS + 1u] == base ? reqs[f * SPR_REQ_WORDS + 2u] : 0u;
     if (!top_end || top_end < g_spr_s1 || top_end - g_spr_s1 > SPR_TAIL_ROOM - 8u || used > g_spr_first ||
         mem_read32(ctx, list + 0x2Cu) != 0x300u) {
         if (getenv("SPRT")) {
@@ -352,6 +360,14 @@ static void spr_images(Context *ctx, double deadline) {
         pending = 0u;
     } /* not laid out as this game's, or the render wrote over the images: the step is one image */
     if (g_spr_budget < 0) g_spr_budget = getenv("CTRN_FIXED_STEP") || getenv("SPRNOB") ? 0 : 1;
+    /* those copies first, once: the images draw with what they send, as the step's own does (its list sends them again) */
+    for (uint32_t q = 0; q < f && pending; ++q) {
+        spr_job(reqs + q * SPR_REQ_WORDS, g_spr_jobs[0]);
+        for (uint32_t w = 0; w < 8u; ++w) mem_write32(ctx, scratch + w * 4u, g_spr_jobs[0][w]);
+        ctx->r[0] = scratch;
+        ctx->r[12] = 80u;
+        SVC(0x0032A234u, 0xF0u);
+    }
     const double t0 = spr_now_ms();
     uint32_t k = 0;
     for (; k < pending; ++k) {
@@ -370,9 +386,9 @@ static void spr_images(Context *ctx, double deadline) {
         if ((end - g_spr_at[k] + top_end - g_spr_s1) & 8u) mem_write32(ctx, base + end, 0u), mem_write32(ctx, base + end + 4u, 0u), end += 8u;
         for (uint32_t o = g_spr_s1; o < top_end; o += 4u) mem_write32(ctx, base + end + o - g_spr_s1, mem_read32(ctx, base + o));
         uint32_t mine[SPR_REQS * SPR_REQ_WORDS], m = 0u;
-        for (uint32_t w = 0; w < SPR_REQ_WORDS; ++w) mine[w] = reqs[w];
+        for (uint32_t w = 0; w < SPR_REQ_WORDS; ++w) mine[w] = reqs[f * SPR_REQ_WORDS + w];
         mine[1] = base + g_spr_at[k], mine[2] = end + top_end - g_spr_s1 - g_spr_at[k];
-        for (uint32_t q = 1; q < n; ++q) { /* the top screen's transfers, up to the bottom screen's commands */
+        for (uint32_t q = f + 1u; q < n; ++q) { /* the top screen's transfers, up to the bottom screen's commands */
             if ((reqs[q * SPR_REQ_WORDS] & 0xFFu) != 3u) break;
             ++m;
             for (uint32_t w = 0; w < SPR_REQ_WORDS; ++w) mine[m * SPR_REQ_WORDS + w] = reqs[q * SPR_REQ_WORDS + w];
