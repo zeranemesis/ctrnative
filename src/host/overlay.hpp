@@ -2,6 +2,7 @@
 // paused, each change applied at once. Windows: a window of its own over the game's,
 // drawn by GDI. Android: a picture on the bottom screen.
 #pragma once
+struct pn_window; // picanative's window (api.h)
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -20,6 +21,7 @@ struct Look {
   int ssaa = 1;       // 1 or 2: drawn at scale * ssaa, shown at scale (each pixel the average of 2x2)
   int target_fps = 0; // 0: Original (native 30/60 Hz), 60, 120, or 144 FPS
   int interp_mode = 0; // pn_window_set_interp_mode: 0 smooth SLERP, 1 balanced, 2 low-latency
+  std::wstring amiibo; // the dump of the amiibo on the console's reader (Windows); empty: none
 };
 
 // true when the menu was just asked for: F1 over the game's window (Windows), Start and Select held together
@@ -33,6 +35,11 @@ bool overlay_run(Look& look, const std::function<void(const Look&)>& apply, cons
 // Android: the menu is a picture of the bottom screen (320x240, bytes R G B A) the host puts in the game's own
 // framebuffer; null puts the game's picture back. Set by main.cpp
 extern std::function<void(const uint8_t*)> overlay_show;
+// the game's window, for the menu's gamepad row (pn_window_pad_*): set by main.cpp
+extern ::pn_window* overlay_window;
+// the bottom screen's touch as the keyboard's frame last read it (main.cpp), in the screen's pixels
+struct Touch { bool down = false; int x = 0, y = 0; };
+extern Touch overlay_touch;
 #endif
 
 // the console's software keyboard, as a game opens it: what it shows and allows
@@ -43,10 +50,11 @@ struct KeyboardAsk {
   bool numbers = false, password = false, multiline = false;
   int valid = 0; // what the right button accepts: 0 anything, 1 not empty, 2 not empty nor blank, 3 not blank, 4 full length
 };
-// true when the keyboard can be shown over the game's window (Windows)
+// true when the keyboard can be shown: over the game's window (Windows), on the bottom screen (Android)
 bool keyboard_available();
-// the keyboard over the game's window, typed on the PC's keyboard: text, and the button pressed (its index from
-// the left); false once the game's window is closed. frame as for overlay_run
+// the keyboard over the game's window, typed on the PC's keyboard (Android: keys drawn on the bottom screen,
+// touched): text, and the button pressed (its index from the left); false once the game's window is closed. frame as
+// for overlay_run
 bool keyboard_run(const KeyboardAsk& ask, std::u16string& text, int& button, const std::function<bool(unsigned& buttons)>& frame);
 
 } // namespace host

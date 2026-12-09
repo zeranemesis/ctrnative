@@ -87,9 +87,14 @@ private:
   // a camera port's picture at the next refresh, into the game's buffer
   void camera_picture(Kernel& kernel, unsigned port);
 
-  // the console's settings (as the runtime had them for Zakuro)
-  static constexpr uint8_t kRegionEurope = 2;
 public:
+  // the console's settings: its region (CFG's: 2 Europe, set by main from the game's, console_region in tr.hpp), its
+  // country as that region's (the United States, the United Kingdom...)
+  uint8_t region = 2;
+  uint8_t country() const {
+    static const uint8_t kCountry[7] = {1, 49, 110, 65, 160, 136, 128};
+    return region < 7 ? kCountry[region] : 110;
+  }
   uint8_t language = 2; // CFG's: 2 French; set by main from the player's (console_language in tr.hpp)
 private:
   // StreetPass: idle, two events the service keeps
@@ -106,13 +111,70 @@ private:
   uint64_t accel_reset_tick_ = 0, gyro_reset_tick_ = 0, accel_next_ = 0, gyro_next_ = 0;
   std::shared_ptr<Event> hid_events_[5];
   std::shared_ptr<Event> ir_events_[3]; // ir:USER's receive, send and connection status: never signaled, nothing plugged
-  std::shared_ptr<Event> nfc_events_[2]; // nfc:u's tag in range, out of range: never signaled, no amiibo
-  uint8_t nfc_state_ = 0;                 // nfc:u's tag state: 0 not initialized, 1 initialized, 2 scanning
+  // nfc:u, the amiibo reader: the tag found and gone events, its state (GetStatus), mode, connection, the game's
+  // data on the amiibo open
+  bool nfc(Kernel& kernel, Thread& thread, uint32_t* command);
+  // plg:ldr, Luma3DS's plugin loader (Rosalina's, version 1.0.3): what a launcher sets for the next plugin it loads
+  bool plgldr(Kernel& kernel, uint32_t* command);
+  bool ps_aes(Kernel& kernel, uint32_t* command); // ps:ps EncryptDecryptAes
+  struct PluginLoader {
+    bool enabled = false, user_params = false;
+    uint8_t no_flash = 0, strategy = 0, persistent = 0;
+    uint32_t low_title_id = 0;
+    char path[256] = {};
+    uint32_t config[32] = {};
+    char plugin_path[256] = {}; // the plugin last loaded
+    // the functions handed to it are copied into rosalina's code (Kernel::rosalina_slot); set or not, their arguments
+    bool exe_load_set = false, swap_set = false;
+    uint32_t exe_load_args[4] = {}, swap_args[4] = {};
+    char swap_file[256] = {};
+  } plg_;
+  bool add_code(Kernel& kernel, uint32_t base, const std::vector<uint8_t>& bytes, uint32_t entry);
+  uint32_t plg_words_ = 0;            // the plugin's event and reply words (physical), the loader's own page
+  bool next_game_unpatched_ = false; // Luma's loader 0x100 (DisableNextGamePatch): no /luma/titles patch on the next game
+  // a title's jump to another (APT PrepareToDoApplicationJump, DoApplicationJump): the title, its media and what a
+  // console keeps across it, written for the next run (CTRN_HANDOFF) and read back by it (CTRN_JUMPED_FROM)
+  struct Jump {
+    char magic[8] = {'C', 'T', 'R', 'N', 'J', 'U', 'M', 'P'};
+    uint64_t title = 0, from = 0;
+    uint32_t media = 0, memory_mode = 0, parameter_size = 0;
+    PluginLoader plg;
+    bool unpatched = false, slots_set = false;
+    uint8_t slots[3][128] = {}; // rosalina's saveSwapFunc, loadSwapFunc, loadExeFunc as the launcher left them
+    uint8_t parameter[0x1000] = {}, hmac[0x20] = {};
+  } jump_;
+  bool jumped_ = false; // started by a jump: its parameter for ReceiveDeliverArg
+public:
+  void read_jump(Kernel& kernel); // at start: a jump's state, when this run is one (CTRN_JUMPED_FROM)
+  void load_plugin(Kernel& kernel); // at start, after read_jump: Luma's plugin for this game, when its loader is on
+  bool plugin_loaded() const { return plg_.plugin_path[0] != 0; }
+private:
+  std::shared_ptr<Arbiter> plg_arbiter_;
+  uint32_t plg_arbiter_handle_ = 0;
+  void amiibo_found(Kernel& kernel);
+  void amiibo_save();
+  std::shared_ptr<Event> nfc_events_[2];
+  uint8_t nfc_state_ = 0, nfc_mode_ = 0, nfc_comm_ = 0;
+  bool nfc_open_ = false;
+  struct Amiibo {
+    std::filesystem::path file; // the player's dump; empty: none on the reader
+    std::vector<uint8_t> dump;
+    std::u16string name;
+    uint32_t access_id = 0; // a game's data on it: its id, written how many times, made, the bytes
+    uint16_t app_writes = 0;
+    bool created = false;
+    std::vector<uint8_t> app = std::vector<uint8_t>(0xD8);
+  } amiibo_;
+public:
+  // the amiibo the player puts on the reader (a .bin dump), or lifts (empty); with the kernel's lock held
+  void amiibo_place(Kernel& kernel, const std::filesystem::path& file);
+  const std::filesystem::path& amiibo_file() const { return amiibo_.file; }
+private:
   std::shared_ptr<SharedMemory> hid_shared_;
   // fs: the archives on host folders laid out as Zakuro lays them out, and their files' sessions
   bool fs_file(Kernel& kernel, uint32_t file, uint32_t* command);
   struct HostFile;
-  bool section_in_rom(uint32_t kind, const char* name, HostFile& out);
+  bool section_in_rom(uint32_t kind, const char* name, HostFile& out, bool no_update = false);
   // CTRN_USER_DIR/savedata/<title ID>: the game's save data, as Zakuro keeps it
   std::filesystem::path save_root() const { return save_root(program_id); }
   std::filesystem::path save_root(uint64_t id) const;
@@ -176,6 +238,8 @@ private:
     double owed = 0;
   } mic_;
   uint32_t library_applet_ = 0;
+  uint64_t debug_title_ = 0; // APT MapProgramIdForDebug's for the application (Azahar's), its media
+  uint32_t debug_media_ = 0;
 };
 
 } // namespace host

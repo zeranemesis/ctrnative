@@ -3,11 +3,15 @@
 #include "pc_mic.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <cstring>
+#include <ctime>
+#include <random>
+#include <map>
 #include <set>
 
 namespace host {
@@ -274,28 +278,15 @@ bool Services::handle(Kernel& kernel, Thread& thread, const std::string& service
     default: return false;
     }
   }
-  // the amiibo reader, as a New 3DS's built-in one with nothing on it: ready at once, scanning finds no tag
-  if (service == "nfc:u") {
-    switch (command) {
-    case 0x0001: nfc_state_ = 1; reply(c, command); return true; // Initialize
-    case 0x0002: nfc_state_ = 0; reply(c, command); return true; // Shutdown
-    case 0x0005: nfc_state_ = 2; reply(c, command); return true; // StartTagScanning
-    case 0x0006: case 0x0008:                                    // StopTagScanning, ResetTagScanState
-      nfc_state_ = nfc_state_ ? 1 : 0;
-      reply(c, command);
-      return true;
-    case 0x0003: case 0x0004: reply(c, command); return true; // StartCommunication, StopCommunication
-    case 0x000B: case 0x000C: { // GetTagInRangeEvent, GetTagOutOfRangeEvent
-      auto& event = nfc_events_[command - 0x000B];
-      if (!event) event = std::make_shared<Event>();
-      c[0] = header(command, 1, 2), c[1] = kOk, c[2] = 0, c[3] = kernel.add_handle(event);
-      return true;
-    }
-    case 0x000D: reply(c, command, {nfc_state_}); return true; // GetTagState
-    case 0x000F: reply(c, command, {2}); return true;          // CommunicationGetStatus: connected
-    case 0x0012: reply(c, command, {0}); return true;          // CommunicationGetResult: no error
-    default: return false;
-    }
+  if (service == "nfc:u" || service == "nfc:m") return nfc(kernel, thread, c); // the amiibo reader
+  if (service == "plg:ldr") return plgldr(kernel, c);                           // Luma3DS's plugin loader
+  // ps:ps EncryptDecryptAes(size, size, IV, algorithm, key type, input, output): the console's AES engine, with the
+  // keys of the player's own console (aes_keys.txt); CTGP-7's plugin unpacks its code so
+  if (service == "ps:ps" && c[0] == header(4, 8, 4)) return ps_aes(kernel, c);
+  if (service == "Loader" && c[0] == header(0x100, 0, 0)) { // Luma3DS's loader: DisableNextGamePatch
+    next_game_unpatched_ = true;
+    c[0] = header(0x100, 1, 0), c[1] = kOk;
+    return true;
   }
   if (service == "srv:") {
     switch (command) {
@@ -493,6 +484,29 @@ bool Services::handle(Kernel& kernel, Thread& thread, const std::string& service
         c[0] = header(command, 1, 2), c[1] = kOk, c[2] = 0x10, c[3] = kernel.add_handle(session);
         return true;
       }
+      if (c[2] == 9) { // the SD card, as OpenArchive's and OpenFile's below (homebrew reads its files this way)
+        const char* user = std::getenv("CTRN_USER_DIR");
+        const std::filesystem::path file = std::filesystem::path(user ? user : "user") / "sdmc" / read_path(kernel, c[5], c[6], c[12]);
+        std::error_code ignored;
+        if (std::filesystem::is_directory(file, ignored)) { // a folder is not a file (CTGP-7's plugin asks it)
+          c[0] = header(command, 1, 0), c[1] = 0xC92044FA;
+          return true;
+        }
+        if (!std::filesystem::exists(file, ignored)) {
+          if (!(c[7] & 4)) { // no create flag
+            c[0] = header(command, 1, 0), c[1] = 0xC8804470;
+            return true;
+          }
+          std::filesystem::create_directories(file.parent_path(), ignored);
+          std::ofstream(file, std::ios::binary);
+        }
+        const uint32_t id = next_file_++;
+        files_[id] = {file};
+        auto session = std::make_shared<Session>(Object::Kind::Session, "FSFile");
+        session->sub = id;
+        c[0] = header(command, 1, 2), c[1] = kOk, c[2] = 0x10, c[3] = kernel.add_handle(session);
+        return true;
+      }
       // the console's system titles (NCCH archive, NAND, a RomFS): from CTRN_SYSDATA below; without it the Mii
       // data is an empty CFL_Res.dat (titles start, with no Mii to draw) and the others empty files
       // the media type is the low byte (titles leave the rest unset)
@@ -558,6 +572,12 @@ bool Services::handle(Kernel& kernel, Thread& thread, const std::string& service
       }
       const std::filesystem::path file = found->second / read_path(kernel, c[4], c[5], c[9]);
       std::error_code ignored;
+      // a folder is not a file: the SD card's result
+      // shortcut: the same for the other archives, upgrade when a game tells them apart
+      if (std::filesystem::is_directory(file, ignored)) {
+        c[0] = header(command, 1, 0), c[1] = 0xC92044FA;
+        return true;
+      }
       if (!std::filesystem::exists(file, ignored)) {
         if (!(flags & 4)) { // no create flag
           c[0] = header(command, 1, 0), c[1] = 0xC8804470;
@@ -750,7 +770,7 @@ bool Services::handle(Kernel& kernel, Thread& thread, const std::string& service
     switch (command) {
     case 0x0001: case 0x0002: reply(c, command, {0}); return true;       // HasLoggedIn, IsOnline: no
     case 0x0005: reply(c, command, {0, 0, 0, 0}); return true;          // GetMyFriendKey: never registered online
-    case 0x0007: reply(c, command, {kRegionEurope | 110u << 8 | uint32_t{language} << 24, 1}); return true; // GetMyProfile: region, country (UK), area, language; platform
+    case 0x0007: reply(c, command, {region | uint32_t{country()} << 8 | uint32_t{language} << 24, 1}); return true; // GetMyProfile: region, country, area, language; platform
     case 0x0008: case 0x0011: { // GetMyPresence, GetFriendKeyList(_, count): an empty presence, no friend
       static_buffer(kernel, thread, 0, address, capacity);
       const uint32_t size = std::min(command == 0x0008 ? 0x12Cu : c[2] * 16, capacity);
@@ -791,6 +811,68 @@ bool Services::handle(Kernel& kernel, Thread& thread, const std::string& service
       c[0] = header(command, 1, 2), c[1] = kOk, c[2] = c[4], c[3] = address;
       return true;
     }
+  }
+  // am:net, am:u, am:sys GetProgramInfos(media, count, <ids>, <infos>): the titles of the cartridge in the slot
+  // (CTRN_CARTRIDGE, a .cci dump: its first NCCH's title, the card's title version); none installed on the SD card or the NAND.
+  // CTGP-7's launcher looks for Mario Kart 7 so.
+  if ((service == "am:net" || service == "am:u" || service == "am:sys") && command == 0x0003 && c[0] == header(3, 2, 4)) {
+    struct Cartridge { uint64_t title = 0, size = 0; uint16_t version = 0; };
+    static const Cartridge cartridge = [] {
+      Cartridge card;
+      const char* path = std::getenv("CTRN_CARTRIDGE");
+      std::ifstream in(path ? path : "", std::ios::binary);
+      uint8_t ncsd[0x400] = {}, ncch[0x200] = {}; // the NCSD header and its card info header
+      if (!in.read(reinterpret_cast<char*>(ncsd), sizeof ncsd) || std::memcmp(ncsd + 0x100, "NCSD", 4) != 0) return card;
+      uint32_t first;
+      std::memcpy(&first, ncsd + 0x120, 4);
+      in.seekg(uint64_t{first} * 0x200);
+      if (!in.read(reinterpret_cast<char*>(ncch), sizeof ncch) || std::memcmp(ncch + 0x100, "NCCH", 4) != 0) return card;
+      std::memcpy(&card.title, ncch + 0x108, 8);
+      std::memcpy(&card.version, ncsd + 0x310, 2); // the card info header's title version
+      in.seekg(0, std::ios::end);
+      card.size = static_cast<uint64_t>(in.tellg());
+      std::printf("[host] the cartridge in the slot: %016llx v%u\n", static_cast<unsigned long long>(card.title), card.version);
+      return card;
+    }();
+    // an update installed on the SD card (CTRN_UPDATE, a .cia): its TMD's title and version, its contents' size
+    static const Cartridge update = [] {
+      Cartridge title;
+      const char* path = std::getenv("CTRN_UPDATE");
+      std::ifstream in(path ? path : "", std::ios::binary); // the ANSI code page, as getenv gives it
+      uint32_t sizes[6] = {}; // the CIA's header: its size, type and version, cert chain, ticket, TMD, meta
+      uint8_t tmd[0x240 + 0xC4] = {};
+      if (!in.read(reinterpret_cast<char*>(sizes), sizeof sizes)) return title;
+      auto align = [](uint64_t x) { return (x + 63) & ~uint64_t{63}; };
+      uint64_t content = 0;
+      in.read(reinterpret_cast<char*>(&content), 8);
+      in.seekg(align(sizes[0]) + align(sizes[2]) + align(sizes[3]));
+      if (!in.read(reinterpret_cast<char*>(tmd), sizeof tmd)) return title;
+      const uint32_t signature = uint32_t{tmd[0]} << 24 | tmd[1] << 16 | tmd[2] << 8 | tmd[3];
+      const uint32_t body = signature == 0x10003 ? 0x240 : signature == 0x10004 ? 0x140 : signature == 0x10005 ? 0x80 : 0;
+      if (!body) return title;
+      for (int i = 0; i < 8; ++i) title.title = title.title << 8 | tmd[body + 0x4C + i]; // big-endian, as the TMD keeps it
+      title.version = static_cast<uint16_t>(tmd[body + 0x9C] << 8 | tmd[body + 0x9D]);
+      title.size = content;
+      std::printf("[host] installed on the SD card: %016llx v%u\n", static_cast<unsigned long long>(title.title), title.version);
+      return title;
+    }();
+    const uint32_t media = c[1] & 0xFF, count = c[2], ids = c[4], infos = c[6];
+    std::vector<uint8_t> out(count * 0x18);
+    uint32_t result = kOk;
+    for (uint32_t i = 0; i < count && result == kOk; ++i) {
+      uint64_t id = 0;
+      kernel.memory().read(ids + i * 8, &id, 8);
+      const Cartridge& t = media == 2 ? cartridge : update;
+      if (media == 0 || !t.title || id != t.title) result = 0xD8A083FA; // AM's "not found"
+      else {
+        std::memcpy(out.data() + i * 0x18, &t.title, 8);    // AM_TitleEntry: titleID, size, version
+        std::memcpy(out.data() + i * 0x18 + 8, &t.size, 8);
+        std::memcpy(out.data() + i * 0x18 + 16, &t.version, 2);
+      }
+    }
+    if (result == kOk && count) kernel.memory().write(infos, out.data(), static_cast<uint32_t>(out.size()));
+    c[0] = header(command, 1, 4), c[1] = result, c[2] = c[3], c[3] = ids, c[4] = c[5], c[5] = infos;
+    return true;
   }
   // am:app: the title's add-on content and updates, none installed on this console
   if (service == "am:app") {
@@ -933,7 +1015,16 @@ bool Services::apt(Kernel& kernel, Thread& thread, uint32_t* c) {
   case 0x0004: reply(c, command); return true;                           // Enable, Finalize
   case 0x0005: reply(c, command, {0, 0, 0x101, 0x300}); return true;     // GetAppletManInfo
   case 0x0006:                                                          // GetAppletInfo
-    reply(c, command, {uint32_t(program_id), uint32_t(program_id >> 32), 0, 1, 1, 0});
+    if (c[1] == 0x300 && debug_title_) // the application's as MapProgramIdForDebug set it
+      reply(c, command, {uint32_t(debug_title_), uint32_t(debug_title_ >> 32), debug_media_, 1, 1, 0});
+    else
+      reply(c, command, {uint32_t(program_id), uint32_t(program_id >> 32), 0, 1, 1, 0});
+    return true;
+  case 0x0011: // MapProgramIdForDebug(applet, title): a console's does nothing; Azahar's, the host answering as it
+    // (CTRN_EMULATOR_ID), gives the applet that title, its media the title's top byte (CTGP-7's plugin: its launcher's)
+    if (c[1] == 0x300 && std::getenv("CTRN_EMULATOR_ID"))
+      debug_title_ = (c[2] | uint64_t{c[3]} << 32) & 0x00FFFFFFFFFFFFFFull, debug_media_ = c[3] >> 24;
+    reply(c, command);
     return true;
   case 0x0009: reply(c, command, {c[1] != 0x400 || library_applet_ ? 1u : 0u}); return true; // IsRegistered
   case 0x000B: reply(c, command, {0}); return true;                      // InquireNotification: none
@@ -987,7 +1078,54 @@ bool Services::apt(Kernel& kernel, Thread& thread, uint32_t* c) {
     c[4] = kernel.add_handle(shared_font_);
     return true;
   }
-  case 0x0035: case 0x0046: case 0x0047: reply(c, command, {0, 0}); return true;
+  case 0x0031: // PrepareToDoApplicationJump(flags, title, media)
+    jump_.title = c[2] | uint64_t{c[3]} << 32, jump_.media = c[4] & 0xFF;
+    reply(c, command);
+    return true;
+  case 0x0032: { // DoApplicationJump(parameter size, hmac size, parameter, hmac): the title exits, the other starts
+    jump_.from = program_id;
+    jump_.parameter_size = std::min<uint32_t>(c[1], sizeof jump_.parameter);
+    if (jump_.parameter_size) kernel.memory().read(c[4], jump_.parameter, jump_.parameter_size);
+    if (const uint32_t size = std::min<uint32_t>(c[2], sizeof jump_.hmac)) kernel.memory().read(c[6], jump_.hmac, size);
+    jump_.plg = plg_, jump_.unpatched = next_game_unpatched_;
+    // plg:ldr's MODE3 strategy set the loader's override (plgloader.c, SetMode3AppMode): the next title in mode 3
+    jump_.memory_mode = plg_.user_params && plg_.strategy == 1 ? 3 : 0;
+    for (int i = 0; i < 3; ++i)
+      if (const uint8_t* slot = kernel.rosalina_slot(i)) std::memcpy(jump_.slots[i], slot, 128), jump_.slots_set = true;
+    if (const char* path = std::getenv("CTRN_HANDOFF")) {
+      std::ofstream out(path, std::ios::binary);
+      out.write(reinterpret_cast<const char*>(&jump_), sizeof jump_);
+    }
+    char note[128]; // Luma's loader 0x100 asked: the next title without its /luma/titles patches
+    std::snprintf(note, sizeof note, "the game jumped to %016llx (media %u, memory mode %u%s)",
+                  static_cast<unsigned long long>(jump_.title), jump_.media, jump_.memory_mode,
+                  jump_.unpatched ? ", no patches" : "");
+    kernel.exit_note = note; // stopped when the title exits, as the console then starts the other
+    reply(c, command);
+    return true;
+  }
+  case 0x0035: { // ReceiveDeliverArg(parameter size, hmac size): what the title that jumped here left
+    if (!jumped_) { reply(c, command, {0, 0}); return true; }
+    uint32_t address, capacity, hmac_address, hmac_capacity;
+    static_buffer(kernel, thread, 0, address, capacity);
+    static_buffer(kernel, thread, 1, hmac_address, hmac_capacity);
+    const uint32_t size = std::min({c[1], jump_.parameter_size, capacity});
+    const uint32_t hmac = std::min({c[2], uint32_t{sizeof jump_.hmac}, hmac_capacity});
+    if (size) kernel.memory().write(address, jump_.parameter, size);
+    if (hmac) kernel.memory().write(hmac_address, jump_.hmac, hmac);
+    c[0] = header(0x0035, 4, 4), c[1] = kOk, c[2] = uint32_t(jump_.from), c[3] = uint32_t(jump_.from >> 32), c[4] = 1;
+    c[5] = static_descriptor(size, 0), c[6] = address, c[7] = static_descriptor(hmac, 1), c[8] = hmac_address;
+    return true;
+  }
+  case 0x0045: { // GetWirelessRebootInfo(size): what download play left for a title restarted by it; none here, zeros
+    uint32_t address, capacity;
+    static_buffer(kernel, thread, 0, address, capacity);
+    const uint32_t size = std::min({c[1], 0x1000u, capacity});
+    if (size) kernel.memory().write(address, std::vector<uint8_t>(size).data(), size);
+    c[0] = header(0x0045, 1, 2), c[1] = kOk, c[2] = static_descriptor(size, 0), c[3] = address;
+    return true;
+  }
+  case 0x0046: case 0x0047: reply(c, command, {0, 0}); return true;
   case 0x004B: reply(c, command, {0}); return true;                      // AppletUtility
   case 0x004F: kernel.core1_limit = c[2], reply(c, command); return true; // SetAppCpuTimeLimit: the system core's share
   case 0x0050: reply(c, command, {kernel.core1_limit}); return true;
@@ -1191,7 +1329,7 @@ bool Services::ldr_ro(Kernel& kernel, uint32_t* c) {
 
 bool Services::answer_neutrally(const std::string& service, uint32_t* c) {
   static const bool strict = std::getenv("CTRN_STRICT") != nullptr;
-  static const char* const core[] = {"fs:", "FS", "gsp::", "dsp::", "APT:", "srv:", "hid:", "y2r:", "ldr:", "csnd:", "err:"};
+  static const char* const core[] = {"fs:", "FS", "gsp::", "dsp::", "APT:", "srv:", "hid:", "y2r:", "ldr:", "csnd:", "err:", "plg:", "Loader"};
   if (strict) return false;
   for (const char* prefix : core)
     if (service.rfind(prefix, 0) == 0) return false;
@@ -1396,7 +1534,7 @@ bool Services::cfg(Kernel& kernel, uint32_t* c) {
     case 0x000A0001: put(0, 1), put(1, 1); break; // birthday
     case 0x000A0002: put(0, language); break;
     case 0x000B0000:
-    case 0x000B0001: put(3, 110); break; // country: United Kingdom
+    case 0x000B0001: put(3, country()); break; // country: the region's (the United Kingdom in Europe)
     case 0x000D0000: put(0, 1), put(1, 1); break; // EULA version
     case 0x00070001: put(0, 1); break;              // sound: stereo
     case 0x00050005: { // the stereo camera's parameters (zeroes turn the 3D camera into NaN)
@@ -1410,9 +1548,9 @@ bool Services::cfg(Kernel& kernel, uint32_t* c) {
     reply(c, command);
     return true;
   }
-  case 0x0002: reply(c, command, {kRegionEurope}); return true;             // SecureInfoGetRegion
+  case 0x0002: reply(c, command, {region}); return true;                   // SecureInfoGetRegion
   case 0x0003: reply(c, command, {0x33415A55, 0x00005255}); return true;   // GenHashConsoleUnique
-  case 0x0004: reply(c, command, {0}); return true;                        // GetRegionCanadaUSA
+  case 0x0004: reply(c, command, {region == 1 ? 1u : 0u}); return true;    // GetRegionCanadaUSA
   case 0x0005: reply(c, command, {0}); return true;                        // GetSystemModel: old 3DS
   case 0x0006: reply(c, command, {1}); return true;                        // not a 2DS
   default: return false;
@@ -1592,8 +1730,12 @@ bool Services::fs_file(Kernel& kernel, uint32_t id, uint32_t* c) {
 
 // where a part of the game lies in the ROM (CTRN_ROM, a decrypted .3ds): its RomFS
 // level 3 (kind 0) or an ExeFS file by name (kind 2)
-bool Services::section_in_rom(uint32_t kind, const char* name, HostFile& out) {
-  const char* rom = std::getenv("CTRN_ROM");
+bool Services::section_in_rom(uint32_t kind, const char* name, HostFile& out, bool no_update) {
+  // an update installed (CTRN_UPDATE, its .cia): the program a console runs is the update's, its ExeFS and its own
+  // RomFS (5) from there; the game's RomFS (0) stays the cartridge's
+  const char* update = std::getenv("CTRN_UPDATE");
+  const bool from_update = update && !no_update && (kind == 2 || kind == 5);
+  const char* rom = from_update ? update : std::getenv("CTRN_ROM");
   if (!rom) return false;
   std::ifstream in(rom, std::ios::binary);
   uint8_t h[0x200];
@@ -1603,12 +1745,19 @@ bool Services::section_in_rom(uint32_t kind, const char* name, HostFile& out) {
     return v;
   };
   if (!in.read(reinterpret_cast<char*>(h), 0x200)) return false;
-  // a cartridge (NCSD: the game in its partition 0), or the game's NCCH alone (an eShop title's dump, as rom.cpp reads)
-  const uint64_t ncch = std::memcmp(h + 0x100, "NCSD", 4) == 0 ? uint64_t{u32(0x120)} * 0x200 : 0;
+  // a cartridge (NCSD: the game in its partition 0), a CIA (its first content), or the game's NCCH alone (an eShop
+  // title's dump, as rom.cpp reads)
+  uint64_t ncch = std::memcmp(h + 0x100, "NCSD", 4) == 0 ? uint64_t{u32(0x120)} * 0x200 : 0;
+  if (u32(0) == 0x2020 && std::memcmp(h + 0x100, "NCCH", 4) != 0) {
+    auto align = [](uint64_t x) { return (x + 63) & ~uint64_t{63}; };
+    ncch = align(0x2020) + align(u32(0x08)) + align(u32(0x0C)) + align(u32(0x10));
+  }
   // an encrypted ROM fails below (no readable ExeFS name, no IVFC): the NoCrypto flag is not asked for, as some
   // tools decrypt and leave it unset (NSMB2 and OoT 3D, « Decrypted » dumps)
   if (!in.seekg(static_cast<std::streamoff>(ncch)).read(reinterpret_cast<char*>(h), 0x200) || std::memcmp(h + 0x100, "NCCH", 4))
     return false;
+  // the update of another title (a launcher's run, the game's update installed beside it): not this one's
+  if (from_update && u32(0x118) != uint32_t(program_id)) return section_in_rom(kind, name, out, true);
   if (kind == 2) {
     const uint64_t exefs = ncch + uint64_t{u32(0x1A0)} * 0x200;
     if (!in.seekg(static_cast<std::streamoff>(exefs)).read(reinterpret_cast<char*>(h), 0x200)) return false;
@@ -1623,7 +1772,7 @@ bool Services::section_in_rom(uint32_t kind, const char* name, HostFile& out) {
   // game's current data (Smash Rev 5 asks for it first)
   if (kind != 0 && kind != 5) return false;
   // a mod's RomFS (CTRN_ROMFS, built by ctrn.py): the game's files with the mod's in place, a level 3 of its own
-  if (const char* mod = std::getenv("CTRN_ROMFS")) {
+  if (const char* mod = std::getenv("CTRN_ROMFS"); mod && !from_update) {
     std::error_code error;
     const uint64_t size = std::filesystem::file_size(mod, error);
     if (!error) {
@@ -2266,6 +2415,845 @@ bool Services::cecd(Kernel& kernel, uint32_t* c) {
     reply(c, command);
     for (int i = 2; i < 8; ++i) c[i] = 0;
     return true;
+  }
+}
+
+// nfc:u (nfc:m the same): a New 3DS's amiibo reader, with the amiibo the player put on it (F1: amiibo_place). An
+// amiibo is the dump of the player's own figure or card (.bin: the 540 bytes of its NTAG215), read without its keys:
+// what tells a game which amiibo it is (its UID, its model) is plain there; its owner, nickname and games' data are
+// encrypted, so it reads as the console owner's (their Mii), its nickname from the file's name, and the data a game
+// writes on it are kept here (<user>/amiibo/<UID>.bin): the player's dump is never written.
+// States, result words and layouts as Azahar's NFC service has them.
+namespace {
+constexpr uint32_t kNfcInvalidOperation = 0xC8A17600, kNfcNeedCreate = 0xC8A17620, kNfcAlreadyCreated = 0xC8A17630,
+                   kNfcAccessIdMismatch = 0xC8A17638, kNfcInvalidArgumentValue = 0xC8E17450,
+                   kNfcInvalidArgument = 0xC8E17451;
+// the reader's states (GetStatus)
+enum : uint8_t { kNfcOff, kNfcReady, kNfcSearching, kNfcFound, kNfcRemoved, kNfcMounted, kNfcPartlyMounted };
+constexpr uint32_t kAppArea = 0xD8; // a game's data on an amiibo
+constexpr uint32_t kAmiiboDump = 0x21C;
+
+// the static buffers a request sent: their address and size, in order
+std::vector<std::pair<uint32_t, uint32_t>> sent_statics(const uint32_t* c) {
+  std::vector<std::pair<uint32_t, uint32_t>> out;
+  const uint32_t first = 1 + (c[0] >> 6 & 0x3F), end = first + (c[0] & 0x3F);
+  for (uint32_t i = first; i < end;) {
+    const uint32_t d = c[i];
+    if ((d & 0xF) == 2) out.push_back({c[i + 1], d >> 14}), i += 2;
+    else if ((d & 0xF) == 0) i += 2 + (d >> 26); // handles (or the PID: one word)
+    else i += 2;                                 // a buffer mapped
+  }
+  return out;
+}
+
+// today, as the NFC service writes a date: year (16 bits), month, day
+void put_today(uint8_t* at) {
+  const std::time_t now = std::time(nullptr);
+  const std::tm* t = std::localtime(&now);
+  const uint16_t year = uint16_t(t ? t->tm_year + 1900 : 2000);
+  std::memcpy(at, &year, 2);
+  at[2] = uint8_t(t ? t->tm_mon + 1 : 1), at[3] = uint8_t(t ? t->tm_mday : 1);
+}
+
+std::filesystem::path amiibo_data_file(const std::vector<uint8_t>& dump) {
+  const char* user = std::getenv("CTRN_USER_DIR");
+  char name[20];
+  std::snprintf(name, sizeof name, "%02X%02X%02X%02X%02X%02X%02X.bin", dump[0], dump[1], dump[2], dump[3], dump[4], dump[5], dump[6]);
+  return std::filesystem::path(user ? user : "user") / "amiibo" / name;
+}
+} // namespace
+
+// what a game wrote on the amiibo, kept: "CTRA", the access id, the write counter, created, the 0xD8 bytes
+void Services::amiibo_save() {
+  std::vector<uint8_t> out(16 + kAppArea);
+  std::memcpy(out.data(), "CTRA", 4);
+  std::memcpy(out.data() + 4, &amiibo_.access_id, 4);
+  std::memcpy(out.data() + 8, &amiibo_.app_writes, 2);
+  out[10] = amiibo_.created;
+  std::memcpy(out.data() + 16, amiibo_.app.data(), kAppArea);
+  const std::filesystem::path file = amiibo_data_file(amiibo_.dump);
+  std::error_code ignored;
+  std::filesystem::create_directories(file.parent_path(), ignored);
+  std::ofstream(file, std::ios::binary).write(reinterpret_cast<const char*>(out.data()), std::streamsize(out.size()));
+}
+
+void Services::amiibo_place(Kernel& kernel, const std::filesystem::path& file) {
+  if (!amiibo_.file.empty()) { // the one there lifted: a game that read it sees it go
+    amiibo_ = Amiibo{};
+    if (nfc_state_ == kNfcFound || nfc_state_ == kNfcMounted || nfc_state_ == kNfcPartlyMounted) {
+      nfc_state_ = kNfcRemoved, nfc_open_ = false;
+      if (nfc_events_[0]) nfc_events_[0]->signaled = false;
+      if (nfc_events_[1]) kernel.signal(*nfc_events_[1]);
+    }
+    std::printf("[host] amiibo: lifted from the reader\n");
+  }
+  if (file.empty()) return;
+  std::ifstream in(file, std::ios::binary);
+  std::vector<uint8_t> dump((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  if (dump.size() < kAmiiboDump || dump[0x10] != 0xA5) { // NTAG215's user memory starts with A5
+    std::printf("[host] amiibo: %s is not an amiibo's dump (540 bytes, A5 at 0x10)\n", file.string().c_str());
+    return;
+  }
+  amiibo_.file = file, amiibo_.dump = std::move(dump);
+  // its nickname: the file's name, after the last " - " ("[AC] AF1 - Stitches"), 10 characters at most
+  std::u16string name = file.stem().u16string();
+  if (const size_t dash = name.rfind(u" - "); dash != std::u16string::npos && dash + 3 < name.size()) name = name.substr(dash + 3);
+  amiibo_.name = name.substr(0, 10);
+  std::ifstream kept(amiibo_data_file(amiibo_.dump), std::ios::binary);
+  std::vector<uint8_t> data((std::istreambuf_iterator<char>(kept)), std::istreambuf_iterator<char>());
+  if (data.size() == 16 + kAppArea && std::memcmp(data.data(), "CTRA", 4) == 0) {
+    std::memcpy(&amiibo_.access_id, data.data() + 4, 4);
+    std::memcpy(&amiibo_.app_writes, data.data() + 8, 2);
+    amiibo_.created = data[10] != 0;
+    std::memcpy(amiibo_.app.data(), data.data() + 16, kAppArea);
+  }
+  std::printf("[host] amiibo: %s on the reader (model %02X%02X%02X%02X%02X%02X%02X%02X)\n", file.filename().string().c_str(),
+              amiibo_.dump[0x54], amiibo_.dump[0x55], amiibo_.dump[0x56], amiibo_.dump[0x57], amiibo_.dump[0x58],
+              amiibo_.dump[0x59], amiibo_.dump[0x5A], amiibo_.dump[0x5B]);
+  if (nfc_state_ == kNfcSearching) amiibo_found(kernel);
+}
+
+// the reader, searching, finds the amiibo on it
+void Services::amiibo_found(Kernel& kernel) {
+  nfc_state_ = kNfcFound;
+  if (nfc_events_[1]) nfc_events_[1]->signaled = false;
+  if (nfc_events_[0]) kernel.signal(*nfc_events_[0]);
+}
+
+void Services::read_jump(Kernel& kernel) {
+  const char* path = std::getenv("CTRN_JUMPED_FROM");
+  if (!path) return;
+  Jump jump;
+  std::ifstream in(path, std::ios::binary);
+  if (!in.read(reinterpret_cast<char*>(&jump), sizeof jump) || std::memcmp(jump.magic, "CTRNJUMP", 8) != 0) {
+    std::printf("[host] %s: not a jump's state from this host, ignored\n", path);
+    return;
+  }
+  jump_ = jump, jumped_ = true;
+  // what Rosalina keeps across the jump: its plugin loader's settings and the functions copied into its code
+  plg_ = jump.plg, next_game_unpatched_ = jump.unpatched;
+  for (int i = 0; i < 3 && jump.slots_set; ++i)
+    if (uint8_t* slot = kernel.rosalina_slot(i)) std::memcpy(slot, jump.slots[i], 128);
+  std::printf("[host] started by %016llx's jump (plugin loader %s)\n", static_cast<unsigned long long>(jump.from),
+              plg_.enabled ? "on" : "off");
+}
+
+// code the game runs that is not its own nor a CRO (Luma's plugin, Rosalina's function unpacking it), translated
+// apart by the launcher: added when its module is there; else saved (its bytes, where they run and an entry) and the
+// run stops for the launcher to translate it and start the game again
+bool Services::add_code(Kernel& kernel, uint32_t base, const std::vector<uint8_t>& bytes, uint32_t entry) {
+  const char* dir = std::getenv("CTRN_MODULES_DIR");
+  if (!dir || !module) return false;
+  uint64_t hash = 14695981039346656037ull;
+  for (const uint8_t b : bytes) hash = (hash ^ b) * 1099511628211ull;
+  char name[32];
+  std::snprintf(name, sizeof name, "%08x-%016llx", base, static_cast<unsigned long long>(hash));
+  const std::filesystem::path stem = std::filesystem::path(dir) / name;
+#if defined(_WIN32)
+  const std::filesystem::path library = stem.string() + ".dll";
+#else
+  // shortcut: Module::load opens CTRN_MODULE_FILE in place of the path on Android, upgrade when a plugin runs there
+  const std::filesystem::path library = stem.string() + ".so";
+#endif
+  std::error_code ignored;
+  // the code there now against what was added there before: the entry may run from one of them as it is
+  module->refresh_added(base, bytes.data(), static_cast<uint32_t>(bytes.size()));
+  if (module->lookup(entry) || module->lookup(entry | 1)) return true;
+  if (std::filesystem::exists(library, ignored)) {
+    std::string error;
+    // the entry wanted among what it translated (a function first run now, past its hints: learned below)
+    if (module->add(library.string(), bytes.data(), base, static_cast<uint32_t>(bytes.size()), error, entry)) return true;
+    std::printf("[host] %s: %s\n", library.string().c_str(), error.c_str());
+  }
+  // the same code with other data around it (a plugin's own memory, its variables changing from run to run): one
+  // translated before at that base, the newest first, when the code it translated is there as it was
+  char prefix[16];
+  std::snprintf(prefix, sizeof prefix, "%08x-", base);
+  std::vector<std::filesystem::path> before;
+  for (const auto& entry : std::filesystem::directory_iterator(dir, ignored)) {
+    const std::string file = entry.path().filename().string();
+    if (file.rfind(prefix, 0) == 0 && entry.path().extension() == library.extension() && entry.path() != library)
+      before.push_back(entry.path());
+  }
+  std::sort(before.begin(), before.end(), [](const auto& a, const auto& b) {
+    std::error_code e;
+    return std::filesystem::last_write_time(a, e) > std::filesystem::last_write_time(b, e);
+  });
+  // (its functions whose code changed left stale; the one wanted, entry, must be there as it is now)
+  for (const auto& older : before) {
+    std::string error;
+    if (module->add(older.string(), bytes.data(), base, static_cast<uint32_t>(bytes.size()), error, entry)) return true;
+  }
+  // translated before from these very bytes without that entry: one more hint, built again
+  bool hint_added = false;
+  if (std::filesystem::exists(stem.string() + ".hints", ignored)) {
+    bool known = false;
+    std::ifstream hints(stem.string() + ".hints");
+    for (std::string word; !known && hints >> word;) known = std::strtoul(word.c_str(), nullptr, 16) == entry;
+    hints.close();
+    if (!known) std::ofstream(stem.string() + ".hints", std::ios::app) << std::hex << std::uppercase << entry << "\n";
+    hint_added = !known;
+  }
+  const char* rebuilt = std::getenv("CTRN_MODULES_REBUILT");
+  if (!hint_added && std::filesystem::exists(library, ignored) &&
+      (";" + std::string(rebuilt ? rebuilt : "") + ";").find(";" + std::string(name) + ";") != std::string::npos)
+    return false; // built again this start and still not right: the launcher's to learn
+  std::filesystem::create_directories(dir, ignored);
+  std::ofstream(stem.string() + ".bin", std::ios::binary)
+      .write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+  // its function starts: the entry, and those learned at that base before (code a plugin writes in its memory as it
+  // runs, at places that change: all of them in the one translation). One that is data in these bytes is translated
+  // too, and stale (Module::refresh), never run
+  if (!std::filesystem::exists(stem.string() + ".hints", ignored)) {
+    std::ofstream hints(stem.string() + ".hints");
+    hints << std::hex << std::uppercase << entry << "\n";
+    for (const auto& older : before) {
+      std::ifstream known(std::filesystem::path(older).replace_extension(".hints"));
+      for (std::string word; known >> word;) hints << word << "\n";
+    }
+  }
+  kernel.stop("code " + std::string(name) + " saved for translation");
+  return false;
+}
+
+// Luma's plugin loader as the game starts (plg:ldr 1, Rosalina's TryToLoadPlugin): the 3GX its settings name, its
+// code unpacked by the function the launcher set and checked against its checksum, mapped at 0x07000000 with its
+// heap; the game's main thread calls the plugin's entry before the game's
+void Services::load_plugin(Kernel& kernel) {
+  // shortcut: the loader's on/off is Luma's saved setting on a console; here what a jump left, upgrade when a plugin
+  // is to load from the HOME Menu's start
+  if (!jumped_ || !plg_.enabled) return;
+  const uint32_t low = static_cast<uint32_t>(program_id);
+  const char* user = std::getenv("CTRN_USER_DIR");
+  const std::filesystem::path sd = std::filesystem::path(user ? user : "user") / "sdmc";
+  std::filesystem::path path;
+  const bool from_user = plg_.user_params && (!plg_.low_title_id || plg_.low_title_id == low);
+  if (from_user) {
+    if (!plg_.persistent) plg_.user_params = false;
+    std::string name = plg_.path;
+    if (name.rfind("sdmc:", 0) == 0) name.erase(0, 5);
+    while (!name.empty() && name.front() == '/') name.erase(0, 1);
+    path = sd / std::filesystem::u8path(name);
+  } else { // the title's own: /luma/plugins/<title>/*.3gx, else /luma/plugins/default.3gx
+    char title[17];
+    std::snprintf(title, sizeof title, "%016llX", static_cast<unsigned long long>(program_id));
+    std::error_code error;
+    for (const auto& entry : std::filesystem::directory_iterator(sd / "luma" / "plugins" / title, error))
+      if (entry.path().extension() == ".3gx") { path = entry.path(); break; }
+    if (path.empty() && std::filesystem::exists(sd / "luma" / "plugins" / "default.3gx", error))
+      path = sd / "luma" / "plugins" / "default.3gx";
+    if (path.empty()) return;
+  }
+  auto fail = [&](const char* why) { std::printf("[host] plugin %s not loaded: %s\n", path.string().c_str(), why); };
+  std::ifstream in(path, std::ios::binary);
+  std::vector<uint8_t> file((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  if (file.size() < 0x94) return fail("not a plugin");
+  auto u32 = [&](size_t at) { uint32_t v = 0; if (at + 4 <= file.size()) std::memcpy(&v, file.data() + at, 4); return v; };
+  // "3GX$0002" (Luma reads it as version 3, its header 0x94 bytes) or "3GX$0003" with its header's size
+  if (std::memcmp(file.data(), "3GX$000", 7) != 0 || (file[7] != '2' && file[7] != '3')) return fail("not a 3GX of version 2 or 3");
+  const uint32_t flags = u32(0x30), checksum = u32(0x34);
+  const uint32_t code_offset = u32(0x58), code_size = u32(0x64), rodata_size = u32(0x68), data_size = u32(0x6C),
+                 bss_size = u32(0x70), targets = u32(0x80), targets_at = u32(0x84);
+  if ((flags >> 4 & 3) == 1) return fail("only for emulators");
+  bool compatible = targets == 0;
+  for (uint32_t i = 0; i < targets && !compatible; ++i) compatible = u32(targets_at + i * 4) == low;
+  if (!compatible) return fail("not for this title");
+  if (flags & 1) { // Luma's Read_3gx_EmbeddedPayloads: its own load function (up to a NOP) and arguments, over the launcher's
+    uint8_t* to = kernel.rosalina_slot(2);
+    if (!to) return fail("no rosalina (Luma's boot.firm on the SD card) to hold its load function");
+    int i = 0;
+    for (const uint32_t at = u32(0x74); i < 32 && u32(at + i * 4) != 0xE320F000u; ++i) {
+      const uint32_t word = u32(at + i * 4);
+      std::memcpy(to + i * 4, &word, 4);
+    }
+    if (i == 32) return fail("invalid save/load payloads (its load function has no end)");
+    for (int k = 0; k < 4; ++k) plg_.exe_load_args[k] = u32(0x38 + k * 4);
+    plg_.exe_load_set = true;
+  }
+  const uint32_t sizes[] = {5u << 20, 2u << 20, 10u << 20, 5u << 20}, block = sizes[flags >> 2 & 3];
+  const uint32_t size = code_size + rodata_size + data_size;
+  const uint32_t exe = (0x100 + size + bss_size + 0x1000) & ~0xFFFu;
+  if (exe > block || code_offset + size > file.size()) return fail("too big for its memory region");
+  if (!plg_.exe_load_set) return fail("it needs a load function (none set)");
+  // the block from the top of the application's memory, taken from what the game is told it has (Luma's mode 3 and
+  // New 3DS way; shortcut: the swap strategy's own block, upgrade when a plugin without mode 3 runs)
+  const uint32_t physical = kernel.allocate(Kernel::kApplication, block, true);
+  if (!physical) return fail("no memory for its block");
+  uint8_t* config = kernel.memory().physical(Memory::kAxi, 0x100); // 0x1FF80000, the kernel's configuration
+  uint32_t app_memory;
+  std::memcpy(&app_memory, config + 0x40, 4);
+  app_memory -= block;
+  std::memcpy(config + 0x40, &app_memory, 4);
+  const uint32_t heap = 0x06000000 | ((physical + exe) & 0xFFFFF), heap_size = block - exe;
+  kernel.memory().all_writable(); // Luma's TryToLoadPlugin: the game's pages RWX first (the plugin patches its code)
+  // Luma's kernel maps the physical memory at its address | 0x80000000 in every process (its hook runs there, the
+  // plugin writes through it)
+  for (const auto [at, size] : {std::pair{Memory::kFcram, Memory::kFcramSize}, std::pair{Memory::kVram, Memory::kVramSize},
+                                std::pair{Memory::kDspRam, Memory::kDspRamSize}, std::pair{Memory::kAxi, Memory::kAxiSize},
+                                std::pair{Memory::kGpuIo, Memory::kGpuIoSize}})
+    kernel.memory().map(at | 0x80000000u, at, size, true);
+  kernel.memory().map(0x07000000, physical, exe, true);
+  kernel.memory().map(heap, physical + exe, heap_size, true);
+  std::memset(kernel.memory().physical(physical, block), 0, block);
+  kernel.memory().write(0x07000100, file.data() + code_offset, size);
+  // the code unpacked by rosalina's loadExeFunc (what the launcher left there): rosalina's page that holds it,
+  // translated apart and run natively, its arguments in the heap for the time of the call (Luma's g_loadExeArgs)
+  const uint32_t slot = kernel.rosalina_slot_address(2);
+  if (!slot) return fail("no rosalina (Luma's boot.firm on the SD card) to hold its load function");
+  const uint32_t first = slot & ~0xFFFu, last = (slot + 128 + 0xFFF) & ~0xFFFu;
+  const uint8_t* text = kernel.rosalina_slot(2) - (slot - first);
+  if (!add_code(kernel, first, std::vector<uint8_t>(text, text + (last - first)), slot)) return;
+  kernel.memory().write(heap, plg_.exe_load_args, sizeof plg_.exe_load_args);
+  uint32_t sum = 0;
+  const bool ran = kernel.call(slot, 0x07000100, 0x07000100 + size, heap, sum);
+  std::memset(kernel.memory().physical(physical + exe, heap_size), 0, heap_size);
+  // Luma's Reset_3gx_LoadParams: the slot back to "bx lr" and NOPs, its arguments gone
+  uint8_t* code = kernel.rosalina_slot(2);
+  for (int i = 0; i < 32; ++i) std::memcpy(code + i * 4, i ? "\x00\xF0\x20\xE3" : "\x1E\xFF\x2F\xE1", 4);
+  std::memset(plg_.exe_load_args, 0, sizeof plg_.exe_load_args), plg_.exe_load_set = false;
+  if (!ran) return fail("its load function does not run natively (no code, or an svc)");
+  if (sum != checksum) {
+    std::printf("[host] plugin: checksum %08x, the plugin says %08x\n", sum, checksum);
+    return fail("this plugin file is corrupted (its checksum)");
+  }
+  // its header (Luma's PluginHeader, 0x100 bytes), then its code from 0x07000100
+  uint8_t header[0x100] = {};
+  auto put = [&](uint32_t at, uint32_t v) { std::memcpy(header + at, &v, 4); };
+  put(0x00, 0x24584733), put(0x04, u32(0x08)), put(0x08, heap), put(0x0C, heap_size), put(0x10, exe);
+  // the event and reply words are rosalina's, given as their physical address | 0x80000000 (Luma's PA_FROM_VA_PTR,
+  // through the kernel's mirror): here two words of a page of the loader's own, the event PLG_OK (0) as Luma leaves
+  // it at load (CTGP-7's plugin works on them atomically: 0 there, it read address 0). Shortcut: no event sent
+  // after, upgrade when sleep, the HOME Menu or exit are told to the plugin
+  if (!plg_words_) plg_words_ = kernel.allocate(Kernel::kBase, 0x1000, false);
+  if (plg_words_) {
+    std::memset(kernel.memory().physical(plg_words_, 8), 0, 8);
+    put(0x18, plg_words_ | 0x80000000u), put(0x1C, (plg_words_ + 4) | 0x80000000u);
+  }
+  const uint64_t timeout = 10000000000ull;
+  std::memcpy(header + 0x28, &timeout, 8);
+  if (from_user) std::memcpy(header + 0x80, plg_.config, sizeof plg_.config);
+  kernel.memory().write(0x07000000, header, sizeof header);
+  // the plugin last loaded, as the SD card names it (plg:ldr 10)
+  std::snprintf(plg_.plugin_path, sizeof plg_.plugin_path, "/%s", std::filesystem::relative(path, sd).generic_string().c_str());
+  const uint8_t* exe_bytes = kernel.memory().physical(physical, exe);
+  if (!add_code(kernel, 0x07000000, std::vector<uint8_t>(exe_bytes, exe_bytes + exe), 0x07000100)) return;
+  // Luma's hook at the game's entry calls the plugin's
+  kernel.run_first(0x07000100);
+  // the plugin unpacks more of itself over its code: what is there then translated, its old translation dropped
+  // code it wrote into memory of its own (CTGP-7's: branches at 01e80000, where a svc of the game's now goes, to its
+  // hooks' code in its heap): the mapped pages around it as they are, at most 8 each side (not a whole heap),
+  // translated apart the same way
+  kernel.on_missing_code = [this, &kernel, exe](uint32_t address) {
+    if (address - 0x07000000 < exe) {
+      const uint8_t* now = kernel.memory().physical(kernel.memory().to_physical(0x07000000), exe);
+      return now && add_code(kernel, 0x07000000, std::vector<uint8_t>(now, now + exe), address & ~1u);
+    }
+    if (address < 0x00100000 || kernel.game_code(address)) return false;
+    uint8_t* const* pages = kernel.memory().read_pages();
+    uint32_t first = address >> 12, last = first;
+    if (!pages[first]) return false;
+    while (first > 0 && pages[first - 1] && (address >> 12) - first < 8) --first;
+    while (last < 0xFFFFF && pages[last + 1] && last - (address >> 12) < 8) ++last;
+    std::vector<uint8_t> bytes((last - first + 1) << 12);
+    kernel.memory().read(first << 12, bytes.data(), static_cast<uint32_t>(bytes.size()));
+    return add_code(kernel, first << 12, bytes, address & ~1u);
+  };
+  // code it writes over its own and runs once it invalidated the instruction cache (CTGP-7's: more of itself
+  // unpacked as the menu comes): what was translated before no longer what is there, that is translated
+  kernel.on_code_written = [this, &kernel, exe](uint32_t address, uint32_t size) {
+    if (address >= 0x07000000 + exe || address + uint64_t{size} <= 0x07000000) return;
+    // its functions whose code changed left stale: the first one entered is translated anew (on_missing_code)
+    if (const uint8_t* now = kernel.memory().physical(kernel.memory().to_physical(0x07000000), exe))
+      module->refresh_added(0x07000000, now, exe);
+  };
+  std::printf("[host] plugin %s loaded (checksum %08x): its entry runs before the game's\n", path.string().c_str(), sum);
+}
+
+namespace {
+
+// AES-128, the console's AES engine's cipher (FIPS-197), for ps:ps
+struct Aes {
+  uint8_t round[176];
+  static const uint8_t* sbox(bool inverse) {
+    static uint8_t s[256], inv[256];
+    static const bool made = [] {
+      auto rotl = [](uint8_t x, int n) { return static_cast<uint8_t>(x << n | x >> (8 - n)); };
+      uint8_t p = 1, q = 1;
+      do { // p runs through the field's elements, q through their inverses
+        p = static_cast<uint8_t>(p ^ (p << 1) ^ (p & 0x80 ? 0x1B : 0));
+        q ^= static_cast<uint8_t>(q << 1), q ^= static_cast<uint8_t>(q << 2), q ^= static_cast<uint8_t>(q << 4);
+        if (q & 0x80) q ^= 0x09;
+        s[p] = static_cast<uint8_t>(q ^ rotl(q, 1) ^ rotl(q, 2) ^ rotl(q, 3) ^ rotl(q, 4) ^ 0x63);
+      } while (p != 1);
+      s[0] = 0x63;
+      for (int i = 0; i < 256; ++i) inv[s[i]] = static_cast<uint8_t>(i);
+      return true;
+    }();
+    (void)made;
+    return inverse ? inv : s;
+  }
+  static uint8_t mul(uint8_t a, uint8_t b) {
+    uint8_t p = 0;
+    for (; b; b >>= 1, a = static_cast<uint8_t>(a << 1 ^ (a & 0x80 ? 0x1B : 0)))
+      if (b & 1) p ^= a;
+    return p;
+  }
+  explicit Aes(const uint8_t key[16]) {
+    const uint8_t* s = sbox(false);
+    std::memcpy(round, key, 16);
+    uint8_t rcon = 1;
+    for (int i = 16; i < 176; i += 4) {
+      uint8_t t[4] = {round[i - 4], round[i - 3], round[i - 2], round[i - 1]};
+      if (i % 16 == 0) {
+        const uint8_t first = t[0];
+        t[0] = static_cast<uint8_t>(s[t[1]] ^ rcon), t[1] = s[t[2]], t[2] = s[t[3]], t[3] = s[first];
+        rcon = mul(rcon, 2);
+      }
+      for (int j = 0; j < 4; ++j) round[i + j] = round[i - 16 + j] ^ t[j];
+    }
+  }
+  void encrypt(uint8_t b[16]) const {
+    const uint8_t* s = sbox(false);
+    for (int i = 0; i < 16; ++i) b[i] ^= round[i];
+    for (int r = 1; r <= 10; ++r) {
+      uint8_t t[16];
+      for (int i = 0; i < 16; ++i) t[i] = s[b[(i + 4 * (i % 4)) % 16]]; // SubBytes, ShiftRows
+      for (int c = 0; c < 4 && r < 10; ++c) { // MixColumns
+        uint8_t* col = t + 4 * c;
+        const uint8_t a0 = col[0], a1 = col[1], a2 = col[2], a3 = col[3];
+        col[0] = mul(a0, 2) ^ mul(a1, 3) ^ a2 ^ a3, col[1] = a0 ^ mul(a1, 2) ^ mul(a2, 3) ^ a3;
+        col[2] = a0 ^ a1 ^ mul(a2, 2) ^ mul(a3, 3), col[3] = mul(a0, 3) ^ a1 ^ a2 ^ mul(a3, 2);
+      }
+      for (int i = 0; i < 16; ++i) b[i] = t[i] ^ round[16 * r + i];
+    }
+  }
+  void decrypt(uint8_t b[16]) const {
+    const uint8_t* inv = sbox(true);
+    for (int i = 0; i < 16; ++i) b[i] ^= round[160 + i];
+    for (int r = 9; r >= 0; --r) {
+      uint8_t t[16];
+      for (int i = 0; i < 16; ++i) t[(i + 4 * (i % 4)) % 16] = inv[b[i]]; // InvShiftRows, InvSubBytes
+      for (int i = 0; i < 16; ++i) t[i] ^= round[16 * r + i];
+      for (int c = 0; c < 4 && r > 0; ++c) { // InvMixColumns
+        uint8_t* col = t + 4 * c;
+        const uint8_t a0 = col[0], a1 = col[1], a2 = col[2], a3 = col[3];
+        col[0] = mul(a0, 14) ^ mul(a1, 11) ^ mul(a2, 13) ^ mul(a3, 9);
+        col[1] = mul(a0, 9) ^ mul(a1, 14) ^ mul(a2, 11) ^ mul(a3, 13);
+        col[2] = mul(a0, 13) ^ mul(a1, 9) ^ mul(a2, 14) ^ mul(a3, 11);
+        col[3] = mul(a0, 11) ^ mul(a1, 13) ^ mul(a2, 9) ^ mul(a3, 14);
+      }
+      std::memcpy(b, t, 16);
+    }
+  }
+};
+
+// FIPS-197's example (appendix C.1), once: a cipher that does not give it is not used
+bool aes_checked() {
+  static const bool ok = [] {
+    uint8_t key[16], block[16];
+    for (int i = 0; i < 16; ++i) key[i] = static_cast<uint8_t>(i), block[i] = static_cast<uint8_t>(i * 0x11);
+    const uint8_t expected[16] = {0x69, 0xc4, 0xe0, 0xd8, 0x6a, 0x7b, 0x04, 0x30, 0xd8, 0xcd, 0xb7, 0x80, 0x70, 0xb4, 0xc5, 0x5a};
+    const Aes aes(key);
+    aes.encrypt(block);
+    if (std::memcmp(block, expected, 16) != 0) return false;
+    aes.decrypt(block);
+    for (int i = 0; i < 16; ++i)
+      if (block[i] != i * 0x11) return false;
+    return true;
+  }();
+  return ok;
+}
+
+// a keyslot's normal key from the player's console's keys (aes_keys.txt as Azahar keeps it: slot0xNNKeyN, else
+// KeyX and KeyY through the console's key scrambler); false without it
+bool console_key(uint32_t slot, uint8_t key[16]) {
+  static std::map<std::string, std::array<uint8_t, 16>> keys = [] {
+    std::map<std::string, std::array<uint8_t, 16>> read;
+    std::filesystem::path path;
+    if (const char* given = std::getenv("CTRN_AES_KEYS")) path = given;
+    else if (const char* appdata = std::getenv("APPDATA")) path = std::filesystem::path(appdata) / "Azahar" / "sysdata" / "aes_keys.txt";
+    std::ifstream in(path);
+    for (std::string line; std::getline(in, line);) {
+      const size_t equal = line.find('=');
+      if (equal == std::string::npos || line.size() < equal + 33) continue;
+      std::array<uint8_t, 16> value;
+      bool hex = true;
+      for (int i = 0; i < 16 && hex; ++i) {
+        unsigned byte;
+        hex = std::sscanf(line.c_str() + equal + 1 + 2 * i, "%2x", &byte) == 1, value[i] = static_cast<uint8_t>(byte);
+      }
+      std::string name = line.substr(0, equal);
+      for (char& ch : name) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+      if (hex) read[name] = value;
+    }
+    std::printf("[host] the console's AES keys: %zu from %s\n", read.size(), path.string().c_str());
+    return read;
+  }();
+  char name[24];
+  std::snprintf(name, sizeof name, "slot0x%02xkeyn", slot);
+  if (auto found = keys.find(name); found != keys.end()) return std::memcpy(key, found->second.data(), 16), true;
+  std::snprintf(name, sizeof name, "slot0x%02xkeyx", slot);
+  const auto x = keys.find(name);
+  std::snprintf(name, sizeof name, "slot0x%02xkeyy", slot);
+  const auto y = keys.find(name);
+  if (x == keys.end() || y == keys.end()) return false;
+  // the scrambler: ((KeyX <<< 2) ^ KeyY) + C <<< 87, 128-bit big-endian numbers
+  using U = unsigned __int128;
+  auto number = [](const uint8_t* b) { U v = 0; for (int i = 0; i < 16; ++i) v = v << 8 | b[i]; return v; };
+  auto rotl = [](U v, int n) { return v << n | v >> (128 - n); };
+  const uint8_t constant[16] = {0x1F, 0xF9, 0xE9, 0xAA, 0xC5, 0xFE, 0x04, 0x08, 0x02, 0x45, 0x91, 0xDC, 0x5D, 0x52, 0x76, 0x8A};
+  U normal = rotl((rotl(number(x->second.data()), 2) ^ number(y->second.data())) + number(constant), 87);
+  for (int i = 15; i >= 0; --i) key[i] = static_cast<uint8_t>(normal), normal >>= 8;
+  return true;
+}
+
+} // namespace
+
+bool Services::ps_aes(Kernel& kernel, uint32_t* c) {
+  const uint32_t size = c[1], algorithm = c[7], type = c[8], from = c[10], to = c[12];
+  // the key types' keyslots (3dbrew, PS:EncryptDecryptAes)
+  static const uint8_t slots[10] = {0x0D, 0x2D, 0x31, 0x38, 0x32, 0x39, 0x2E, 0, 0x36, 0x39};
+  uint8_t key[16];
+  const char* missing = !aes_checked() ? "the cipher fails its own check"
+                        : type > 9 || !slots[type] ? "an unknown key type"
+                        : algorithm > 3 ? "CCM (algorithms 4 and 5) is not native yet"
+                        : !console_key(slots[type], key) ? "the console's key for it is not in aes_keys.txt (CTRN_AES_KEYS, else Azahar's)"
+                        : nullptr;
+  if (missing) {
+    char why[200];
+    std::snprintf(why, sizeof why, "ps:ps EncryptDecryptAes (algorithm %u, key type %u): %s", algorithm, type, missing);
+    kernel.stop(why);
+    c[0] = header(4, 1, 0), c[1] = 0xD9001830;
+    return true;
+  }
+  const Aes aes(key);
+  uint8_t iv[16];
+  std::memcpy(iv, c + 3, 16);
+  std::vector<uint8_t> data(size & ~15u);
+  kernel.memory().read(from, data.data(), static_cast<uint32_t>(data.size()));
+  for (size_t at = 0; at < data.size(); at += 16) {
+    uint8_t* block = data.data() + at;
+    if (algorithm == 0) { // CBC encrypt
+      for (int i = 0; i < 16; ++i) block[i] ^= iv[i];
+      aes.encrypt(block);
+      std::memcpy(iv, block, 16);
+    } else if (algorithm == 1) { // CBC decrypt
+      uint8_t cipher[16];
+      std::memcpy(cipher, block, 16);
+      aes.decrypt(block);
+      for (int i = 0; i < 16; ++i) block[i] ^= iv[i];
+      std::memcpy(iv, cipher, 16);
+    } else { // CTR, its counter big-endian
+      uint8_t stream[16];
+      std::memcpy(stream, iv, 16);
+      aes.encrypt(stream);
+      for (int i = 0; i < 16; ++i) block[i] ^= stream[i];
+      for (int i = 15; i >= 0 && ++iv[i] == 0; --i) {}
+    }
+  }
+  kernel.memory().write(to, data.data(), static_cast<uint32_t>(data.size()));
+  // the IV or counter where the operation left it, then the two buffers back
+  c[0] = header(4, 5, 4), c[1] = kOk;
+  std::memcpy(c + 2, iv, 16);
+  c[6] = (size << 4) | 0xA, c[7] = from, c[8] = (size << 4) | 0xC, c[9] = to;
+  return true;
+}
+
+bool Services::plgldr(Kernel& kernel, uint32_t* c) {
+  const uint32_t command = c[0] >> 16;
+  static const uint32_t headers[15] = {0, header(1, 2, 0), header(2, 0, 0), header(3, 1, 0), header(4, 2, 4),
+      header(5, 1, 8), header(6, 0, 4), header(7, 1, 4), header(8, 0, 0), header(9, 0, 0), header(10, 0, 2),
+      header(11, 1, 0), header(12, 2, 4), header(13, 1, 2), header(14, 0, 0)};
+  if (command == 0 || command > 14) return false; // Luma answers 0xD900182F: one we do not know of
+  if (c[0] != headers[command]) { // a wrong header: Luma's error
+    c[0] = header(command, 1, 0), c[1] = 0xD9001830;
+    return true;
+  }
+  const char* user = std::getenv("CTRN_USER_DIR");
+  const std::filesystem::path user_params = std::filesystem::path(user ? user : "user") / "sdmc" / "luma" / "plugins" / "user_param.bin";
+  // a function Luma copies from the caller's physical memory into one of rosalina's slots, word by word up to a NOP
+  // (0xE320F000), 32 words at most (more: refused, what was copied left there); "bx lr" alone when reset.
+  // shortcut: without rosalina's code set here (no Luma boot.firm on the SD) it is refused as too large
+  auto copy_function = [&](uint32_t pa, int slot) {
+    uint8_t* to = kernel.rosalina_slot(slot);
+    const uint8_t* from = kernel.memory().physical(pa & ~(1u << 31), 32 * 4);
+    for (int i = 0; to && from && i < 32; ++i) {
+      if (from[i * 4] == 0x00 && from[i * 4 + 1] == 0xF0 && from[i * 4 + 2] == 0x20 && from[i * 4 + 3] == 0xE3) return true;
+      std::memcpy(to + i * 4, from + i * 4, 4);
+    }
+    return false;
+  };
+  auto reset_function = [&](int slot) {
+    if (uint8_t* to = kernel.rosalina_slot(slot)) std::memcpy(to, "\x1E\xFF\x2F\xE1", 4); // bx lr
+  };
+  constexpr uint32_t kInvalidAddress = 0xD8E077F5, kTooLarge = 0xD8E077E9; // RM_LDR's RD_INVALID_ADDRESS, RD_TOO_LARGE
+  switch (command) {
+  case 2: c[0] = header(2, 2, 0), c[1] = kOk, c[2] = plg_.enabled; return true;
+  case 3: plg_.enabled = c[1] != 0, reply(c, command); return true;
+  case 4: {
+    plg_.user_params = true;
+    plg_.no_flash = c[1] & 0xFF, plg_.strategy = c[1] >> 8 & 0xFF, plg_.persistent = c[1] >> 16 & 1;
+    plg_.low_title_id = c[2];
+    std::memset(plg_.path, 0, sizeof plg_.path);
+    kernel.memory().read(c[4], plg_.path, 255);
+    plg_.path[255] = 0;
+    for (size_t i = std::strlen(plg_.path); i < sizeof plg_.path; ++i) plg_.path[i] = 0; // strncpy's zeros
+    kernel.memory().read(c[6], plg_.config, sizeof plg_.config);
+    if (plg_.persistent) { // Luma's PluginLoadParameters after its magic "PERS", as GCC lays it out (0x18C bytes)
+      uint8_t file[4 + 0x18C] = {'P', 'E', 'R', 'S'};
+      file[4] = plg_.no_flash, file[5] = plg_.strategy, file[6] = plg_.persistent;
+      std::memcpy(file + 4 + 4, &plg_.low_title_id, 4);
+      std::memcpy(file + 4 + 8, plg_.path, 256);
+      std::memcpy(file + 4 + 0x108, plg_.config, sizeof plg_.config);
+      std::error_code error;
+      std::filesystem::create_directories(user_params.parent_path(), error);
+      std::fstream file_out(user_params, std::ios::binary | std::ios::in | std::ios::out); // written over, not cut
+      if (!file_out) file_out.open(user_params, std::ios::binary | std::ios::out);
+      file_out.write(reinterpret_cast<char*>(file), sizeof file);
+    }
+    // PLG_STRATEGY_MODE3: loader's override makes the next game start in memory mode 3 (SYSMODE_DEV2, 80 MiB for the
+    // application); kept in plg_.strategy for when that game starts
+    reply(c, command);
+    return true;
+  }
+  case 6: case 7: { // a plugin's message, an error's with its code (CTGP-7's when what it reads is not as it wrote it)
+    // shortcut: to the log only; Luma draws it on the screens and waits for a button, upgrade with an overlay
+    std::string title(c[command == 7 ? 2 : 1] >> 4, '\0'), body(c[command == 7 ? 4 : 3] >> 4, '\0');
+    kernel.memory().read(c[command == 7 ? 3 : 2], title.data(), static_cast<uint32_t>(title.size()));
+    kernel.memory().read(c[command == 7 ? 5 : 4], body.data(), static_cast<uint32_t>(body.size()));
+    if (command == 7) std::fprintf(stderr, "[plugin] error %08X: %s\n%s\n", c[1], title.c_str(), body.c_str());
+    else std::fprintf(stderr, "[plugin] %s\n%s\n", title.c_str(), body.c_str());
+    c[0] = header(command, 1, 0), c[1] = kOk;
+    return true;
+  }
+  case 8: c[0] = header(8, 2, 0), c[1] = kOk, c[2] = 0x01000300; return true; // PLGLDR_VERSION 1.0.3
+  case 9:
+    if (!plg_arbiter_) plg_arbiter_ = std::make_shared<Arbiter>(), plg_arbiter_handle_ = kernel.add_handle(plg_arbiter_);
+    c[0] = header(9, 1, 2), c[1] = kOk, c[2] = 0, c[3] = plg_arbiter_handle_;
+    return true;
+  case 10:
+    kernel.memory().write(c[2], plg_.plugin_path, 255);
+    c[0] = header(10, 1, 2), c[1] = kOk, c[3] = c[2], c[2] = 255 << 4 | 0x8 | 0x6 /* IPC_Desc_Buffer(255, RW) */;
+    return true;
+  case 11: reply(c, command); return true; // Rosalina's menu blocked or not: no menu here
+  case 12: {
+    reset_function(0), reset_function(1), std::memset(plg_.swap_args, 0, sizeof plg_.swap_args);
+    c[0] = header(12, 1, 0);
+    if (!c[1] || !c[2]) { c[1] = kInvalidAddress; return true; }
+    kernel.memory().read(c[4], plg_.swap_args, sizeof plg_.swap_args);
+    if (!copy_function(c[1], 0) || !copy_function(c[2], 1)) {
+      reset_function(0), reset_function(1), std::memset(plg_.swap_args, 0, sizeof plg_.swap_args);
+      c[1] = kTooLarge;
+      return true;
+    }
+    plg_.swap_set = true;
+    char name[256] = {};
+    kernel.memory().read(c[6], name, 255);
+    if (name[0]) std::memcpy(plg_.swap_file, name, sizeof name);
+    c[1] = kOk;
+    return true;
+  }
+  case 13: {
+    reset_function(2), std::memset(plg_.exe_load_args, 0, sizeof plg_.exe_load_args);
+    c[0] = header(13, 1, 0);
+    if (!c[1]) { c[1] = kInvalidAddress; return true; }
+    kernel.memory().read(c[3], plg_.exe_load_args, sizeof plg_.exe_load_args);
+    if (!copy_function(c[1], 2)) {
+      reset_function(2), std::memset(plg_.exe_load_args, 0, sizeof plg_.exe_load_args);
+      c[1] = kTooLarge;
+      return true;
+    }
+    plg_.exe_load_set = true;
+    std::printf("[host] plg:ldr: the plugin's load function copied into rosalina's loadExeFunc\n");
+    c[1] = kOk;
+    return true;
+  }
+  case 14: {
+    plg_.user_params = false;
+    plg_.no_flash = plg_.strategy = plg_.persistent = 0, plg_.low_title_id = 0;
+    std::memset(plg_.path, 0, sizeof plg_.path), std::memset(plg_.config, 0, sizeof plg_.config);
+    std::error_code error;
+    std::filesystem::remove(user_params, error);
+    c[1] = kOk; // Luma leaves the header as it came
+    return true;
+  }
+  default: return false; // 1 (loading a plugin into a game), 5 to 7 (Rosalina's menus and messages): not native yet
+  }
+}
+
+bool Services::nfc(Kernel& kernel, Thread& thread, uint32_t* c) {
+  const uint32_t command = c[0] >> 16;
+  static const bool log = std::getenv("CTRN_NFC_LOG") != nullptr; // each request, and the refused ones' result
+  if (log) std::printf("[host] nfc %04X (%08X) state %u\n", command, c[1], nfc_state_);
+  auto fail = [&](uint32_t result) {
+    if (log) std::printf("[host] nfc %04X refused: %08X\n", command, result);
+    reply(c, command);
+    c[1] = result;
+    return true;
+  };
+  // an answer of n bytes after the result, zeroed
+  auto answer = [&](uint32_t bytes) {
+    const uint32_t words = (bytes + 3) / 4;
+    c[0] = header(command, words + 1, 0), c[1] = kOk;
+    std::memset(c + 2, 0, words * 4);
+    return reinterpret_cast<uint8_t*>(c + 2);
+  };
+  const uint8_t* d = amiibo_.dump.data();
+  const bool on = nfc_state_ == kNfcFound || nfc_state_ == kNfcMounted || nfc_state_ == kNfcPartlyMounted;
+  const bool amiibo_mode = nfc_mode_ == 2, mounted = nfc_state_ == kNfcMounted;
+  // fill the 0xD8 bytes from data, the rest as the reader leaves it (random)
+  auto fill_app = [&](uint32_t address, uint32_t size) {
+    static std::mt19937 random{std::random_device{}()};
+    for (uint8_t& b : amiibo_.app) b = uint8_t(random());
+    kernel.memory().read(address, amiibo_.app.data(), size);
+    ++amiibo_.app_writes;
+  };
+  switch (command) {
+  case 0x0001: // Initialize(mode): 1 NTAG, 2 amiibo, 3 a train's tag
+    if (nfc_mode_) return fail(kNfcInvalidOperation);
+    if ((c[1] & 0xFF) < 1 || (c[1] & 0xFF) > 3) return fail(kNfcInvalidArgumentValue);
+    nfc_mode_ = uint8_t(c[1]);
+    if (nfc_mode_ != 3) nfc_state_ = kNfcReady;
+    reply(c, command);
+    return true;
+  case 0x0002: // Finalize(mode)
+    if ((c[1] & 0xFF) != nfc_mode_) return fail(kNfcInvalidOperation);
+    nfc_mode_ = 0, nfc_state_ = kNfcOff, nfc_comm_ = 0, nfc_open_ = false;
+    reply(c, command);
+    return true;
+  case 0x0003: // Connect
+    if (nfc_state_ != kNfcReady || nfc_comm_) return fail(kNfcInvalidOperation);
+    nfc_comm_ = 2;
+    reply(c, command);
+    return true;
+  case 0x0004: // Disconnect
+    if (!nfc_comm_) return fail(kNfcInvalidOperation);
+    nfc_comm_ = 0, nfc_state_ = kNfcReady, nfc_open_ = false;
+    reply(c, command);
+    return true;
+  case 0x0005: // StartDetection(protocols): an amiibo on the reader is found at once
+    if (nfc_mode_ != 1 && nfc_mode_ != 2) return fail(kNfcInvalidArgumentValue);
+    if (nfc_state_ != kNfcReady && nfc_state_ != kNfcRemoved && nfc_comm_ != 2) return fail(kNfcInvalidOperation);
+    nfc_state_ = kNfcSearching, nfc_open_ = false;
+    if (!amiibo_.file.empty()) amiibo_found(kernel);
+    reply(c, command);
+    return true;
+  case 0x0006: // StopDetection
+    if (on) {
+      if (nfc_events_[0]) nfc_events_[0]->signaled = false;
+      if (nfc_events_[1]) kernel.signal(*nfc_events_[1]);
+    } else if (nfc_state_ != kNfcSearching && nfc_state_ != kNfcRemoved) {
+      return fail(kNfcInvalidOperation);
+    }
+    nfc_state_ = kNfcReady, nfc_open_ = false;
+    reply(c, command);
+    return true;
+  case 0x0007: case 0x001A: // Mount, MountRom (its identification only)
+    if (nfc_state_ != kNfcFound) return fail(kNfcInvalidOperation);
+    nfc_state_ = command == 0x0007 ? kNfcMounted : kNfcPartlyMounted;
+    reply(c, command);
+    return true;
+  case 0x0008: // Unmount
+    if (nfc_state_ != kNfcMounted && nfc_state_ != kNfcPartlyMounted) return fail(kNfcInvalidOperation);
+    nfc_state_ = kNfcFound, nfc_open_ = false;
+    reply(c, command);
+    return true;
+  case 0x0009: // Flush: what the game wrote, kept
+    if (!mounted) return fail(kNfcInvalidOperation);
+    amiibo_save();
+    reply(c, command);
+    return true;
+  case 0x000B: case 0x000C: { // GetActivateEvent, GetDeactivateEvent: the tag found, the tag gone
+    auto& event = nfc_events_[command - 0x000B];
+    if (!event) event = std::make_shared<Event>();
+    c[0] = header(command, 1, 2), c[1] = kOk, c[2] = 0, c[3] = kernel.add_handle(event);
+    return true;
+  }
+  case 0x000D: reply(c, command, {nfc_state_}); return true;                   // GetStatus
+  case 0x000F: reply(c, command, {nfc_comm_ >= 2 ? 2u : nfc_comm_}); return true; // GetTargetConnectionStatus
+  case 0x0012: reply(c, command, {0}); return true;                             // GetConnectResult
+  case 0x0010: case 0x0011: { // GetTagInfo2 (0x60 bytes, zeros with no tag), GetTagInfo (0x2C)
+    if (command == 0x0011 && !on) return fail(kNfcInvalidOperation);
+    uint8_t* out = answer(command == 0x0010 ? 0x60 : 0x2C);
+    if (on) out[0] = 7, out[3] = 2, std::memcpy(out + 4, d, 7); // the UID's 7 bytes, a type 2 tag
+    return true;
+  }
+  case 0x0013: // OpenApplicationArea(access id)
+    if (!amiibo_mode || !mounted) return fail(kNfcInvalidOperation);
+    if (!amiibo_.created) return fail(kNfcNeedCreate);
+    if (c[1] != amiibo_.access_id) return fail(kNfcAccessIdMismatch);
+    nfc_open_ = true;
+    reply(c, command);
+    return true;
+  case 0x0014: { // CreateApplicationArea(access id, size, <data>)
+    if (!amiibo_mode || !mounted) return fail(kNfcInvalidOperation);
+    if (amiibo_.created) return fail(kNfcAlreadyCreated);
+    const auto statics = sent_statics(c);
+    const uint32_t size = statics.empty() ? 0 : std::min(c[2], statics.back().second);
+    if (size > kAppArea) return fail(kNfcInvalidArgumentValue);
+    if (nfc_open_) return fail(kNfcInvalidOperation);
+    fill_app(statics.empty() ? 0 : statics.back().first, size);
+    amiibo_.created = true, amiibo_.access_id = c[1];
+    amiibo_save();
+    reply(c, command);
+    return true;
+  }
+  case 0x0015: { // ReadApplicationArea(size)
+    if (!amiibo_mode || !mounted || !nfc_open_) return fail(kNfcInvalidOperation);
+    if (!amiibo_.created) return fail(kNfcNeedCreate);
+    uint32_t address = 0, capacity = 0;
+    static_buffer(kernel, thread, 0, address, capacity);
+    const uint32_t size = std::min({c[1], kAppArea, capacity});
+    if (size) kernel.memory().write(address, amiibo_.app.data(), size);
+    c[0] = header(command, 1, 2), c[1] = kOk, c[2] = static_descriptor(size, 0), c[3] = address;
+    return true;
+  }
+  case 0x0016: { // WriteApplicationArea(size, <tag's UID>, <data>): kept at the next Flush
+    if (!amiibo_mode || !mounted) return fail(kNfcInvalidOperation);
+    const auto statics = sent_statics(c);
+    const uint32_t size = statics.empty() ? 0 : std::min(c[1], statics.back().second);
+    if (!size) return fail(kNfcInvalidArgument);
+    if (size > kAppArea) return fail(kNfcInvalidArgumentValue);
+    if (!nfc_open_) return fail(kNfcInvalidOperation);
+    if (!amiibo_.created) return fail(kNfcNeedCreate);
+    fill_app(statics.back().first, size);
+    reply(c, command);
+    return true;
+  }
+  case 0x0017: { // GetNfpRegisterInfo: its owner's Mii, its nickname (UTF-16 big-endian), when it was registered
+    if (!amiibo_mode || !mounted) return fail(kNfcInvalidOperation);
+    uint8_t* out = answer(0xA8);
+    const std::vector<uint8_t> mii = owner_mii();
+    std::memcpy(out, mii.data(), std::min<size_t>(mii.size(), 0x60));
+    for (size_t i = 0; i < amiibo_.name.size(); ++i)
+      out[0x60 + i * 2] = uint8_t(amiibo_.name[i] >> 8), out[0x61 + i * 2] = uint8_t(amiibo_.name[i]);
+    put_today(out + 0x78);
+    return true;
+  }
+  case 0x0018: { // GetNfpCommonInfo
+    if (!amiibo_mode || !mounted) return fail(kNfcInvalidOperation);
+    uint8_t* out = answer(0x40);
+    put_today(out);
+    std::memcpy(out + 4, &amiibo_.app_writes, 2);
+    out[6] = d[0x54], out[7] = d[0x55], out[8] = d[0x56]; // character (as on the tag), variant
+    out[9] = d[0x5A];                                     // series
+    out[10] = d[0x59], out[11] = d[0x58];                 // model number (big-endian on the tag)
+    out[12] = d[0x57], out[13] = d[0x13];                 // type, version
+    out[14] = kAppArea;
+    return true;
+  }
+  case 0x0019: // InitializeCreateInfo: 0x3C bytes, zeros
+    if (!amiibo_mode) return fail(kNfcInvalidOperation);
+    answer(0x3C);
+    return true;
+  case 0x001B: { // GetIdentificationBlock: which amiibo it is
+    if (nfc_state_ != kNfcMounted && nfc_state_ != kNfcPartlyMounted) return fail(kNfcInvalidOperation);
+    uint8_t* out = answer(0x36);
+    out[0] = d[0x54], out[1] = d[0x55], out[2] = d[0x56], out[3] = d[0x5A];
+    out[4] = d[0x59], out[5] = d[0x58], out[6] = d[0x57];
+    return true;
+  }
+  default: return false;
   }
 }
 

@@ -18,6 +18,10 @@
 #pragma comment(lib, "mfuuid.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "wmcodecdspuuid.lib")
+#elif defined(__ANDROID__)
+#include <media/NdkMediaCodec.h>
+#include <media/NdkMediaFormat.h>
+#include <thread>
 #endif
 
 namespace host {
@@ -136,8 +140,80 @@ struct Aac::Decoder {
     }
   }
 };
+#elif defined(__ANDROID__)
+// Android's AAC decoder (MediaCodec), fed whole ADTS frames, giving 16-bit PCM. Each call made on a thread of its
+// own: the game's threads run on stacks of the host's making, which Android's Java side cannot be reached from (the
+// microphone's permission, asked from one, ended the app: 2026-12-07)
+struct Aac::Decoder {
+  AMediaCodec* codec = nullptr;
+  uint32_t rate = 0, channels = 0;
+  int64_t fed = 0;
+  ~Decoder() {
+    std::thread([this] {
+      if (codec) AMediaCodec_stop(codec), AMediaCodec_delete(codec);
+    }).join();
+  }
+  bool open(uint32_t sample_rate, uint32_t channel_count) {
+    bool ok = false;
+    std::thread([&] { ok = open_here(sample_rate, channel_count); }).join();
+    return ok;
+  }
+  bool decode(const uint8_t* frame, size_t size, std::vector<int16_t>& pcm) {
+    bool ok = false;
+    std::thread([&] { ok = decode_here(frame, size, pcm); }).join();
+    return ok;
+  }
+
+  bool open_here(uint32_t sample_rate, uint32_t channel_count) {
+    rate = sample_rate, channels = channel_count;
+    codec = AMediaCodec_createDecoderByType("audio/mp4a-latm");
+    if (!codec) return false;
+    AMediaFormat* format = AMediaFormat_new();
+    AMediaFormat_setString(format, AMEDIAFORMAT_KEY_MIME, "audio/mp4a-latm");
+    AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_SAMPLE_RATE, static_cast<int32_t>(sample_rate));
+    AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_CHANNEL_COUNT, static_cast<int32_t>(channel_count));
+    AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_IS_ADTS, 1);
+    // what an MP4 would say of the stream (AudioSpecificConfig): AAC-LC, the rate's ADTS number, the channels
+    uint32_t index = 4;
+    for (uint32_t i = 0; i < 13; ++i)
+      if (kAdtsRates[i] == sample_rate) index = i;
+    const uint8_t config[2] = {static_cast<uint8_t>(2 << 3 | index >> 1), static_cast<uint8_t>((index & 1) << 7 | channel_count << 3)};
+    AMediaFormat_setBuffer(format, "csd-0", config, sizeof config);
+    const bool ok = AMediaCodec_configure(codec, format, nullptr, nullptr, 0) == AMEDIA_OK && AMediaCodec_start(codec) == AMEDIA_OK;
+    AMediaFormat_delete(format);
+    return ok;
+  }
+
+  bool decode_here(const uint8_t* frame, size_t size, std::vector<int16_t>& pcm) {
+    const ssize_t in = AMediaCodec_dequeueInputBuffer(codec, 100000);
+    size_t room = 0;
+    uint8_t* buffer = in >= 0 ? AMediaCodec_getInputBuffer(codec, static_cast<size_t>(in), &room) : nullptr;
+    if (!buffer || room < size) return false;
+    std::memcpy(buffer, frame, size);
+    if (AMediaCodec_queueInputBuffer(codec, static_cast<size_t>(in), 0, size, fed++ * 1024 * 1000000 / rate, 0) != AMEDIA_OK) return false;
+    // the frame's samples: waited for (the decoder works on a thread of its own), then whatever else is ready
+    bool got = false;
+    for (int tries = 0; tries < 8; ++tries) {
+      AMediaCodecBufferInfo info{};
+      const ssize_t out = AMediaCodec_dequeueOutputBuffer(codec, &info, got ? 0 : 50000);
+      if (out >= 0) {
+        size_t held = 0;
+        if (const uint8_t* samples = AMediaCodec_getOutputBuffer(codec, static_cast<size_t>(out), &held); samples && info.size > 0) {
+          const size_t at = pcm.size();
+          pcm.resize(at + static_cast<size_t>(info.size) / 2);
+          std::memcpy(pcm.data() + at, samples + info.offset, static_cast<size_t>(info.size) / 2 * 2);
+          got = true;
+        }
+        AMediaCodec_releaseOutputBuffer(codec, static_cast<size_t>(out), false);
+      } else if (out == AMEDIACODEC_INFO_TRY_AGAIN_LATER) {
+        break;
+      } // else its format or its buffers changed: asked again
+    }
+    return got;
+  }
+};
 #else
-// shortcut: no decoder outside Windows yet (Android: MediaCodec); the answer of a decoding that failed
+// shortcut: no decoder elsewhere; the answer of a decoding that failed
 struct Aac::Decoder {
   uint32_t rate = 0, channels = 0;
   bool open(uint32_t, uint32_t) { return false; }

@@ -241,7 +241,8 @@ static std::vector<Game> find_games(const std::wstring&) {
     if (!load_game(folder / "rom.3ds", g)) return;
     g.name = name;
     if (g.title == L"rom") g.title = widen(name); // no title in the ROM
-    g.ready = fs::is_regular_file(libraries / ("lib" + name + "_aot.so"), e);
+    // its module: among the app's libraries (the development APK), or beside its files (the published one carries none)
+    g.ready = fs::is_regular_file(libraries / ("lib" + name + "_aot.so"), e) || fs::is_regular_file(folder / ("lib" + name + "_aot.so"), e);
     games.push_back(std::move(g));
   };
   add(g_base, "sm3dl");
@@ -254,8 +255,8 @@ static std::vector<Game> find_games(const std::wstring&) {
 
 // ---- the settings, kept in menu.json ----
 // each setting: an index into its values, 0 the game as it is (the console's look) except the layout's
-enum { LANG, SCALE, LAYOUT, FILTER, FXAA, SHARPEN, LCD, SCANLINES, ANISOTROPY, MIPMAPS, STEREO, PACK,
-       SMALL_PLACE, SMALL_ALIGN, SMALL_SIZE, SWAP, kChoices };
+enum { LANG, SCALE, LAYOUT, SHARPEN, LCD, SCANLINES, ANISOTROPY, STEREO, PACK,
+       SMALL_PLACE, SMALL_ALIGN, SMALL_SIZE, SWAP, UPSCALE, SSAA, FPS, kChoices };
 struct Choice {
   const char* key;                     // in menu.json
   const wchar_t* label;
@@ -265,10 +266,20 @@ struct Choice {
 };
 static const Choice kChoices_[kChoices] = {
   {"language", L"Langue", {"auto", "fr", "en", "es", "de", "it", "ja", "zh", "zh-tw", "ko", "nl", "pt", "ru"},
-   {L"Auto (Windows)", L"Français", L"English", L"Español", L"Deutsch", L"Italiano", L"日本語", L"简体中文", L"繁體中文",
+#if defined(_WIN32)
+   {L"Auto (Windows)",
+#else
+   {L"Auto (Android)",
+#endif
+    L"Français", L"English", L"Español", L"Deutsch", L"Italiano", L"日本語", L"简体中文", L"繁體中文",
     L"한국어", L"Nederlands", L"Português", L"Русский"},
+#if defined(_WIN32)
    L"La langue de ce menu, des réglages en jeu et des jeux eux-mêmes (ceux qui l'ont). Automatique : celle de Windows."},
-  {"scale", L"Échelle de rendu", {"1", "2", "3", "4"}, {L"1× (défaut)", L"2×", L"3×", L"4×"},
+#else
+   L"La langue de ce menu, des réglages en jeu et des jeux eux-mêmes (ceux qui l'ont). Automatique : celle d'Android."},
+#endif
+  {"scale", L"Échelle de rendu", {"1", "2", "3", "4", "5", "6", "7", "8"},
+   {L"1× (défaut)", L"2×", L"3×", L"4×", L"5×", L"6×", L"7×", L"8×"},
    L"La résolution interne du rendu, en multiple de celle de la console. 1× donne les pixels d'origine (défaut)."},
   {"layout", L"Disposition", {"auto", "stacked", "side", "large", "top", "custom"},
    {L"Automatique", L"Console", L"Côte à côte", L"Grand haut", L"Haut seul", L"Personnalisée"},
@@ -276,11 +287,6 @@ static const Choice kChoices_[kChoices] = {
    L"l'autre ou côte à côte selon la forme de la fenêtre, celle qui les montre le plus grand. « Console » : l'un au-dessus de l'autre. "
    L"« Personnalisée » : les quatre réglages du petit écran plus bas, ou les écrans placés à la souris (X). "
    L"En jeu, F9 : placer les écrans à la souris dans la fenêtre (glisser, molette pour la taille) ; le choix est gardé."},
-  {"filter", L"Filtre de l'image", {"bilinear", "nearest", "sharp"}, {L"Désactivé", L"Pixels nets", L"Net lissé"},
-   L"Comment l'image est agrandie à la taille de la fenêtre. Pixels nets : sans lissage ; net lissé : les pixels "
-   L"restent nets, seuls leurs bords sont adoucis. Désactivé : lissage bilinéaire, comme jusqu'ici."},
-  {"fxaa", L"Anticrénelage (FXAA)", {"off", "on"}, {L"Désactivé", L"Activé"},
-   L"Adoucit les bords en escalier des objets 3D, sur l'image finale."},
   {"sharpen", L"Accentuation", {"off", "on"}, {L"Désactivé", L"Activé"},
    L"Rend l'image plus nette après l'agrandissement."},
   {"lcd", L"Couleurs de l'écran 3DS", {"off", "on"}, {L"Désactivé", L"Activé"},
@@ -289,8 +295,6 @@ static const Choice kChoices_[kChoices] = {
    L"Assombrit une ligne sur deux, façon écran cathodique."},
   {"anisotropy", L"Filtrage anisotrope", {"0", "2", "4", "8", "16"}, {L"Désactivé", L"2×", L"4×", L"8×", L"16×"},
    L"Des textures plus nettes quand on les voit de biais (sols, routes)."},
-  {"mipmaps", L"Mipmaps", {"off", "on"}, {L"Désactivé", L"Activé"},
-   L"Des versions réduites des textures qui n'en ont pas : moins de scintillement au loin."},
   {"stereo", L"3D", {"off", "anaglyph", "sbs"}, {L"Désactivé", L"Anaglyphe", L"Côte à côte"},
    L"L'écran du haut en relief, quand le jeu dessine les deux yeux. Anaglyphe : lunettes rouge et cyan ; "
    L"côte à côte : pour une télévision 3D ou un casque."},
@@ -306,14 +310,30 @@ static const Choice kChoices_[kChoices] = {
    L"Disposition personnalisée : la taille du petit écran, en part de sa taille d'origine."},
   {"swap", L"Inverser les écrans", {"off", "on"}, {L"Désactivé", L"Activé"},
    L"Disposition personnalisée : l'écran du bas en grand et celui du haut en petit, pour les jeux qui se jouent au tactile."},
+  // as the in-game menu (F1) has them, its words too
+  {"texture_upscale", L"Agrandir les textures", {"1", "2", "4"}, {L"Désactivé", L"2×", L"4×"},
+   L"Textures et interface agrandies en suivant leurs contours au lieu d'être étirées."},
+  {"ssaa", L"Suréchantillonnage", {"1", "2"}, {L"Désactivé", L"2×"},
+   L"Le rendu fait deux fois plus fin puis réduit : bords des objets 3D lissés. Coûteux pour la carte graphique."},
+  {"fps", L"Fréquence (FPS)", {"original", "60", "90", "120", "144"}, {L"Original", L"60 FPS", L"90 FPS", L"120 FPS", L"144 FPS"},
+   L"Cadence d'affichage : Original (30/60 Hz natif du jeu) ou rendu fluide à 60, 90, 120 ou 144 FPS."},
 };
+// the settings page's rows, in this order: the custom layout's four only when it is chosen
+static std::vector<int> shown_choices(const int* choice) {
+  std::vector<int> rows{LANG, SCALE, SSAA, UPSCALE, FPS, LAYOUT};
+  if (std::string(kChoices_[LAYOUT].names[choice[LAYOUT]]) == "custom") rows.insert(rows.end(), {SMALL_PLACE, SMALL_ALIGN, SMALL_SIZE, SWAP});
+  rows.insert(rows.end(), {SHARPEN, LCD, SCANLINES, ANISOTROPY, PACK, STEREO});
+  return rows;
+}
 struct Settings {
   int choice[kChoices] = {}; // all 0: the game as it is
 #if !defined(_WIN32)
   Settings() { choice[SCALE] = 2, choice[LAYOUT] = 3; } // the AYN Thor's own: 3x, the top screen large
 #endif
   std::wstring roms; // the folders, ; between them. Not set: the « jeux » folder beside the menu (the release's)
+  std::wstring amiibo; // where the in-game F1 dialog opens to put an amiibo on the reader. Not set: « amiibo » beside the menu
   std::wstring recomp; // 3dsrecomp's executable, empty: CTRN_3DSRECOMP or found beside the repository
+  std::string seen;     // the menu's version when it last opened: another one, its news shown once
   // the layout « Personnalisée » placed with the mouse: each screen's x, y, width, height in the console's pixels
   // (not placed: the four settings of the small screen say)
   bool placed = false;
@@ -352,8 +372,11 @@ static Settings load_settings() {
   if (const std::string v = json_value(text, "roms"); !v.empty()) s.roms = widen(v);
 #if defined(_WIN32)
   if (s.roms.empty()) s.roms = (fs::path(SDL_GetBasePath()) / "jeux").wstring();
+  s.amiibo = widen(json_value(text, "amiibo"));
+  if (s.amiibo.empty()) s.amiibo = (fs::path(SDL_GetBasePath()) / "amiibo").wstring();
 #endif
   s.recomp = widen(json_value(text, "3dsrecomp"));
+  s.seen = json_value(text, "version");
   s.placed = std::sscanf(json_value(text, "layout_top").c_str(), "%f,%f,%f,%f", &s.top[0], &s.top[1], &s.top[2], &s.top[3]) == 4 &&
              std::sscanf(json_value(text, "layout_bottom").c_str(), "%f,%f,%f,%f", &s.bottom[0], &s.bottom[1], &s.bottom[2], &s.bottom[3]) == 4;
   return s;
@@ -368,9 +391,11 @@ static void save_settings(const Settings& s) {
   std::snprintf(at[0], sizeof at[0], "%g,%g,%g,%g", s.top[0], s.top[1], s.top[2], s.top[3]);
   std::snprintf(at[1], sizeof at[1], "%g,%g,%g,%g", s.bottom[0], s.bottom[1], s.bottom[2], s.bottom[3]);
   if (s.placed) f << "  \"layout_top\": \"" << at[0] << "\",\n  \"layout_bottom\": \"" << at[1] << "\",\n";
+  if (!s.seen.empty()) f << "  \"version\": \"" << s.seen << "\",\n";
 #if defined(_WIN32)
   // the default (« jeux » beside this menu) is not written: a menu moved or run from elsewhere looks beside itself
   const bool beside = s.roms == (fs::path(SDL_GetBasePath()) / "jeux").wstring();
+  if (s.amiibo != (fs::path(SDL_GetBasePath()) / "amiibo").wstring()) f << "  \"amiibo\": " << json_string(s.amiibo) << ",\n";
 #else
   const bool beside = false;
 #endif
@@ -385,6 +410,23 @@ static void apply_language(const Settings& s) {
 #if defined(_WIN32)
   SetEnvironmentVariableA("CTRN_LANG", kLangCodes[tr_lang()]);
 #endif
+}
+#if defined(_WIN32) && defined(CTRN_VERSION)
+static const char* const kVersion = CTRN_VERSION; // a published build: it offers the newer releases (tools/release/maj.ps1)
+#else
+static const char* const kVersion = nullptr;
+#endif
+// a release's news, nouveautes/<language>.txt of its folder (UTF-8): in the menu's language, else English, else French
+static std::wstring read_news(const fs::path& folder) {
+  for (const char* code : {kLangCodes[tr_lang()], "en", "fr"}) {
+    std::ifstream f(folder / "nouveautes" / (std::string(code) + ".txt"), std::ios::binary);
+    std::string text((std::istreambuf_iterator<char>(f)), {});
+    if (text.rfind("\xEF\xBB\xBF", 0) == 0) text.erase(0, 3);
+    text.erase(std::remove(text.begin(), text.end(), '\r'), text.end());
+    while (!text.empty() && text.back() == '\n') text.pop_back();
+    if (!text.empty()) return widen(text);
+  }
+  return {};
 }
 static fs::path chosen_layout_path() { return cache_dir() / "disposition.txt"; }
 static void take_chosen_layout(Settings& s) {
@@ -893,7 +935,7 @@ static SDL_Texture* load_picture(const fs::path& path, int& w, int& h) {
 #endif
 
 // ---- the screens ----
-enum class Page { Home, Settings, Cheats, Launch, Layout, Mods };
+enum class Page { Home, Settings, Cheats, Launch, Layout, Mods, Welcome, News };
 static const uint32_t kAccent = 0x1E88E5, kInk = 0x26303B, kMuted = 0x66717E;
 static const int kColumns = 5, kRows = 3; // the grid on the bottom screen: cells of 60, from (10, 30)
 
@@ -932,6 +974,8 @@ static void bottom_bars(const std::wstring& heading, const std::wstring& button,
   fill(BOTTOM, 0, 213, 320, 1, 0xC9D0D8);
   text(BOTTOM, 160, 220, hints, {10.5f, kMuted, false, false, false, CENTER}, 310);
 }
+// a long path's end, where its folder's name is: "…" and its last characters
+static std::wstring path_end(const std::wstring& p, size_t keep = 64) { return p.size() <= keep ? p : L"…" + p.substr(p.size() - keep); }
 static void chip(float y, uint32_t rgb, const std::wstring& what) {
   fill(TOP, 26, y + 5, 7, 7, rgb);
   text(TOP, 40, y, what, {12, kInk}, 350);
@@ -974,6 +1018,8 @@ static void show_lower(ANativeWindow* window, const SDL_Surface* picture, float 
 
 // Android: the game chosen's name into *chosen (empty: the menu was left), the settings for it into *passed
 static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pair<std::string, std::string>>* passed) {
+  const bool first = !fs::exists(settings_path()); // the menu's first opening: where the ROMs are is asked
+  (void)first; // (Android: its games are in the app)
   Settings settings = load_settings();
   apply_language(settings);
   take_chosen_layout(settings); // a game that ended without the menu seeing it
@@ -1056,6 +1102,70 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
 #endif
   int option_top = 0;
   const int kOptionRows = 7;
+#if defined(_WIN32)
+  // the news: of a release ready to install (news_tag, maj\pret.txt), or of this version, just installed (news_tag empty)
+  std::wstring news, news_tag;
+  bool update_later = false; // « plus tard »: offered again when the menu opens again
+  // tools/release/maj.ps1, beside the menu, run hidden: it looks for a newer release, or installs the one ready
+  auto maj = [&](const std::wstring& args) {
+    std::wstring command = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" +
+                           (here / "maj.ps1").wstring() + L"\" " + args;
+    STARTUPINFOW startup{sizeof startup};
+    PROCESS_INFORMATION process{};
+    if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process)) return false;
+    CloseHandle(process.hProcess), CloseHandle(process.hThread);
+    return true;
+  };
+  auto look_for_update = [&] {
+    if (!kVersion || update_later || page != Page::Home) return;
+    std::ifstream f(here / "maj" / "pret.txt", std::ios::binary);
+    std::string tag;
+    std::getline(f, tag);
+    if (tag.rfind("\xEF\xBB\xBF", 0) == 0) tag.erase(0, 3);
+    while (!tag.empty() && std::isspace(static_cast<unsigned char>(tag.back()))) tag.pop_back();
+    if (tag.empty() || tag <= std::string(kVersion)) return; // as maj.ps1 compares them
+    news = read_news(here / "maj" / tag / "ctrnative"), news_tag = widen(tag), page = Page::News;
+  };
+  // the ROMs' folder chosen in Windows' own dialog, which answers from a thread of its own
+  // (the amiibo's folder too: picked_amiibo)
+  struct Picked { std::mutex lock; bool done = false; std::wstring folder; };
+  static Picked picked, picked_amiibo;
+  auto choose_folder = [&](Picked& into, const std::wstring& from) {
+    SDL_ShowOpenFolderDialog([](void* user, const char* const* list, int) {
+      auto* p = static_cast<Picked*>(user);
+      std::lock_guard<std::mutex> hold(p->lock);
+      p->done = true, p->folder = list && list[0] ? widen(list[0]) : std::wstring();
+    }, &into, window, narrow(from).c_str(), false);
+  };
+  auto choose_roms = [&] { choose_folder(picked, settings.roms.substr(0, settings.roms.find(L';'))); };
+  auto use_roms = [&](const std::wstring& folder) {
+    settings.roms = folder;
+    save_settings(settings);
+    prep.reset();
+    for (Game& g : games) if (g.texture) SDL_DestroyTexture(g.texture);
+    games = find_games(settings.roms);
+    for (Game& g : games)
+      if (!g.icon.empty()) {
+        g.texture = SDL_CreateTexture(g_renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC, 48, 48);
+        SDL_UpdateTexture(g.texture, nullptr, g.icon.data(), 48 * 4);
+      }
+    games_count = int(games.size()), selected = top_row = 0;
+    sizes.clear(), unreadable.clear();
+  };
+  auto end_welcome = [&] {
+    settings.seen = kVersion ? kVersion : "";
+    save_settings(settings);
+    page = Page::Home;
+  };
+  if (first_page == "welcome" || (first && first_page.empty())) page = Page::Welcome;
+  else if (first_page == "news") news = read_news(here), news_tag = L"v2099.01.01", page = Page::News; // a test: an update offered
+  else if (kVersion && settings.seen != kVersion) { // installed since the menu last opened: what it brings, once
+    news = read_news(here), news_tag.clear();
+    if (!news.empty() && first_page.empty()) page = Page::News;
+    settings.seen = kVersion, save_settings(settings);
+  }
+  if (kVersion && fs::is_regular_file(here / "maj.ps1") && !_wgetenv(L"CTRN_NO_UPDATE")) maj(L"-Version " + widen(kVersion));
+#endif
 
   auto keep_visible = [&] {
     const int row = selected / kColumns;
@@ -1156,17 +1266,32 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
       pass(L"CTRN_LAYOUT_TOP", custom ? at[0] : ""), pass(L"CTRN_LAYOUT_BOTTOM", custom ? at[1] : "");
       pass(L"CTRN_LAYOUT_SAVE", narrow(chosen_layout_path().wstring()));
     }
-    pass(L"CTRN_FILTER", c[FILTER] ? kChoices_[FILTER].names[c[FILTER]] : "");
     std::string effects;
-    for (int e : {FXAA, SHARPEN, LCD, SCANLINES})
+    for (int e : {SHARPEN, LCD, SCANLINES})
       if (c[e]) effects += (effects.empty() ? "" : ",") + std::string(kChoices_[e].key);
     pass(L"CTRN_EFFECTS", effects);
     pass(L"PN_ANISOTROPY", c[ANISOTROPY] ? kChoices_[ANISOTROPY].names[c[ANISOTROPY]] : "");
-    pass(L"PN_MIPMAPS", c[MIPMAPS] ? "1" : "");
     pass(L"CTRN_STEREO", c[STEREO] ? kChoices_[STEREO].names[c[STEREO]] : "");
     char id[20];
     std::snprintf(id, sizeof id, "%016llX", static_cast<unsigned long long>(g.title_id));
     pass(L"PN_TEXTURE_PACK", c[PACK] ? narrow((cache_dir() / "textures" / id).wstring()) : "");
+    pass(L"PN_TEXTURE_UPSCALE", c[UPSCALE] ? kChoices_[UPSCALE].names[c[UPSCALE]] : "");
+    pass(L"CTRN_SSAA", c[SSAA] ? kChoices_[SSAA].names[c[SSAA]] : "");
+    pass(L"CTRN_FPS", c[FPS] ? kChoices_[FPS].names[c[FPS]] : ""); // (ctrn.py: the engine's rate, for a game it knows)
+#if defined(_WIN32)
+    pass(L"CTRN_AMIIBO_DIR", narrow(settings.amiibo)); // where the game's F1 dialog opens
+#else
+    { // the codes on, as the PC's tools/ctrn.py hands them to the host: it makes their writes to data each frame.
+      // shortcut: those into the game's code need its module built again with them (ctrn.py, on the PC): they do nothing here
+      std::vector<Cheat> codes;
+      std::string on;
+      if (load_cheats(g.title_id, codes))
+        for (const Cheat& code : codes)
+          if (code.on) on += (on.empty() ? "" : ";") + code.name;
+      pass(L"CTRN_CHEATS", on.empty() ? "" : cheats_path(g.title_id, "txt").string());
+      pass(L"CTRN_CHEATS_ON", on);
+    }
+#endif
 #if defined(_WIN32)
     run = std::make_unique<Run>();
     run->built = !g.ready || !g.warm; // the preparation's screen at once
@@ -1248,20 +1373,41 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
   };
 #endif
 
-  enum Action { NONE, UP, DOWN, LEFT_, RIGHT_, A, B, X, Y, MODS, QUIT };
+  enum Action { NONE, UP, DOWN, LEFT_, RIGHT_, A, B, X, Y, MODS, AMIIBO, QUIT };
   auto act = [&](Action a) {
     if (a == NONE || SDL_GetTicks() < deaf_until) return;
+#if defined(_WIN32)
+    if (page == Page::News) {
+      if (news_tag.empty()) { // what the version just installed brings
+        if (a == A || a == B || a == QUIT) page = Page::Home;
+        return;
+      }
+      // installed by maj.ps1 once this menu has closed, the menu opened again after it
+      if (a == A && maj(L"-Installer -Attendre " + std::to_wstring(GetCurrentProcessId()))) prep.reset(), quit = true;
+      if (a == B || a == QUIT) update_later = true, page = Page::Home;
+      return;
+    }
+    if (page == Page::Welcome) {
+      if (a == A) choose_roms();
+      if (a == B || a == QUIT) end_welcome();
+      return;
+    }
+#endif
     if (page == Page::Home) {
       if (a == QUIT || a == B) quit = a == QUIT;
+#if defined(_WIN32)
+      if (games_count == 0) { if (a == Y) page = Page::Settings; if (a == A) choose_roms(); return; }
+#else
       if (games_count == 0) { if (a == Y) page = Page::Settings; return; }
+#endif
       if (a == LEFT_ && selected > 0) --selected;
       if (a == RIGHT_ && selected + 1 < games_count) ++selected;
       if (a == UP && selected >= kColumns) selected -= kColumns;
       if (a == DOWN && selected / kColumns < (games_count - 1) / kColumns) selected = std::min(selected + kColumns, games_count - 1);
       if (a == A) launch(selected);
-      if (a == Y) page = Page::Settings, option = 0;
-#if defined(_WIN32)
+      if (a == Y) page = Page::Settings, option = option_top = 0; // (its list from the top, not where it was left)
       if (a == X) page = Page::Cheats, has_cheats = load_cheats(games[selected].title_id, cheats), cheat = cheat_top = 0;
+#if defined(_WIN32)
       if (a == MODS) open_mods();
 #endif
       keep_visible();
@@ -1298,8 +1444,10 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
       if (a == Y) settings.placed = false, save_settings(settings); // back to the small screen's four settings
       if (a == A || a == B || a == X || a == QUIT) page = Page::Settings;
     } else if (page == Page::Settings) {
-      if (a == UP && option > 0) --option;
-      if (a == DOWN && option + 1 < kChoices) ++option;
+      const std::vector<int> rows = shown_choices(settings.choice);
+      const int at = int(std::find(rows.begin(), rows.end(), option) - rows.begin());
+      if (a == UP && at > 0) option = rows[at - 1];
+      if (a == DOWN && at + 1 < int(rows.size())) option = rows[at + 1];
       if (a == LEFT_ || a == RIGHT_ || a == A) {
         const int n = int(kChoices_[option].values.size());
         settings.choice[option] = (settings.choice[option] + (a == LEFT_ ? n - 1 : 1)) % n;
@@ -1308,8 +1456,14 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
         save_settings(settings);
       }
       if (a == X) page = Page::Layout;
+#if defined(_WIN32)
+      if (a == MODS) choose_roms();
+      if (a == AMIIBO) choose_folder(picked_amiibo, settings.amiibo);
+#endif
       if (a == B || a == QUIT || a == Y) page = Page::Home;
-      option_top = std::clamp(option_top, std::max(0, option - kOptionRows + 1), option);
+      const std::vector<int> now = shown_choices(settings.choice); // (the layout changed: its four came or went)
+      const int row = int(std::find(now.begin(), now.end(), option) - now.begin());
+      option_top = std::clamp(std::min(option_top, std::max(0, int(now.size()) - kOptionRows)), std::max(0, row - kOptionRows + 1), row);
     }
 #if defined(_WIN32)
     else if (run) {
@@ -1320,10 +1474,18 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
   };
   auto touch = [&](float x, float y) { // console pixels of the bottom screen
     if (SDL_GetTicks() < deaf_until) return;
+#if defined(_WIN32)
+    if (page == Page::News || page == Page::Welcome) { // its buttons: A's on the left (alone, centred), B's on the right
+      const bool one = page == Page::News && news_tag.empty();
+      if (inside(x, y, one ? 90 : 20, 150, one ? 140 : 135, 44)) return act(A);
+      if (!one && inside(x, y, 165, 150, 135, 44)) return act(B);
+      return;
+    }
+#endif
     if (page == Page::Home) {
       if (inside(x, y, 236, 3, 78, 20)) return act(Y);
-#if defined(_WIN32)
       if (inside(x, y, 152, 3, 78, 20)) return act(X);
+#if defined(_WIN32)
       if (inside(x, y, 70, 3, 76, 20)) return act(MODS);
 #endif
       for (int i = top_row * kColumns; i < std::min(games_count, (top_row + kRows) * kColumns); ++i) {
@@ -1338,9 +1500,14 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
     } else if (page == Page::Settings) {
       if (inside(x, y, 236, 3, 78, 20)) return act(B);
       if (inside(x, y, 152, 3, 78, 20)) return act(X);
+#if defined(_WIN32)
+      if (inside(x, y, 6, 3, 66, 20)) return act(MODS);
+      if (inside(x, y, 76, 3, 70, 20)) return act(AMIIBO);
+#endif
+      const std::vector<int> rows = shown_choices(settings.choice);
       const int i = option_top + int((y - 32) / 26);
-      if (y >= 32 && y < 32 + kOptionRows * 26 && i < kChoices) {
-        option = i;
+      if (y >= 32 && y < 32 + kOptionRows * 26 && i < int(rows.size())) {
+        option = rows[i];
         if (x >= 180) act(x < 245 ? LEFT_ : RIGHT_);
       }
     } else if (page == Page::Cheats) {
@@ -1448,6 +1615,7 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
             : k == SDLK_BACKSPACE || k == SDLK_C || k == SDLK_K || k == SDLK_LSHIFT ? B : k == SDLK_TAB || k == SDLK_V || k == SDLK_I ? Y
             : k == SDLK_F2 || k == SDLK_U ? X
             : k == SDLK_F3 || k == SDLK_M ? MODS
+            : k == SDLK_F4 ? AMIIBO
             : k == SDLK_ESCAPE || k == SDLK_AC_BACK ? (page == Page::Home ? QUIT : B) : NONE);
       }
       if (e.type == SDL_EVENT_GAMEPAD_ADDED)
@@ -1463,7 +1631,8 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
             // the AYN Thor's pad gives its Back key (and Select) as this button: Back, as the page says
             : b == SDL_GAMEPAD_BUTTON_BACK ? (page == Page::Home ? QUIT : B)
 #endif
-            : b == SDL_GAMEPAD_BUTTON_NORTH ? X : b == SDL_GAMEPAD_BUTTON_LEFT_SHOULDER ? MODS : NONE);
+            : b == SDL_GAMEPAD_BUTTON_NORTH ? X : b == SDL_GAMEPAD_BUTTON_LEFT_SHOULDER ? MODS
+            : b == SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER ? AMIIBO : NONE);
       }
       if (e.type == SDL_EVENT_GAMEPAD_AXIS_MOTION && e.gaxis.axis <= SDL_GAMEPAD_AXIS_LEFTY) {
         const int axis = e.gaxis.axis, now = e.gaxis.value > 16000 ? 1 : e.gaxis.value < -16000 ? -1 : 0;
@@ -1511,7 +1680,20 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
         if (g.title_id == prep_tid) g.ready = is_ready(g.title_id), g.warm = g.ready && is_warm(g.title_id);
       prep.reset();
     }
-    if (!run && SDL_GetTicks() - last_scan > 3000) last_scan = SDL_GetTicks(), look_for_new_games();
+    if (!run && SDL_GetTicks() - last_scan > 3000) last_scan = SDL_GetTicks(), look_for_new_games(), look_for_update();
+    {
+      std::lock_guard<std::mutex> hold(picked.lock);
+      if (picked.done) {
+        picked.done = false;
+        if (!picked.folder.empty()) use_roms(picked.folder);
+        if (!picked.folder.empty() && page == Page::Welcome) end_welcome();
+      }
+    }
+    {
+      std::lock_guard<std::mutex> hold(picked_amiibo.lock);
+      if (picked_amiibo.done && !picked_amiibo.folder.empty()) settings.amiibo = picked_amiibo.folder, save_settings(settings);
+      picked_amiibo.done = false;
+    }
     if (!run && !prep)
       for (Game& g : games)
         if (!g.encrypted && !g.tried && (!g.ready || !g.warm)) {
@@ -1617,6 +1799,9 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
         swprintf(where, 2048, tr(L"Les ROM .3ds déchiffrées sont cherchées dans : %ls (réglage « roms » de %ls)."), settings.roms.c_str(),
                  settings_path().wstring().c_str());
         text(TOP, 30, 115, where, {12, kMuted, false, false, true}, 340);
+#if defined(_WIN32)
+        text(TOP, 200, 190, tr(L"A : choisir le dossier des ROM"), {13, kAccent, true, false, false, CENTER});
+#endif
       } else {
         const Game& g = games[selected];
         game_card(g, 34);
@@ -1647,8 +1832,8 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
         frame(BOTTOM, 70, 3, 76, 20, 1, 0xAEB8C4);
         text(BOTTOM, 108, 5, tr(L"Mods"), {12, kInk, false, false, false, CENTER});
 #else
-      bottom_bars(heading, tr(L"Réglages"), tr(L"A : jouer     Y : réglages     Retour : quitter"));
-      if (false) {
+      bottom_bars(heading, tr(L"Réglages"), tr(L"A : jouer     X : codes     Y : réglages     Retour : quitter"));
+      if (games_count) {
 #endif
         fill(BOTTOM, 152, 3, 78, 20, 0xFFFFFF);
         frame(BOTTOM, 152, 3, 78, 20, 1, 0xAEB8C4);
@@ -1672,9 +1857,9 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
       text(TOP, 28, 72, tr(kChoices_[option].label), {14, kInk, true});
       text(TOP, 28, 94, tr(kChoices_[option].about), {12, 0x3B4552, false, false, true}, 344);
 #if defined(_WIN32)
-      text(TOP, 22, 186, tr(L"Pris en compte au prochain lancement d'un jeu ; en jeu, F1 ouvre ces réglages. Tout désactivé : "
+      text(TOP, 22, 177, tr(L"Pris en compte au prochain lancement d'un jeu ; en jeu, F1 ouvre ces réglages. Tout désactivé : "
                             L"le jeu tel qu'il est sur la console."), {11, kMuted, false, false, true}, 356);
-      bottom_bars(tr(L"Réglages"), tr(L"Retour"), tr(L"↑ ↓ : choisir      ← → : changer      B / Échap : retour"));
+      bottom_bars(L"", tr(L"Retour"), tr(L"↑ ↓ : choisir      ← → : changer      B / Échap : retour"));
 #else
       text(TOP, 22, 186, tr(L"Pris en compte au prochain lancement d'un jeu. Tout désactivé : le jeu tel qu'il est sur la console."),
            {11, kMuted, false, false, true}, 356);
@@ -1683,8 +1868,20 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
       fill(BOTTOM, 152, 3, 78, 20, 0xFFFFFF);
       frame(BOTTOM, 152, 3, 78, 20, 1, 0xAEB8C4);
       text(BOTTOM, 191, 5, tr(L"Placer"), {12, kInk, false, false, false, CENTER});
-      for (int i = option_top; i < std::min<int>(kChoices, option_top + kOptionRows); ++i) {
-        const float y = 32 + (i - option_top) * 26.f;
+#if defined(_WIN32)
+      fill(BOTTOM, 6, 3, 66, 20, 0xFFFFFF);
+      frame(BOTTOM, 6, 3, 66, 20, 1, 0xAEB8C4);
+      text(BOTTOM, 39, 5, L"ROM", {12, kInk, false, false, false, CENTER}, 60);
+      fill(BOTTOM, 76, 3, 70, 20, 0xFFFFFF);
+      frame(BOTTOM, 76, 3, 70, 20, 1, 0xAEB8C4);
+      text(BOTTOM, 111, 5, L"amiibo", {12, kInk, false, false, false, CENTER}, 64);
+      text(TOP, 22, 207, tr(L"Dossier des ROM (L / F3 pour le changer) : ") + path_end(settings.roms, 28), {10, kMuted}, 356);
+      text(TOP, 22, 221, tr(L"Dossier des amiibo (R / F4 pour le changer) : ") + path_end(settings.amiibo, 28), {10, kMuted}, 356);
+#endif
+      const std::vector<int> rows = shown_choices(settings.choice);
+      for (int r = option_top; r < std::min<int>(int(rows.size()), option_top + kOptionRows); ++r) {
+        const int i = rows[r];
+        const float y = 32 + (r - option_top) * 26.f;
         fill(BOTTOM, 6, y, 306, 24, 0xFFFFFF);
         if (i == option) frame(BOTTOM, 6, y, 306, 24, 2, kAccent);
         text(BOTTOM, 14, y + 5, tr(kChoices_[i].label), {11.5f, kInk, true}, 166);
@@ -1694,7 +1891,38 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
         text(BOTTOM, 302, y + 2, L"›", {15, i == option ? kAccent : kMuted, true, false, false, RIGHT});
       }
       fill(BOTTOM, 315, 32, 2, 180, 0xC9D0D8);
-      fill(BOTTOM, 315, 32 + 180.f * option_top / int(kChoices), 2, 180.f * kOptionRows / int(kChoices), 0x8A96A3);
+      fill(BOTTOM, 315, 32 + 180.f * option_top / int(rows.size()), 2, 180.f * kOptionRows / int(rows.size()), 0x8A96A3);
+#if defined(_WIN32)
+    } else if (page == Page::News || page == Page::Welcome) {
+      const bool offer = page == Page::News && !news_tag.empty(), one = page == Page::News && !offer;
+      wchar_t title[160];
+      if (page == Page::Welcome) swprintf(title, 160, L"%ls", tr(L"Bienvenue dans ctrnative"));
+      else if (offer) swprintf(title, 160, tr(L"Mise à jour disponible : %ls"), news_tag.c_str());
+      else swprintf(title, 160, tr(L"Nouveautés de la version %ls"), widen(kVersion ? kVersion : "").c_str());
+      text(TOP, 22, 26, title, {17, kInk, true}, 356);
+      if (page == Page::Welcome) {
+        text(TOP, 22, 56, tr(L"Où sont vos jeux ? Choisissez le dossier qui contient vos ROM 3DS déchiffrées (.3ds, .cci). "
+                              L"Vous pourrez le changer dans les réglages."), {12, kInk, false, false, true}, 356);
+        text(TOP, 22, 120, tr(L"Dossier actuel : "), {12, kMuted});
+        text(TOP, 22, 138, path_end(settings.roms, 44), {12, kInk, true}, 356);
+      }
+      else text(TOP, 22, 52, news.empty() ? std::wstring(tr(L"(pas de description)")) : news, {11, kInk, false, false, true}, 362);
+      bottom_bars(page == Page::Welcome ? tr(L"Premier lancement") : tr(L"Mise à jour"), L"",
+                  offer ? tr(L"A : installer maintenant     B : plus tard") : one ? tr(L"A : continuer")
+                        : tr(L"A : choisir le dossier     B : garder ce dossier"));
+      if (offer) text(BOTTOM, 160, 60, tr(L"Le menu se ferme pendant l'installation, puis se rouvre tout seul."),
+                      {11.5f, kInk, false, false, true, CENTER}, 280);
+      const auto button = [](float x, float w, const std::wstring& label, bool main) {
+        fill(BOTTOM, x, 150, w, 44, main ? kAccent : 0xFFFFFF);
+        frame(BOTTOM, x, 150, w, 44, 1, main ? kAccent : 0xAEB8C4);
+        text(BOTTOM, x + w / 2, 162, label, {13, main ? 0xFFFFFF : kInk, true, false, false, CENTER}, int(w) - 8);
+      };
+      if (one) button(90, 140, tr(L"Continuer"), true);
+      else {
+        button(20, 135, offer ? tr(L"Installer") : tr(L"Choisir le dossier"), true);
+        button(165, 135, offer ? tr(L"Plus tard") : tr(L"Garder ce dossier"), false);
+      }
+#endif
     } else if (page == Page::Layout) {
       text(TOP, 22, 28, tr(L"Disposition personnalisée"), {20, kInk, true});
       fill(TOP, 16, 62, 368, 112, 0xFFFFFF);
@@ -1727,7 +1955,14 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
       if (!has_cheats) {
         chip(170, 0xEF8A17, tr(L"Aucun fichier de codes pour ce jeu. Placez-le ici :"));
         const fs::path p = cheats_path(g.title_id, "txt"); // folder and name apart: a path has no space to wrap at
+#if defined(__ANDROID__)
+        // as a file manager shows it (without the storage's own root, which made the line too long to read whole)
+        std::wstring folder = p.parent_path().wstring() + L"/";
+        if (const std::wstring root = L"/storage/emulated/0/"; folder.rfind(root, 0) == 0) folder.erase(0, root.size());
+        text(TOP, 40, 186, folder, {10.5f, kInk, false, true}, 344);
+#else
         text(TOP, 40, 186, p.parent_path().wstring() + L"\\", {10.5f, kInk, false, true}, 344);
+#endif
         text(TOP, 40, 200, p.filename().wstring(), {10.5f, kInk, true, true}, 344);
         text(TOP, 40, 217, tr(L"Format Luma3DS : [Nom du code] puis des lignes XXXXXXXX YYYYYYYY"), {10, kMuted}, 344);
       } else {

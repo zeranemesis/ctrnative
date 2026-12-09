@@ -7,6 +7,8 @@ Construit depuis l'état commité de ctrnative, picanative et 3dsrecomp (dépôt
                               de quoi construire un jeu depuis sa ROM : tools/ (ctrn.py...), 3dsrecomp.exe
   ctrnative-android-arm64.apk le paquet fr.portnatif.ctrnative : hôte, picanative, SDL3, Maj ; aucun module de jeu
 --publier : le tag poussé sur origin et la release créée par gh avec ces fichiers et NOTES.md (de la sortie).
+Dans la sortie aussi : nouveautes\<langue>.txt, les nouveautés de cette version dans les 12 langues du menu, mises dans
+le zip : le menu les montre en proposant la mise à jour, puis une fois après l'avoir installée.
 Les chemins de cette machine (Dawn, SDL3, NDK, partie Java de l'APK de développement) se changent par variables."""
 import os, subprocess, sys, shutil, tarfile, io, zipfile
 from pathlib import Path
@@ -41,8 +43,11 @@ def lancer(*commandes):  # cmd lines run after vcvars, in one cmd
 def q(p): return '"%s"' % str(p).replace("\\", "/")
 
 
-# 1. l'état commité des trois dépôts
+# 1. l'état commité des trois dépôts, et les nouveautés de la version (une par langue du menu, toutes)
 OUT.mkdir(parents=True, exist_ok=True)
+LANGUES = ["fr", "en", "es", "de", "it", "ja", "zh", "zh-tw", "ko", "nl", "pt", "ru"]  # kLangCodes de src/tr.hpp
+manquantes = [l for l in LANGUES if not (OUT / "nouveautes" / (l + ".txt")).is_file()]
+assert not manquantes, "nouveautés à écrire : %s" % ", ".join(str(OUT / "nouveautes" / (l + ".txt")) for l in manquantes)
 commits = {}
 for depot in ("ctrnative", "picanative", "3dsrecomp"):
     archive = subprocess.run(["git", "-C", str(RACINE / depot), "archive", "HEAD"], check=True, capture_output=True).stdout
@@ -61,7 +66,7 @@ lancer(f'cmake -S {q(P)} -B {q(P / "build")} -G "Visual Studio 18 2026" -DCMAKE_
        f'copy /y {q(Path(DAWN) / "bin" / "dxil.dll").replace("/", chr(92))} {q(P / "build" / "Release").replace("/", chr(92))}',
        f'cmake -S {q(C)} -B {q(C / "build")} -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl -DPICANATIVE_DIR={q(P)} -DRECOMP_DIR={q(R)} {V}',
        f'cmake --build {q(C / "build")} --target ctrnative',
-       f'cmake -S {q(C / "src" / "menu")} -B {q(C / "build-menu")} -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang-cl -DSDL3_DIR={q(SDL3_PC)}',
+       f'cmake -S {q(C / "src" / "menu")} -B {q(C / "build-menu")} -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang-cl -DSDL3_DIR={q(SDL3_PC)} {V}',
        f'cmake --build {q(C / "build-menu")}')
 X = SRC / "3dsrecomp"  # its own target folder: the repository's builds are not the committed state
 subprocess.run(["cargo", "build", "--release", "--manifest-path", str(X / "Cargo.toml")], check=True)
@@ -71,7 +76,7 @@ fichiers = {n: B / n for n in ["ctrnative.exe", "picanative_engine.dll", "webgpu
                                "SDL3.dll", "pn_shaders.exe"]}
 fichiers.update({"ctrnative_menu.exe": C / "build-menu" / "ctrnative_menu.exe",
                  "3dsrecomp.exe": X / "target" / "release" / "3dsrecomp.exe", "LISEZ-MOI.txt": ICI / "LISEZ-MOI.txt", "README.txt": ICI / "README.txt",
-                 "jeux/LISEZ-MOI.txt": ICI / "jeux-LISEZ-MOI.txt"})
+                 "jeux/LISEZ-MOI.txt": ICI / "jeux-LISEZ-MOI.txt", "amiibo/LISEZ-MOI.txt": ICI / "amiibo-LISEZ-MOI.txt"})
 # the launcher and what it runs (tools/ctrn.py: build_module, mii_setup, cheats... and engine_overrides/)
 fichiers.update({"tools/" + f.relative_to(C / "tools").as_posix(): f for f in (C / "tools").rglob("*")
                  if f.is_file() and not {"release", "__pycache__"} & set(f.relative_to(C / "tools").parts)})
@@ -79,6 +84,7 @@ fichiers.update({"maj.ps1": ICI / "maj.ps1", "LICENSE": C / "LICENSE", "README.m
                  "licences/picanative-LICENSE": P / "LICENSE",
                  "licences/SDL3-LICENSE.txt": Path(SDL3_PC).parent / "LICENSE.txt"})
 fichiers.update({"sysdata/" + f.name: f for f in (C / "sysdata").iterdir()})
+fichiers.update({"nouveautes/%s.txt" % l: OUT / "nouveautes" / (l + ".txt") for l in LANGUES})
 with zipfile.ZipFile(pc, "w", zipfile.ZIP_DEFLATED) as z:
     for nom, chemin in fichiers.items():
         z.write(chemin, "ctrnative/" + nom)
@@ -124,7 +130,7 @@ subprocess.run(["cmd", "/c", str(TOOLS / "apksigner.bat"), "sign", "--ks", str(c
 (OUT / (android.name + ".idsig")).unlink(missing_ok=True)
 noms = zipfile.ZipFile(android).namelist()
 assert not any(n.endswith("_aot.so") for n in noms) and "classes2.dex" in noms, noms
-assert "ctrnative/tools/ctrn.py" in zipfile.ZipFile(pc).namelist()
+assert "ctrnative/tools/ctrn.py" in zipfile.ZipFile(pc).namelist() and "ctrnative/nouveautes/fr.txt" in zipfile.ZipFile(pc).namelist()
 print("prêts :", pc, pc.stat().st_size >> 20, "Mo ;", android, android.stat().st_size >> 20, "Mo ; versionCode", code)
 
 # 4. publication

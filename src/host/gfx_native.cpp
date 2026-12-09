@@ -719,7 +719,7 @@ bool GfxNatives::call(Thread& thread, uint32_t which) {
   if (std::find(off.begin(), off.end(), which) != off.end()) return false;
   // In cmdlist_mode (pure GPU command-list replay), keep raw PICA200 0x2C1 commands in guest RAM
   // rather than replacing them with opaque host markers so EngineInterp::cmdlist_begin() sees every matrix.
-  if (which < 50u && engine_interp_ && (engine_interp_->cmdlist_mode() || engine_interp_->calc_raw())) return false;
+  if (which < 50u && engine_interp_ && ((engine_interp_->cmdlist_mode() && !engine_interp_->palettes_only()) || engine_interp_->calc_raw())) return false;
   const uint32_t function = thread.ctx.r[15];
   const uint32_t* r = thread.ctx.r;
   Program program;
@@ -837,6 +837,14 @@ bool GfxNatives::call(Thread& thread, uint32_t which) {
     if (engine_interp_) {
       // Only explicit r0 == 1 enables cmdlist_mode; legacy overrides (SM3DL/MK7/NSMB2) leave r0 untouched.
       if (r[0] == 2u) engine_interp_->set_camera_at_send(true), engine_interp_->set_exact(true), engine_interp_->drawn_by_game();
+      // 8: as 2, the bone palettes the game copies whole into its list (no matrix call of its own) blended by the host
+      // in each list run (Mario Sports Superstars)
+      if (r[0] == 8u) engine_interp_->set_camera_at_send(true), engine_interp_->set_exact(true), engine_interp_->drawn_by_game_palettes();
+      // 10: as 9, for a game whose step's picture is shown when it has waited for its list, a step after its draw as the
+      // console: no hold; each image's list apart, run after all the step's draws (Pokemon Rumble World)
+      if (r[0] == 9u || r[0] == 10u) engine_interp_->set_camera_at_send(true), engine_interp_->set_exact(true), engine_interp_->drawn_by_game_but_matrices();
+      engine_interp_->set_hold_step(r[0] == 8u || r[0] == 9u);
+      engine_interp_->set_placed_by_step(r[0] == 10u);
       // 3: a replayed command list (as 1) with one image per refresh of the display (New Super Mario Bros. 2
       // showed 180 images a second on a 144 Hz display)
       if (r[0] == 3u) engine_interp_->set_exact(true);

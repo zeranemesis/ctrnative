@@ -10,6 +10,9 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#elif defined(__ANDROID__)
+#include <SDL3/SDL_locale.h>
+#include <SDL3/SDL_stdinc.h>
 #endif
 #include <cstdint>
 #include <cstdio>
@@ -41,8 +44,22 @@ inline int tr_system() {
     case LANG_RUSSIAN: return RU;
     default: return EN;
   }
+#elif defined(__ANDROID__)
+  // Android's first language (SDL reads it from the system): English when it is none of the twelve
+  int count = 0, found = EN;
+  SDL_Locale** locales = SDL_GetPreferredLocales(&count);
+  if (locales && count > 0 && locales[0]->language) {
+    const char* l = locales[0]->language;
+    const char* c = locales[0]->country ? locales[0]->country : "";
+    if (!std::strcmp(l, "zh")) found = !std::strcmp(c, "TW") || !std::strcmp(c, "HK") || !std::strcmp(c, "MO") ? ZH_TW : ZH;
+    else
+      for (int k = 0; k < kLangs; ++k)
+        if (!std::strcmp(l, kLangCodes[k])) found = k;
+  }
+  SDL_free(locales);
+  return found;
 #else
-  return FR; // shortcut: Android (the AYN Thor) stays French; its locale through JNI when the menu there gets it
+  return EN;
 #endif
 }
 // the language in use: CTRN_LANG (one of kLangCodes: the menu's setting, passed to the game), else the system's
@@ -64,6 +81,16 @@ inline const uint8_t kCfgLanguage[kLangs] = {2, 1, 5, 3, 4, 0, 6, 11, 7, 8, 9, 1
 // one: English, French, Spanish, Portuguese; a Japanese one: Japanese), else English, else the region's own.
 // regions: the icon's region lockout (bit 0 Japan, 1 the Americas, 2 Europe, 3 Australia, 4 China, 5 Korea,
 // 6 Taiwan), 0 unknown
+// the console's region (CFG: 0 Japan, 1 the Americas, 2 Europe, 3 Australia, 4 China, 5 Korea, 6 Taiwan), for the
+// game: a console its icon lets run it. Europe when it allows Europe or says nothing (the old answer); else the first
+// it allows. A game checks it (Pokémon Rumble Blast USA stops with svcBreak on a European console's answer).
+inline uint8_t console_region(uint32_t regions) {
+  if (!(regions & 0x7F) || (regions & 0x7F) == 0x7F || (regions >> 2 & 1)) return 2;
+  for (uint8_t r : {1, 3, 0, 4, 5, 6})
+    if (regions >> r & 1) return r;
+  return 2;
+}
+
 inline uint8_t console_language(uint32_t regions) {
   static const uint16_t kHas[7] = {0x001, 0x226, 0x73E, 0x73E, 0x040, 0x080, 0x800}; // bit n: CFG language n
   const uint8_t l = kCfgLanguage[tr_lang()];
@@ -100,6 +127,25 @@ inline const wchar_t* const kTr[][kLangs] = {
    L"O idioma deste menu, dos ajustes durante o jogo e dos próprios jogos (os que o têm). Automático: o "
    L"do Windows.",
    L"Язык этого меню, внутриигровых настроек и самих игр (где он есть). Автоматически: язык Windows."},
+  {L"La langue de ce menu, des réglages en jeu et des jeux eux-mêmes (ceux qui l'ont). Automatique : "
+   L"celle d'Android.",
+   L"The language of this menu, of the in-game settings and of the games themselves (those that have "
+   L"it). Automatic: Android's language.",
+   L"El idioma de este menú, de los ajustes en el juego y de los propios juegos (los que lo tienen). "
+   L"Automático: el de Android.",
+   L"Die Sprache dieses Menüs, der Einstellungen im Spiel und der Spiele selbst (sofern vorhanden). "
+   L"Automatisch: die von Android.",
+   L"La lingua di questo menu, delle impostazioni in gioco e dei giochi stessi (quelli che la hanno). "
+   L"Automatica: quella di Android.",
+   L"このメニュー、ゲーム内設定、対応しているゲーム本体の言語です。自動: Androidの言語になります。",
+   L"本菜单、游戏内设置以及游戏本身（支持的游戏）使用的语言。自动：跟随 Android 的语言。",
+   L"此選單、遊戲內設定以及遊戲本身（支援的遊戲）所使用的語言。自動：使用 Android 的語言。",
+   L"이 메뉴, 게임 내 설정, 그리고 (지원하는) 게임 자체의 언어입니다. 자동: Android의 언어.",
+   L"De taal van dit menu, van de instellingen in het spel en van de spellen zelf (die het "
+   L"ondersteunen). Automatisch: de taal van Android.",
+   L"O idioma deste menu, dos ajustes durante o jogo e dos próprios jogos (os que o têm). Automático: o "
+   L"do Android.",
+   L"Язык этого меню, внутриигровых настроек и самих игр (где он есть). Автоматически: язык Android."},
   {L"Échelle de rendu",
    L"Render scale",
    L"Escala de renderizado",
@@ -622,6 +668,18 @@ inline const wchar_t* const kTr[][kLangs] = {
    L"Texturas e interface ampliadas seguindo seus contornos em vez de esticadas. Aplicado ao retomar.",
    L"Текстуры и интерфейс увеличиваются с учётом контуров, а не растягиваются. Применяется при "
    L"возобновлении."},
+  {L"Textures et interface agrandies en suivant leurs contours au lieu d'être étirées.",
+   L"Textures and interface enlarged along their outlines instead of being stretched.",
+   L"Texturas e interfaz ampliadas siguiendo sus contornos en lugar de estirarse.",
+   L"Texturen und Oberfläche entlang ihrer Konturen vergrößert statt gestreckt.",
+   L"Texture e interfaccia ingrandite seguendo i contorni invece di essere stirate.",
+   L"テクスチャとインターフェースを、引き伸ばさずに輪郭に沿って拡大します。",
+   L"纹理和界面沿轮廓放大，而不是简单拉伸。",
+   L"沿輪廓放大貼圖與介面，而非直接拉伸。",
+   L"텍스처와 인터페이스를 늘리는 대신 윤곽선을 따라 확대합니다.",
+   L"Texturen en interface worden vergroot langs hun contouren in plaats van uitgerekt.",
+   L"Texturas e interface ampliadas seguindo seus contornos em vez de esticadas.",
+   L"Текстуры и интерфейс увеличиваются с учётом контуров, а не растягиваются."},
   {L"Suréchantillonnage", L"Supersampling", L"Supermuestreo", L"Supersampling", L"Supercampionamento", L"スーパーサンプリング", L"超级采样", L"超取樣", L"슈퍼샘플링", L"Supersampling", L"Supersampling", L"Суперсэмплинг"},
   {L"Le rendu fait deux fois plus fin puis réduit : bords des objets 3D lissés. Coûteux pour la carte "
    L"graphique.",
@@ -1098,6 +1156,18 @@ inline const wchar_t* const kTr[][kLangs] = {
    L"A: spelen     Y: instellingen     Terug: afsluiten",
    L"A: jogar     Y: ajustes     Voltar: sair",
    L"A: играть     Y: настройки     Назад: выход"},
+  {L"A : jouer     X : codes     Y : réglages     Retour : quitter",
+   L"A: play     X: cheats     Y: settings     Back: quit",
+   L"A: jugar     X: trucos     Y: ajustes     Atrás: salir",
+   L"A: spielen     X: Cheats     Y: Einstellungen     Zurück: beenden",
+   L"A: gioca     X: trucchi     Y: impostazioni     Indietro: esci",
+   L"A: プレイ     X: チート     Y: 設定     Back: 終了",
+   L"A：游玩     X：金手指     Y：设置     返回：退出",
+   L"A：遊玩     X：作弊碼     Y：設定     Back：離開",
+   L"A: 플레이     X: 치트     Y: 설정     Back: 종료",
+   L"A: spelen     X: codes     Y: instellingen     Terug: afsluiten",
+   L"A: jogar     X: códigos     Y: ajustes     Voltar: sair",
+   L"A: играть     X: коды     Y: настройки     Назад: выход"},
   {L"Codes", L"Cheats", L"Trucos", L"Cheats", L"Trucchi", L"チート", L"金手指", L"作弊碼", L"치트", L"Codes", L"Códigos", L"Коды"},
   {L"Pris en compte au prochain lancement d'un jeu ; en jeu, F1 ouvre ces réglages. Tout désactivé : le "
    L"jeu tel qu'il est sur la console.",
@@ -1655,6 +1725,122 @@ inline const wchar_t* const kTr[][kLangs] = {
    L"A / B: terug naar het menu",
    L"A / B: voltar ao menu",
    L"A / B: назад в меню"},
+  // the update offered by the menu (tools/release/maj.ps1), and the ROMs' folder chosen at its first opening
+  {L"Mise à jour disponible : %ls", L"Update available: %ls", L"Actualización disponible: %ls", L"Update verfügbar: %ls",
+   L"Aggiornamento disponibile: %ls", L"アップデートがあります：%ls", L"有可用更新：%ls", L"有可用的更新：%ls",
+   L"업데이트 가능: %ls", L"Update beschikbaar: %ls", L"Atualização disponível: %ls", L"Доступно обновление: %ls"},
+  {L"Nouveautés de la version %ls", L"What's new in %ls", L"Novedades de la versión %ls", L"Neu in Version %ls",
+   L"Novità della versione %ls", L"%ls の新機能", L"%ls 版本新内容", L"%ls 版本新功能", L"%ls 버전의 새로운 기능",
+   L"Nieuw in versie %ls", L"Novidades da versão %ls", L"Что нового в версии %ls"},
+  {L"Bienvenue dans ctrnative", L"Welcome to ctrnative", L"Bienvenido a ctrnative", L"Willkommen bei ctrnative",
+   L"Benvenuto in ctrnative", L"ctrnative へようこそ", L"欢迎使用 ctrnative", L"歡迎使用 ctrnative", L"ctrnative에 오신 것을 환영합니다",
+   L"Welkom bij ctrnative", L"Bem-vindo ao ctrnative", L"Добро пожаловать в ctrnative"},
+  {L"Où sont vos jeux ? Choisissez le dossier qui contient vos ROM 3DS déchiffrées (.3ds, .cci). "
+   L"Vous pourrez le changer dans les réglages.",
+   L"Where are your games? Choose the folder that holds your decrypted 3DS ROMs (.3ds, .cci). "
+   L"You can change it later in the settings.",
+   L"¿Dónde están tus juegos? Elige la carpeta que contiene tus ROM de 3DS descifradas (.3ds, .cci). "
+   L"Podrás cambiarla en los ajustes.",
+   L"Wo sind deine Spiele? Wähle den Ordner mit deinen entschlüsselten 3DS-ROMs (.3ds, .cci). "
+   L"Du kannst ihn später in den Einstellungen ändern.",
+   L"Dove sono i tuoi giochi? Scegli la cartella che contiene le tue ROM 3DS decrittate (.3ds, .cci). "
+   L"Potrai cambiarla nelle impostazioni.",
+   L"ゲームはどこにありますか？復号済みの3DS ROM（.3ds、.cci）が入ったフォルダーを選んでください。"
+   L"あとで設定から変更できます。",
+   L"你的游戏在哪里？请选择存放已解密 3DS ROM（.3ds、.cci）的文件夹。之后可以在设置中更改。",
+   L"你的遊戲在哪裡？請選擇存放已解密 3DS ROM（.3ds、.cci）的資料夾。之後可以在設定中變更。",
+   L"게임은 어디에 있나요? 복호화된 3DS ROM(.3ds, .cci)이 들어 있는 폴더를 선택하세요. 나중에 설정에서 바꿀 수 있습니다.",
+   L"Waar staan je spellen? Kies de map met je ontsleutelde 3DS-ROM's (.3ds, .cci). "
+   L"Je kunt hem later wijzigen in de instellingen.",
+   L"Onde estão os seus jogos? Escolha a pasta que contém as suas ROM de 3DS descriptografadas (.3ds, .cci). "
+   L"Poderá alterá-la nas definições.",
+   L"Где ваши игры? Выберите папку с расшифрованными ROM для 3DS (.3ds, .cci). "
+   L"Её можно будет изменить в настройках."},
+  {L"Dossier actuel : ", L"Current folder: ", L"Carpeta actual: ", L"Aktueller Ordner: ", L"Cartella attuale: ",
+   L"現在のフォルダー：", L"当前文件夹：", L"目前的資料夾：", L"현재 폴더: ", L"Huidige map: ", L"Pasta atual: ", L"Текущая папка: "},
+  {L"(pas de description)", L"(no description)", L"(sin descripción)", L"(keine Beschreibung)", L"(nessuna descrizione)",
+   L"（説明なし）", L"（无说明）", L"（無說明）", L"(설명 없음)", L"(geen beschrijving)", L"(sem descrição)", L"(нет описания)"},
+  {L"Premier lancement", L"First launch", L"Primer inicio", L"Erster Start", L"Primo avvio", L"初回起動", L"首次启动",
+   L"首次啟動", L"첫 실행", L"Eerste start", L"Primeira execução", L"Первый запуск"},
+  {L"Mise à jour", L"Update", L"Actualización", L"Update", L"Aggiornamento", L"アップデート", L"更新", L"更新", L"업데이트",
+   L"Update", L"Atualização", L"Обновление"},
+  {L"A : installer maintenant     B : plus tard", L"A: install now     B: later", L"A: instalar ahora     B: más tarde",
+   L"A: jetzt installieren     B: später", L"A: installa ora     B: più tardi", L"A: 今すぐインストール     B: あとで",
+   L"A：立即安装     B：稍后", L"A：立即安裝     B：稍後", L"A: 지금 설치     B: 나중에", L"A: nu installeren     B: later",
+   L"A: instalar agora     B: mais tarde", L"A: установить сейчас     B: позже"},
+  {L"A : continuer", L"A: continue", L"A: continuar", L"A: weiter", L"A: continua", L"A: 続ける", L"A：继续", L"A：繼續",
+   L"A: 계속", L"A: doorgaan", L"A: continuar", L"A: продолжить"},
+  {L"A : choisir le dossier     B : garder ce dossier", L"A: choose the folder     B: keep this folder",
+   L"A: elegir la carpeta     B: mantener esta carpeta", L"A: Ordner wählen     B: diesen Ordner behalten",
+   L"A: scegli la cartella     B: mantieni questa cartella", L"A: フォルダーを選ぶ     B: このフォルダーのまま",
+   L"A：选择文件夹     B：保留此文件夹", L"A：選擇資料夾     B：保留此資料夾", L"A: 폴더 선택     B: 이 폴더 유지",
+   L"A: map kiezen     B: deze map houden", L"A: escolher a pasta     B: manter esta pasta",
+   L"A: выбрать папку     B: оставить эту папку"},
+  {L"Le menu se ferme pendant l'installation, puis se rouvre tout seul.",
+   L"The menu closes during the installation, then opens again by itself.",
+   L"El menú se cierra durante la instalación y luego se vuelve a abrir solo.",
+   L"Das Menü schließt sich während der Installation und öffnet sich danach von selbst wieder.",
+   L"Il menu si chiude durante l'installazione, poi si riapre da solo.",
+   L"インストール中はメニューが閉じ、終わると自動で再び開きます。",
+   L"安装期间菜单会关闭，完成后自动重新打开。",
+   L"安裝期間選單會關閉，完成後自動重新開啟。",
+   L"설치하는 동안 메뉴가 닫히고, 끝나면 자동으로 다시 열립니다.",
+   L"Het menu sluit tijdens de installatie en opent daarna vanzelf weer.",
+   L"O menu fecha durante a instalação e depois volta a abrir sozinho.",
+   L"Во время установки меню закроется, а затем откроется само."},
+  {L"Continuer", L"Continue", L"Continuar", L"Weiter", L"Continua", L"続ける", L"继续", L"繼續", L"계속", L"Doorgaan",
+   L"Continuar", L"Продолжить"},
+  {L"Installer", L"Install", L"Instalar", L"Installieren", L"Installa", L"インストール", L"安装", L"安裝", L"설치",
+   L"Installeren", L"Instalar", L"Установить"},
+  {L"Choisir le dossier", L"Choose folder", L"Elegir carpeta", L"Ordner wählen", L"Scegli cartella", L"フォルダーを選ぶ",
+   L"选择文件夹", L"選擇資料夾", L"폴더 선택", L"Map kiezen", L"Escolher pasta", L"Выбрать папку"},
+  {L"Plus tard", L"Later", L"Más tarde", L"Später", L"Più tardi", L"あとで", L"稍后", L"稍後", L"나중에", L"Later",
+   L"Mais tarde", L"Позже"},
+  {L"Garder ce dossier", L"Keep this folder", L"Mantener esta", L"Diesen behalten", L"Mantieni questa", L"このままにする",
+   L"保留此文件夹", L"保留此資料夾", L"이 폴더 유지", L"Deze houden", L"Manter esta", L"Оставить эту"},
+  {L"A : choisir le dossier des ROM", L"A: choose the ROM folder", L"A: elegir la carpeta de ROM",
+   L"A: ROM-Ordner wählen", L"A: scegli la cartella delle ROM", L"A: ROMフォルダーを選ぶ", L"A：选择 ROM 文件夹",
+   L"A：選擇 ROM 資料夾", L"A: ROM 폴더 선택", L"A: ROM-map kiezen", L"A: escolher a pasta das ROM",
+   L"A: выбрать папку с ROM"},
+  {L"Dossier des ROM (L / F3 pour le changer) : ", L"ROM folder (L / F3 to change it): ",
+   L"Carpeta de ROM (L / F3 para cambiarla): ", L"ROM-Ordner (L / F3 zum Ändern): ",
+   L"Cartella delle ROM (L / F3 per cambiarla): ", L"ROMフォルダー（L / F3で変更）：", L"ROM 文件夹（L / F3 更改）：",
+   L"ROM 資料夾（L / F3 變更）：", L"ROM 폴더 (L / F3로 변경): ", L"ROM-map (L / F3 om te wijzigen): ",
+   L"Pasta das ROM (L / F3 para alterar): ", L"Папка ROM (L / F3 — изменить): "},
+  {L"Dossier des amiibo (R / F4 pour le changer) : ", L"amiibo folder (R / F4 to change it): ",
+   L"Carpeta de amiibo (R / F4 para cambiarla): ", L"amiibo-Ordner (R / F4 zum Ändern): ",
+   L"Cartella degli amiibo (R / F4 per cambiarla): ", L"amiiboフォルダー（R / F4で変更）：", L"amiibo 文件夹（R / F4 更改）：",
+   L"amiibo 資料夾（R / F4 變更）：", L"amiibo 폴더 (R / F4로 변경): ", L"amiibo-map (R / F4 om te wijzigen): ",
+   L"Pasta dos amiibo (R / F4 para alterar): ", L"Папка amiibo (R / F4 — изменить): "},
+  {L"Aucun", L"None", L"Ninguno", L"Keins", L"Nessuno", L"なし", L"无", L"無", L"없음", L"Geen", L"Nenhum", L"Нет"},
+  {L"Poser un amiibo (fichier .bin)", L"Place an amiibo (.bin file)", L"Colocar un amiibo (archivo .bin)",
+   L"amiibo auflegen (.bin-Datei)", L"Posiziona un amiibo (file .bin)", L"amiiboをタッチ（.binファイル）",
+   L"放置 amiibo（.bin 文件）", L"放置 amiibo（.bin 檔案）", L"amiibo 올리기 (.bin 파일)",
+   L"Een amiibo plaatsen (.bin-bestand)", L"Colocar um amiibo (arquivo .bin)", L"Положить amiibo (файл .bin)"},
+  {L"Pose un amiibo sur le lecteur de la console : ← → parcourent les fichiers .bin du dossier « amiibo » de l'application.",
+   L"Places an amiibo on the console's reader: ← → go through the .bin files of the app's “amiibo” folder.",
+   L"Coloca un amiibo en el lector de la consola: ← → recorren los archivos .bin de la carpeta «amiibo» de la aplicación.",
+   L"Legt ein amiibo auf das Lesegerät der Konsole: ← → blättern durch die .bin-Dateien im Ordner „amiibo“ der App.",
+   L"Posiziona un amiibo sul lettore della console: ← → scorrono i file .bin della cartella «amiibo» dell'app.",
+   L"本体のリーダーにamiiboをタッチします：← → でアプリの「amiibo」フォルダの.binファイルを切り替えます。",
+   L"把 amiibo 放到主机的读取器上：← → 在应用的“amiibo”文件夹的 .bin 文件间切换。",
+   L"把 amiibo 放到主機的讀取器上：← → 在應用程式「amiibo」資料夾的 .bin 檔案間切換。",
+   L"본체의 리더에 amiibo를 올립니다: ← → 로 앱의 “amiibo” 폴더에 있는 .bin 파일을 넘깁니다.",
+   L"Plaatst een amiibo op de lezer van de console: ← → bladeren door de .bin-bestanden in de map “amiibo” van de app.",
+   L"Coloca um amiibo no leitor do console: ← → percorrem os arquivos .bin da pasta “amiibo” do aplicativo.",
+   L"Кладёт amiibo на считыватель консоли: ← → перебирают файлы .bin из папки «amiibo» приложения."},
+  {L"Pose un amiibo sur le lecteur de la console : Entrée choisit son fichier (.bin), ← le retire.",
+   L"Places an amiibo on the console's reader: Enter chooses its file (.bin), ← removes it.",
+   L"Coloca un amiibo en el lector de la consola: Intro elige su archivo (.bin), ← lo retira.",
+   L"Legt ein amiibo auf das Lesegerät der Konsole: Eingabe wählt seine Datei (.bin), ← nimmt es weg.",
+   L"Posiziona un amiibo sul lettore della console: Invio sceglie il file (.bin), ← lo rimuove.",
+   L"本体のリーダーにamiiboをタッチします：Enterでファイル（.bin）を選び、←で離します。",
+   L"把 amiibo 放到主机的读取器上：Enter 选择其文件（.bin），← 将其移开。",
+   L"把 amiibo 放到主機的讀取器上：Enter 選擇其檔案（.bin），← 將其移開。",
+   L"본체의 리더에 amiibo를 올립니다: Enter로 파일(.bin)을 고르고, ←로 내립니다.",
+   L"Plaatst een amiibo op de lezer van de console: Enter kiest het bestand (.bin), ← haalt het weg.",
+   L"Coloca um amiibo no leitor do console: Enter escolhe o arquivo (.bin), ← o retira.",
+   L"Кладёт amiibo на считыватель консоли: Enter — выбрать файл (.bin), ← — убрать."},
 };
 
 // s in the language in use (s itself in French, or when the table has no row for it)

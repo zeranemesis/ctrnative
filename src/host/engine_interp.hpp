@@ -51,6 +51,7 @@ public:
   bool active() const { return enabled() && in_frame_; }
   bool cmdlist_mode() const { return enabled() && cmdlist_mode_; }
   bool pure_replay() const { return enabled() && pure_replay_; }
+  bool palettes_only() const { return palettes_only_; }
   // What the game's step (procCalc_) writes into the command list itself (Mario Kart 7: its particles) is in the
   // step's first image only: kept as the game's own bytes (no host marks, calc_raw), and written again at the
   // head of each further image's list before the game draws it.
@@ -63,7 +64,22 @@ public:
   void set_exact(bool on) { exact_ = on; }
   // a step whose images the game draws itself: the lists are not paired by rank any more (left on by a replayed step
   // before it, the pairing placed the matrices of the images drawn a second time, one step late)
-  void drawn_by_game() { cmdlist_mode_ = false; }
+  void drawn_by_game() { cmdlist_mode_ = false, palettes_only_ = false, but_matrices_ = false; }
+  // the game draws each image and the lists run go through the list pass for their bone palettes only (native 51, 8)
+  void drawn_by_game_palettes() { cmdlist_mode_ = true, palettes_only_ = true, but_matrices_ = false, pure_replay_ = false; }
+  // the same, the list pass blending all but the 3x4 and 4x4 matrices (native 51, 9): the vertex arrays, vectors and
+  // panel blocks the game writes once a step (Mario Party The Top 100's ropes), and the matrices the game copies into
+  // its list itself (a one-bone palette, its size a 3x4's); the ones the natives write are theirs to place
+  void drawn_by_game_but_matrices() { drawn_by_game_palettes(), but_matrices_ = true; }
+  // the places the natives wrote matrices at, kept for the whole step (native 51, 10): each image's list lies apart and
+  // runs after all the step's draws (Pokemon Rumble World); forgotten at each image's start, the list pass blended a
+  // second time what the natives had placed and each image showed the one before
+  void set_placed_by_step(bool on) { placed_by_step_ = on; }
+  // The images of a step the game draws and runs at once, at its draw (natives 51, 8 and 9): on the console, that
+  // step's list runs at the next step's end and its picture is shown at the end of the one after, a step later than
+  // these images reach the queue. The queue holds each of them that long (main.cpp's engine pacer), as the console.
+  void set_hold_step(bool on) { hold_step_ = on; }
+  double hold_seconds() const { return hold_step_ && native_tick_hz_ > 0.0 ? 1.0 / native_tick_hz_ : 0.0; }
   bool exact() const { return exact_; }
   // How often the queued images are to be shown: the display's rate when they are one per refresh (exact),
   // else the count of images per step times the game's rate.
@@ -287,6 +303,8 @@ private:
   // how many images those steps keep: 2 first (measured in Mario Kart 7's start of race, three images overran
   // the step by under a millisecond and two fit), 1 if a step is late again while at 2
   uint32_t image_cap_ = 2;
+  uint32_t slow_steps_ = 0;  // steps in a row whose images between were given up, too long (subframe_pace)
+  bool gave_up_now_ = false; // this step's were
   // One late step alone is a hiccup (a texture loaded) and changes nothing; a second within a second lowers the
   // cap. The cap is raised again only when the step's measured work (update to last image shown, without the wait
   // for the display) says one more image fits: trying blindly cost a 33 ms step every half second.
@@ -329,6 +347,11 @@ private:
   double display_phase_ = 0.0; // where the display's next refresh falls in the next step (of a step); 0: not yet
   uint32_t plan_tick(bool single);
   bool cmdlist_mode_ = false;
+  bool palettes_only_ = false; // the list pass blends the bone palettes only, the rest placed by the game's draw
+  bool but_matrices_ = false;  // with palettes_only_: the list pass blends all but the matrices the natives placed
+  std::atomic<bool> hold_step_{false}; // set_hold_step (read by the pacer's thread)
+  std::unordered_set<uint32_t> placed_at_; // but_matrices_: where in the list (physical) the natives put this image's matrices
+  bool placed_by_step_ = false;            // set_placed_by_step: placed_at_ holds the whole step's
   bool pure_replay_ = false;
   bool calc_raw_ = false;
   bool camera_at_send_ = false;

@@ -24,7 +24,8 @@ uint64_t fnv(const uint8_t* bytes, size_t size) {
 
 } // namespace
 
-bool Module::load(const std::string& path, const uint8_t* code, uint32_t base, uint32_t size, std::string& error) {
+bool Module::load(const std::string& path, const uint8_t* code, uint32_t base, uint32_t size, std::string& error,
+                  bool partial) {
 #if defined(_WIN32)
   // LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR refuses a relative path (error 87)
   const std::string full = std::filesystem::absolute(path).string();
@@ -45,6 +46,7 @@ bool Module::load(const std::string& path, const uint8_t* code, uint32_t base, u
   auto symbol = [&](const char* name) { return static_cast<const void*>(dlsym(library, name)); };
 #endif
   library_ = library;
+  path_ = path;
   const auto* abi = static_cast<const uint32_t*>(symbol("recomp_abi"));
   const auto* count = static_cast<const uint32_t*>(symbol("recomp_entry_count"));
   const auto* origins = static_cast<const Origins*>(symbol("recomp_origins"));
@@ -59,15 +61,7 @@ bool Module::load(const std::string& path, const uint8_t* code, uint32_t base, u
     module_count_ = modules_ ? *modules : 0;
   }
   finish_ =reinterpret_cast<void (*)()>(const_cast<void*>(symbol("recomp_finish")));
-  // the module was generated from this very code: every piece's hash matches
-  for (uint32_t i = 0; i < origins->piece_count; ++i) {
-    const Piece& piece = origins->pieces[i];
-    if (piece.start < base || piece.end < piece.start || piece.end > base + size ||
-        fnv(code + (piece.start - base), piece.end - piece.start) != piece.hash) {
-      error = "the module was generated from different code";
-      return false;
-    }
-  }
+  origins_ = origins;
   for (uint32_t i = 1; i < count_; ++i)
     if (entries_[i - 1].address >= entries_[i].address) {
       error = "the module's entries are not sorted";
@@ -81,6 +75,12 @@ bool Module::load(const std::string& path, const uint8_t* code, uint32_t base, u
     dense_base_ = first;
     dense_.assign(span + 1, nullptr);
     for (uint32_t i = 0; i < count_; ++i) dense_[entries_[i].address - first] = entries_[i].code;
+  }
+  // the module was generated from this very code: every piece's hash matches (partial: those of the functions that
+  // run, the others stale)
+  if (refresh(code, base, size) && (!partial || !origins->functions)) {
+    error = "the module was generated from different code";
+    return false;
   }
   std::printf("[host] entries %08x-%08x: %s\n", first, first + span,
               dense_.empty() ? "searched (too spread)" : "found in one read");
@@ -97,10 +97,15 @@ Module::~Module() {
 
 namespace {
 
-Code find(const Entry* entries, uint32_t count, uint32_t address) {
+const Entry* find_entry(const Entry* entries, uint32_t count, uint32_t address) {
   const Entry* end = entries + count;
   const Entry* at = std::lower_bound(entries, end, address, [](const Entry& e, uint32_t a) { return e.address < a; });
-  return at != end && at->address == address ? at->code : nullptr;
+  return at != end && at->address == address ? at : nullptr;
+}
+
+Code find(const Entry* entries, uint32_t count, uint32_t address) {
+  const Entry* at = find_entry(entries, count, address);
+  return at ? at->code : nullptr;
 }
 
 } // namespace
@@ -108,12 +113,77 @@ Code find(const Entry* entries, uint32_t count, uint32_t address) {
 Code Module::lookup(uint32_t address) const {
   if (!dense_.empty()) {
     if (const uint32_t at = address - dense_base_; at < dense_.size() && dense_[at]) return dense_[at];
-  } else if (Code code = find(entries_, count_, address)) {
-    return code;
+  } else if (const Entry* at = find_entry(entries_, count_, address)) {
+    const uint32_t owner = stale_ ? origins_->owners[at - entries_] : NO_ORIGIN;
+    if (owner == NO_ORIGIN || !origins_->stale[owner]) return at->code;
   }
   for (const Placed& p : placed_) // a module's entries are offsets from where it was loaded
     if (address - p.base < p.size) return find(p.module->entries, p.module->count, address - p.base);
+  for (const auto& more : added_)
+    if (Code code = more.second->lookup(address)) return code;
   return nullptr;
+}
+
+bool Module::add(const std::string& path, const uint8_t* code, uint32_t base, uint32_t size, std::string& error,
+                 uint32_t need) {
+  for (const auto& [at, more] : added_)
+    if (at == base && more->path_ == path) {
+      error = "loaded already";
+      return false;
+    }
+  refresh_added(base, code, size); // the code there now: what changed in those added before is stale
+  auto more = std::make_unique<Module>();
+  if (!more->load(path, code, base, size, error, true)) return false;
+  if (need && !more->lookup(need) && !more->lookup(need | 1)) {
+    char why[64];
+    std::snprintf(why, sizeof why, "no code as it is now at %08x", need);
+    error = why;
+    return false;
+  }
+  // the others at base stay loaded, after it: their functions still as they are run from them (two snapshots of a
+  // plugin, each with code the other has stale, no longer replace each other at every call: CTGP-7 in a race), and a
+  // thread may be inside one (CTGP-7's plugin unpacking itself twice: the first one freed under it, the host crashed)
+  added_.emplace(added_.begin(), base, std::move(more));
+  natives_stale_ = true;
+  return true;
+}
+
+uint32_t Module::refresh_added(uint32_t base, const uint8_t* code, uint32_t size) {
+  uint32_t stale = 0;
+  for (const auto& [at, more] : added_)
+    if (at == base) stale += more->refresh(code, base, size);
+  return stale;
+}
+
+uint32_t Module::refresh(const uint8_t* code, uint32_t base, uint32_t size) {
+  const Origins& o = *origins_;
+  std::vector<bool> changed(o.piece_count);
+  bool any = false;
+  for (uint32_t i = 0; i < o.piece_count; ++i) {
+    const Piece& piece = o.pieces[i];
+    changed[i] = piece.start < base || piece.end < piece.start || piece.end > base + size ||
+                 fnv(code + (piece.start - base), piece.end - piece.start) != piece.hash;
+    any = any || changed[i];
+  }
+  if (!any && !stale_) return 0;
+  if (!o.functions) return any; // no functions to tell apart: all of it or none
+  // a function is stale when a piece of its code changed: its flag set and its start never matched, so that entering
+  // it, from its own module too, unwinds to the host with its address (3dsrecomp's STALE_CHECK)
+  stale_ = 0;
+  for (uint32_t f = 0; f < o.count; ++f) {
+    const Origin& function = o.functions[f];
+    bool stale = false;
+    for (uint32_t r = function.first; r < function.first + function.count && !stale; ++r)
+      for (uint32_t p = o.runs[r].first; p < o.runs[r].end && !stale; ++p) stale = changed[p];
+    o.stale[f] = stale, o.starts[f] = stale ? NO_START : function.start;
+    stale_ += stale;
+  }
+  // their entries not found any more: the host's to translate (on_missing_code)
+  if (!dense_.empty())
+    for (uint32_t i = 0; i < count_; ++i)
+      dense_[entries_[i].address - dense_base_] =
+          o.owners[i] != NO_ORIGIN && o.stale[o.owners[i]] ? nullptr : entries_[i].code;
+  return stale_;
 }
 
 uint32_t Module::guest_function(const void* native) const {

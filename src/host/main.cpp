@@ -5,6 +5,7 @@
 #include "profiler.hpp"
 #include "cheats.hpp"
 #include "dsp.hpp"
+#include "csnd.hpp"
 #include "engine_interp.hpp"
 #include "gfx_native.hpp"
 #include "gsp.hpp"
@@ -32,7 +33,9 @@
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
+#include <optional>
 #include <vector>
+#include <map>
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -374,35 +377,9 @@ LONG WINAPI watch_writes(EXCEPTION_POINTERS* e) {
 void ctrn_android_game_over(); // android.cpp
 #endif
 
-#if defined(_WIN32) && defined(CTRN_VERSION)
-#define CTRN_WIDE_(text) L##text
-#define CTRN_WIDE(text) CTRN_WIDE_(text)
-// a published build: maj.ps1, beside the host, looks for a newer release on GitHub in the background and puts it in
-// place once this host has stopped (the next launch runs it). CTRN_NO_UPDATE=1: no look
-static void look_for_update() {
-  if (const char* no = std::getenv("CTRN_NO_UPDATE"); no && *no && *no != '0') return;
-  wchar_t exe[MAX_PATH];
-  const DWORD length = GetModuleFileNameW(nullptr, exe, MAX_PATH);
-  if (!length || length == MAX_PATH) return;
-  const auto script = std::filesystem::path(exe).parent_path() / "maj.ps1";
-  if (!std::filesystem::exists(script)) return;
-  std::wstring command = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" +
-                         script.wstring() + L"\" -Version " CTRN_WIDE(CTRN_VERSION) L" -Attendre " +
-                         std::to_wstring(GetCurrentProcessId());
-  STARTUPINFOW startup{sizeof startup};
-  PROCESS_INFORMATION process{};
-  if (CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process))
-    CloseHandle(process.hProcess), CloseHandle(process.hThread);
-  std::printf("[maj] version %s, a newer release looked for in the background (maj.log)\n", CTRN_VERSION);
-}
-#endif
-
 int main(int argc, char** argv) {
 #if defined(_WIN32)
   SetUnhandledExceptionFilter(report_crash);
-#endif
-#if defined(_WIN32) && defined(CTRN_VERSION)
-  if (!std::getenv("CTRN_WARM_ONLY")) look_for_update(); // not from the 4 hosts of a warm-up, each its own look
 #endif
   const auto started = std::chrono::steady_clock::now();
   if (argc != 3 && argc != 4) {
@@ -462,9 +439,13 @@ int main(int argc, char** argv) {
   image.data_address = u32(exheader, 0x30), image.data_pages = u32(exheader, 0x34), image.data_size = u32(exheader, 0x38);
   image.bss_size = u32(exheader, 0x3C);
   image.priority = exheader[0x20F];
+  std::memcpy(image.name, exheader.data(), 8);
+  std::memcpy(&image.program_id, exheader.data() + 0x200, 8);
   // the application's memory by the old 3DS's system mode, flag 0's high nibble: 0 prod 64 MiB, 2 dev1 96 MiB,
   // 3 dev2 80 MiB, 4 dev3 72 MiB, 5 dev4 32 MiB
-  switch (exheader[0x20E] >> 4) {
+  // CTRN_MEMORY_MODE: the loader's override (Luma's, as a plugin loader sets it for the title it starts)
+  const char* memory_mode = std::getenv("CTRN_MEMORY_MODE");
+  switch (memory_mode ? std::atoi(memory_mode) : exheader[0x20E] >> 4) {
   case 2: image.app_memory = 96u << 20; break;
   case 3: image.app_memory = 80u << 20; break;
   case 4: image.app_memory = 72u << 20; break;
@@ -480,9 +461,34 @@ int main(int argc, char** argv) {
   host::Memory memory;
   host::Module module;
   std::string error;
-  if (!module.load(argv[1], code.data(), image.text_address, image.code_size, error)) {
+  // a game a plugin hooks: its module translated from the code with branches to the hooks' relays
+  // (CTRN_TRANSLATED_CODE, tools/plugin_hooks.py); the game's memory keeps its own
+  std::vector<uint8_t> hooked_code;
+  if (const char* translated = std::getenv("CTRN_TRANSLATED_CODE")) {
+    std::ifstream in(translated, std::ios::binary);
+    hooked_code.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    if (hooked_code.size() != code.size()) hooked_code.clear();
+  }
+  if (!module.load(argv[1], hooked_code.empty() ? code.data() : hooked_code.data(), image.text_address,
+                   image.code_size, error)) {
     std::fprintf(stderr, "%s\n", error.c_str());
     return 2;
+  }
+  // the relays themselves (CTRN_PLUGIN_HOOKS: <modules>/<base>-<hash>, its .bin and its translation)
+  // shortcut: Module::add opens CTRN_MODULE_FILE on Android, upgrade when a plugin runs there
+  if (const char* hooks = std::getenv("CTRN_PLUGIN_HOOKS")) {
+    std::ifstream in(std::string(hooks) + ".bin", std::ios::binary);
+    const std::vector<uint8_t> relays{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    const uint32_t base = static_cast<uint32_t>(std::strtoul(std::filesystem::path(hooks).filename().string().c_str(), nullptr, 16));
+#if defined(_WIN32)
+    const std::string library = std::string(hooks) + ".dll";
+#else
+    const std::string library = std::string(hooks) + ".so";
+#endif
+    if (relays.empty() || !module.add(library, relays.data(), base, static_cast<uint32_t>(relays.size()), error)) {
+      std::fprintf(stderr, "the relays of the plugin's hooks: %s\n", relays.empty() ? "none" : error.c_str());
+      return 2;
+    }
   }
 #if defined(_WIN32)
   g_crash_module = &module;
@@ -490,6 +496,15 @@ int main(int argc, char** argv) {
 
   // the engine draws from the game's physical memory, and owns the window
   char message[512] = {};
+  // the console's motion from the window: the tilt keys (F2 upright, F3/F4 turning at 90 degrees a second), then a
+  // gamepad's own sensors and the mouse (pn_input's gyro and accel)
+  const auto motion_of = [](const pn_input& in, host::Services::Input& to) {
+    if (in.tilt_vertical) to.accel[1] = 0.0f, to.accel[2] = -1.0f;
+    if (in.accel_on) std::copy(in.accel, in.accel + 3, to.accel);
+    to.gyro[in.tilt_vertical ? 2 : 1] = 90.0f * in.tilt_yaw;
+    if (in.gyro_on)
+      for (int i = 0; i < 3; ++i) to.gyro[i] += in.gyro[i];
+  };
   pn_engine* engine = pn_create_ex(
       [](void* user, uint32_t address, uint32_t size) { return static_cast<host::Memory*>(user)->physical(address, size); },
       // CTRN_UNCACHED=1: no surfaces kept on the GPU, every one read back (4 times slower; captures
@@ -512,7 +527,14 @@ int main(int argc, char** argv) {
     const std::string recipes = (std::filesystem::path(argv[1]).parent_path() / "pipelines.pnpl").string();
     std::printf("[host] %u GPU pipelines of earlier runs made again ahead\n", pn_warm_pipelines(engine, recipes.c_str()));
     // Fixed step waits for the pipelines it actually draws with.
-    if (!std::getenv("CTRN_FIXED_STEP")) pn_warm_some(engine, 10000000);
+    // Android: all of them before the game starts (one compiled during the game is a stop of 9 to 81 ms). A PC's are
+    // made ahead when the game is built (CTRN_WARM_ONLY): 10 s at most here, the rest as the game needs them
+#if defined(__ANDROID__)
+    constexpr uint32_t kWarmTime = UINT32_MAX;
+#else
+    constexpr uint32_t kWarmTime = 10000000;
+#endif
+    if (!std::getenv("CTRN_FIXED_STEP")) pn_warm_some(engine, kWarmTime);
   }
   // CTRN_WARM_ONLY=1 (tools/ctrn.py, once the game is built): the pipelines made, kept in the GPU's disk cache, and
   // nothing run. The game's first launch then finds them there instead of compiling them (minutes for the games of
@@ -642,6 +664,7 @@ int main(int argc, char** argv) {
   services.module = &module;
   services.program_id = program_id;
   services.language = console_language(rom.regions); // the player's language, as a console of the game's region has it
+  services.region = console_region(rom.regions);
   host::Gsp gsp(kernel, engine);
   host::EngineInterp engine_interp(memory);
   gfx_natives.set_engine_interp(&engine_interp);
@@ -649,15 +672,19 @@ int main(int argc, char** argv) {
   gsp.set_stereo(settings_look.stereo != 0);
   engine_interp.set_subframe_mode_callback([&](bool on) { pn_engine_set_subframe_mode(engine, on ? 1 : 0); });
   host::Dsp dsp(kernel);
+  host::Csnd csnd(kernel);
   host::Y2r y2r;
   host::native = {&kernel, &gsp, &dsp, &services}; // the native API the platform layer calls
   kernel.set_services([&](host::Kernel& k, host::Thread& t, const std::string& name, uint32_t* command) {
     if (name == "gsp::Gpu") return gsp.handle(t, command);
     if (name == "dsp::DSP") return dsp.handle(t, command);
+    if (name == "csnd:SND") return csnd.handle(t, command);
     if (name == "y2r:u") return y2r.handle(k, command);
     return services.handle(k, t, name, command) || services.answer_neutrally(name, command);
   });
   kernel.load(image);
+  services.read_jump(kernel);
+  services.load_plugin(kernel);
   std::printf("[host] %u recompiled entries; running natively (no emulator, no interpreter)\n", module.entry_count());
   std::fflush(stdout);
 #if defined(_WIN32)
@@ -674,6 +701,12 @@ int main(int argc, char** argv) {
                        ((window && !fixed_step && !scripted) || std::getenv("CTRN_CAMERA_TEST_PPM") != nullptr);
   // the PC's microphone as the console's while a game samples, in real time with a window. CTRN_NO_MIC=1: silence
   services.mic_on = window && !fixed_step && !scripted && std::getenv("CTRN_NO_MIC") == nullptr;
+  // CTRN_AMIIBO=<dump.bin>: that amiibo on the reader from the start (F1 lifts it or puts another)
+  if (const char* amiibo = std::getenv("CTRN_AMIIBO")) {
+    auto lock = kernel.lock();
+    services.amiibo_place(kernel, amiibo);
+    settings_look.amiibo = services.amiibo_file().wstring();
+  }
   // Mario Tennis Open (EUR) underruns its streaming voices when audio and guest scheduling run independently.
   // Advance through each DSP deadline in guest time while pacing the window by the host clock.
   const bool guest_deadlines = fixed_step || mario_tennis;
@@ -691,15 +724,22 @@ int main(int argc, char** argv) {
   std::atomic<bool> presenter_stop{false};
   std::thread presenter;
   std::atomic<bool> engine_pacer_stop{false};
-  std::mutex age_mu; // CTRN_ENGINE_PRESENT_LOG: the button-read time of each image waiting in the queue
-  std::deque<std::chrono::steady_clock::time_point> age_ticks;
+  // each image of the queue's notes, by the tag it carries in the queue: when it was put there, and when the game read
+  // the buttons for it (CTRN_ENGINE_PRESENT_LOG, CTRN_PRESENT_NS_LOG). Kept in lists beside the queue, a list cleared
+  // when nothing was shown (while the image being queued had its notes already) left each wait counted against a later
+  // image: the shortest wait read 2 ms with one image more waiting (Mario Golf World Tour, 39 ms from the buttons in
+  // one run, 25 in the next)
+  struct QueueNote {
+    std::chrono::steady_clock::time_point made, tick;
+  };
+  std::mutex age_mu;
+  std::map<uint64_t, QueueNote> queue_notes;
+  uint64_t queue_tags = 0;
   // An exact game's images wait in the queue for however long the first present happened to leave them: 5 ms of age
   // for nothing on the PC at 144 (the presents cannot be drawn sooner: each takes its time). The host's refresh is
   // moved instead, by what the queue's thread asks here (ns, later when positive): the game's steps, and the images
   // with them, come that much later, until the shortest wait of half a second of presents is 2 ms.
-  std::deque<std::chrono::steady_clock::time_point> made_at; // when each image of the queue was put in it
   std::atomic<int64_t> refresh_shift_ns{0};
-  std::deque<long long> queued_ticks; // CTRN_PRESENT_NS_LOG: each queued image's step time (ns)
   std::thread engine_pacer;
   std::mutex engine_pacer_mu;
   std::condition_variable engine_pacer_cv;
@@ -721,6 +761,8 @@ int main(int argc, char** argv) {
       setpriority(PRIO_PROCESS, 0, -10);
 #endif
       auto next_at = std::chrono::steady_clock::now();
+      std::chrono::steady_clock::time_point shown_last{}; // when an image of the queue was last handed over
+      std::chrono::steady_clock::time_point held_last{};  // when the system last held a hand-over (its queue full)
       while (!engine_pacer_stop.load(std::memory_order_relaxed)) {
         bool display_paced = false;
         // Android: the next picture at CTRN_PRESENT_OFFSET_US (3000 by default) after one of the display's own
@@ -739,10 +781,26 @@ int main(int argc, char** argv) {
             display_paced = true;
             // the newest picture only: one made while another waited replaces it (not an exact game's: each of its
             // images is one refresh's, and those of a step are made together)
-            if (const int dropped = engine_interp.exact() ? 0 : pn_window_queue_keep(window, 1)) {
-              std::lock_guard<std::mutex> lk(age_mu);
-              for (int k = 0; k < dropped && !queued_ticks.empty(); ++k) queued_ticks.pop_front();
-            }
+            if (!engine_interp.exact()) pn_window_queue_keep(window, 1);
+          }
+        }
+        // the images drawn a step ahead of the console's (EngineInterp::hold_seconds): the oldest one shown once it
+        // has waited that long, the display left as it is until then; the queue keeps that many more
+        const double hold_s = engine_interp.exact() ? engine_interp.hold_seconds() : 0.0;
+        const int hold_images = hold_s > 0.0 ? std::min(5, static_cast<int>(hold_s * engine_interp.pace_hz() + 0.5)) : 0;
+        if (hold_s > 0.0) {
+          std::optional<std::chrono::steady_clock::time_point> made;
+          {
+            std::lock_guard<std::mutex> lk(age_mu);
+            if (!queue_notes.empty()) made = queue_notes.begin()->second.made;
+          }
+          const auto due_at = made ? *made + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(hold_s)) : next_at;
+          if (made && due_at > next_at + std::chrono::milliseconds(1)) {
+            next_at += std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(1.0 / std::max(1.0, engine_interp.pace_hz())));
+            const auto now = std::chrono::steady_clock::now();
+            if (next_at < now - std::chrono::milliseconds(50)) next_at = now;
+            std::this_thread::sleep_until(next_at);
+            continue;
           }
         }
         const auto present_from = std::chrono::steady_clock::now();
@@ -752,16 +810,19 @@ int main(int argc, char** argv) {
           std::lock_guard lk(engine_pacer_mu);
           queued_before = engine_queued;
         }
-        const int rem = pn_window_present_queued(window);
-        if (std::getenv("CTRN_ENGINE_PRESENT_LOG")) {
+        uint64_t tag = 0;
+        const int rem = pn_window_present_queued_tagged(window, &tag);
+        std::optional<QueueNote> note; // the shown image's (the older ones' were given up with them)
+        {
+          std::lock_guard<std::mutex> lk(age_mu);
+          if (const auto it = queue_notes.find(tag); tag && it != queue_notes.end()) note = it->second, queue_notes.erase(queue_notes.begin(), std::next(it));
+        }
+        {
           const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - present_from).count();
-          if (ms > 2.0) std::fprintf(stderr, "[engine-slow-show] %.2f ms%c", ms, 10);
+          if (ms > 2.0 && std::getenv("CTRN_ENGINE_PRESENT_LOG")) std::fprintf(stderr, "[engine-slow-show] %.2f ms%c", ms, 10);
+          if (rem >= 0 && ms > 4.0) held_last = std::chrono::steady_clock::now();
         }
         if (rem < 0) {
-          {
-            std::lock_guard<std::mutex> lk(age_mu);
-            made_at.clear();
-          }
           // No image at its time: awaited CTRN_PRESENT_GRACE_US (2000 by default) past it and shown as it comes, still
           // in its refresh of the display; the clock is kept. Not there by then, its refresh is lost and it is shown
           // at the next time. Waited for 8 ms whatever came and the clock started again from there, an image a
@@ -776,25 +837,38 @@ int main(int argc, char** argv) {
           });
           lk.unlock();
           if (came) continue;
+#if defined(__ANDROID__)
+          // No image for this refresh: the last one handed over again. With a picture every other refresh only (a
+          // step's images but one given up), Android held each hand-over 11 to 13 ms, the renderer kept meanwhile:
+          // the game's requests waited behind it, its next step was late again and the images stayed given up
+          // (Mario Kart 7 on the AYN Thor: 60 images a second for 3 to 14 s after its start, or a whole race, with
+          // one in ten shown 25 to 33 ms; 244 hand-overs held in 30 s). Not through a loading (none for 0.1 s).
+          // CTRN_NO_PRESENT_AGAIN=1: not done.
+          static const bool again = std::getenv("CTRN_NO_PRESENT_AGAIN") == nullptr;
+          // Nor for CTRN_PRESENT_AGAIN_REST_MS (250 by default) after a hand-over the system held over 4 ms: its queue
+          // is full, one more keeps it so, and each hand-over after it is held a refresh with the renderer kept (Mario
+          // Kart 7 on the AYN Thor: 16 of a game's 46 steps over 36 ms, the game's requests waiting up to 93 ms).
+          static const auto rest = std::chrono::milliseconds(std::getenv("CTRN_PRESENT_AGAIN_REST_MS") ? std::atoll(std::getenv("CTRN_PRESENT_AGAIN_REST_MS")) : 250);
+          const auto now_again = std::chrono::steady_clock::now();
+          if (again && engine_interp.exact() && now_again - shown_last < std::chrono::milliseconds(100) && now_again - held_last >= rest)
+            pn_window_present_again(window);
+#endif
           next_at += std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(1.0 / std::max(1.0, engine_interp.pace_hz())));
           std::this_thread::sleep_until(next_at);
           continue;
         }
+        shown_last = std::chrono::steady_clock::now();
         {
           static double least_wait = 1e9;
           static int waits = 0;
-          {
-            std::lock_guard<std::mutex> lk(age_mu);
-            if (!made_at.empty()) {
-              waited_ms = std::chrono::duration<double, std::milli>(present_from - made_at.front()).count();
-              least_wait = std::min(least_wait, waited_ms);
-              made_at.pop_front();
-            }
+          if (note) {
+            waited_ms = std::chrono::duration<double, std::milli>(present_from - note->made).count();
+            least_wait = std::min(least_wait, waited_ms);
           }
           if (++waits >= static_cast<int>(engine_interp.pace_hz() * 0.5)) {
             static const bool shifting = std::getenv("CTRN_NO_REFRESH_SHIFT") == nullptr;
             if (shifting && engine_interp.exact() && pn_display_refresh_hz() <= 0.0 && least_wait < 1e8) {
-              const double shift_ms = std::clamp((least_wait - 2.0) * 0.5, -0.5, 0.5);
+              const double shift_ms = std::clamp((least_wait - 1000.0 * hold_s - 2.0) * 0.5, -0.5, 0.5);
               refresh_shift_ns.fetch_add(static_cast<int64_t>(shift_ms * 1e6), std::memory_order_relaxed);
               if (std::getenv("CTRN_ENGINE_PRESENT_LOG"))
                 std::fprintf(stderr, "[engine-queue] shortest wait %.2f ms: the refresh moved %.2f ms%c", least_wait, shift_ms, 10);
@@ -805,11 +879,7 @@ int main(int argc, char** argv) {
         if (std::getenv("CTRN_ENGINE_PRESENT_LOG")) { // when the queue showed an image, and how many wait in it
           static auto shown = std::chrono::steady_clock::now();
           const auto at = std::chrono::steady_clock::now();
-          double age = -1.0; // since the game read the buttons for this image
-          {
-            std::lock_guard<std::mutex> lk(age_mu);
-            if (!age_ticks.empty()) age = std::chrono::duration<double, std::milli>(at - age_ticks.front()).count(), age_ticks.pop_front();
-          }
+          const double age = note ? std::chrono::duration<double, std::milli>(at - note->tick).count() : -1.0; // since the game read the buttons for this image
           double place = -1.0; // where in the display's refresh the present was asked (ms after its start)
           if (int64_t d_at = 0, d_lasts = 0; pn_display_refresh(&d_at, &d_lasts) && d_lasts > 0) {
             int64_t off = (std::chrono::duration_cast<std::chrono::nanoseconds>(present_from.time_since_epoch()).count() - d_at) % d_lasts;
@@ -822,11 +892,7 @@ int main(int argc, char** argv) {
         {
           static const bool ns_log = std::getenv("CTRN_PRESENT_NS_LOG") != nullptr;
           if (ns_log) {
-            long long tick = 0;
-            {
-              std::lock_guard<std::mutex> lk(age_mu);
-              if (!queued_ticks.empty()) tick = queued_ticks.front(), queued_ticks.pop_front();
-            }
+            const long long tick = note ? std::chrono::duration_cast<std::chrono::nanoseconds>(note->tick.time_since_epoch()).count() : 0;
             if (tick) std::fprintf(stderr, "[present-ns] %lld %lld%c", tick,
                                    static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()), 10);
           }
@@ -845,23 +911,17 @@ int main(int argc, char** argv) {
         // display without a picture, and on the AYN Thor one was given up every 4 s and a refresh missed as often.
         // Shown faster instead, the presents could not be: each takes its time.
         static int presents = 0, lowest = 1 << 20;
-        lowest = std::min(lowest, rem);
+        lowest = std::min(lowest, rem - hold_images);
         if (++presents >= static_cast<int>(nominal_hz * 1.5)) {
           if (engine_interp.exact() && lowest >= 2 && lowest < (1 << 20)) {
             const int dropped = pn_window_queue_keep(window, rem - (lowest - 1));
-            {
-              std::lock_guard<std::mutex> lk(age_mu);
-              for (int k = 0; k < dropped && !age_ticks.empty(); ++k) age_ticks.pop_front();
-              for (int k = 0; k < dropped && !queued_ticks.empty(); ++k) queued_ticks.pop_front();
-              for (int k = 0; k < dropped && !made_at.empty(); ++k) made_at.pop_front();
-            }
             if (std::getenv("CTRN_ENGINE_PRESENT_LOG"))
               std::fprintf(stderr, "[engine-queue] %d or more waiting for 1.5 s: %d given up%c", lowest, dropped, 10);
           }
           presents = 0, lowest = 1 << 20;
         }
         // Gently trim cadence if queue exceeds 1 logic tick so latency stays low with zero drops.
-        const double pace_hz = rem > static_cast<int>(k_sub) ? nominal_hz * 1.12 : nominal_hz;
+        const double pace_hz = rem - hold_images > static_cast<int>(k_sub) ? nominal_hz * 1.12 : nominal_hz;
         const auto step = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
             std::chrono::duration<double>(1.0 / pace_hz));
         next_at += step;
@@ -1003,6 +1063,7 @@ int main(int argc, char** argv) {
           auto lock = kernel.lock();
           dsp.audio_frame();
           samples = dsp.take_output();
+          csnd.mix(samples); // the CSND unit's channels, on the same codec
           kernel.wake();
         }
         if (window && !samples.empty())
@@ -1133,11 +1194,6 @@ int main(int argc, char** argv) {
       const auto now = std::chrono::steady_clock::now();
       if (mode >= 2) std::fprintf(stderr, "[engine-present] %.2f ms a %.3f%c", std::chrono::duration<double, std::milli>(now - last).count(), alpha, 10);
       last = now;
-      if (mode >= 2) {
-        std::lock_guard<std::mutex> lk(age_mu);
-        if (age_ticks.size() == 8) age_ticks.pop_front(); // the queue drops its oldest image at 8 too
-        age_ticks.push_back(engine_interp.shown_tick());
-      }
     }
     if (mode == 4) gsp_show_pictures(); // Gsp shows them, each at the end of its transfers
     int64_t display_at = 0, display_lasts = 0;
@@ -1146,22 +1202,16 @@ int main(int argc, char** argv) {
     // display (37 ms from the buttons either way) and pictures lost when two fell in one refresh.
     static const bool pacing = std::getenv("CTRN_PRESENT_PACED") != nullptr;
     const bool paced = mode == 1 && pacing && pn_display_refresh(&display_at, &display_lasts);
-    if (paced || mode >= 2) { // CTRN_PRESENT_NS_LOG: when the buttons were read for each image the queue is to show
-      static const bool ns_log = std::getenv("CTRN_PRESENT_NS_LOG") != nullptr;
-      if (ns_log) {
-        std::lock_guard<std::mutex> lk(age_mu);
-        if (queued_ticks.size() == 8) queued_ticks.pop_front();
-        queued_ticks.push_back(std::chrono::duration_cast<std::chrono::nanoseconds>(engine_interp.shown_tick().time_since_epoch()).count());
-      }
-    }
     if (window && !fixed_step && mode != 4) {
       if (mode >= 2 || paced) {
+        uint64_t tag;
         {
           std::lock_guard<std::mutex> lk(age_mu);
-          if (made_at.size() == 8) made_at.pop_front(); // the queue drops its oldest image at 8 too
-          made_at.push_back(std::chrono::steady_clock::now());
+          tag = ++queue_tags;
+          queue_notes[tag] = {std::chrono::steady_clock::now(), engine_interp.shown_tick()};
+          while (queue_notes.size() > 16) queue_notes.erase(queue_notes.begin()); // the queue holds 8
         }
-        pn_window_enqueue_frame(window, screens.data());
+        pn_window_enqueue_frame_tagged(window, screens.data(), tag);
         ensure_engine_pacer();
         {
           std::lock_guard lk(engine_pacer_mu);
@@ -1210,6 +1260,35 @@ int main(int argc, char** argv) {
   double idle_at = 0, engine_at = 0;
   const host::TestInput test_input;
   const host::Cheats cheats; // CTRN_CHEATS, CTRN_CHEATS_ON: none on by default
+#if defined(__ANDROID__)
+  // Android: a picture (320x240, bytes R G B A) in the bottom screen's framebuffer (stored a column at a time from the
+  // bottom, as save_screen reads it), for the in-game menu and the keyboard; the game's own bytes are kept the first
+  // time and put back by a null picture
+  const auto bottom_picture = [&](const pn_screen& s, std::vector<uint8_t>& kept, const uint8_t* rgba) {
+    static const uint32_t bpp[] = {4, 3, 2, 2, 2, 2, 2, 2};
+    const uint32_t f = s.format & 7, px = bpp[f], stride = s.stride ? s.stride : 240 * px, size = stride * 320;
+    if (!s.address) return;
+    if (kept.empty()) pn_sync_for_cpu(engine, s.address, size), pn_sync_for_cpu(engine, s.address, size);
+    uint8_t* fb = memory.physical(s.address, size);
+    if (!fb) return;
+    if (kept.empty()) kept.assign(fb, fb + size);
+    pn_cpu_wrote(engine, s.address, size); // before the write: what the GPU still owes memory there comes first
+    if (!rgba) std::memcpy(fb, kept.data(), size);
+    else
+      for (uint32_t x = 0; x < 320; ++x)
+        for (uint32_t y = 0; y < 240; ++y) {
+          const uint8_t* c = rgba + (y * 320 + x) * 4;
+          uint8_t* p = fb + x * stride + (239 - y) * px;
+          const uint16_t v = f == 2 ? uint16_t((c[0] >> 3) << 11 | (c[1] >> 2) << 5 | c[2] >> 3)
+                           : f == 3 ? uint16_t((c[0] >> 3) << 11 | (c[1] >> 3) << 6 | (c[2] >> 3) << 1 | 1)
+                                    : uint16_t((c[0] >> 4) << 12 | (c[1] >> 4) << 8 | (c[2] >> 4) << 4 | 15);
+          if (f == 0) p[0] = 0xFF, p[1] = c[2], p[2] = c[1], p[3] = c[0];
+          else if (f == 1) p[0] = c[2], p[1] = c[1], p[2] = c[0];
+          else p[0] = uint8_t(v), p[1] = uint8_t(v >> 8);
+        }
+    pn_cpu_flushed(engine, s.address, size); // the screen's picture made from these bytes is forgotten: made again
+  };
+#endif
 #if defined(_WIN32)
   static const char* watch_env = std::getenv("CTRN_WATCH_WRITE");
   if (watch_env) AddVectoredExceptionHandler(1, watch_writes), g_watch.kernel = &kernel, g_watch.module = &module;
@@ -1260,39 +1339,20 @@ int main(int argc, char** argv) {
         // the right eye, or stops
         const auto apply_in_game = [&](const host::Look& l) {
           apply_look(l);
+          // the amiibo put on the reader or lifted; one that is no amiibo's dump is not put there
+          if (std::filesystem::path(l.amiibo) != services.amiibo_file()) {
+            services.amiibo_place(kernel, l.amiibo);
+            settings_look.amiibo = services.amiibo_file().wstring();
+          }
           gsp.set_stereo(l.stereo != 0);
           const float slider = l.stereo ? 1.0f : 0.0f;
           memory.write_any(0x1FF81080, &slider, 4);
         };
 #if defined(__ANDROID__)
-        // the menu's picture in the bottom screen's framebuffer (stored a column at a time from the bottom, as
-        // save_screen reads it), the game's own bytes kept and put back at the end
+        // the menu's picture in the bottom screen's framebuffer, the game's own bytes kept and put back at the end
         std::vector<uint8_t> kept;
-        host::overlay_show = [&](const uint8_t* rgba) {
-          static const uint32_t bpp[] = {4, 3, 2, 2, 2, 2, 2, 2};
-          const pn_screen& s = screens[1];
-          const uint32_t f = s.format & 7, px = bpp[f], stride = s.stride ? s.stride : 240 * px, size = stride * 320;
-          if (!s.address) return;
-          if (kept.empty()) pn_sync_for_cpu(engine, s.address, size), pn_sync_for_cpu(engine, s.address, size);
-          uint8_t* fb = memory.physical(s.address, size);
-          if (!fb) return;
-          if (kept.empty()) kept.assign(fb, fb + size);
-          pn_cpu_wrote(engine, s.address, size); // before the write: what the GPU still owes memory there comes first
-          if (!rgba) std::memcpy(fb, kept.data(), size);
-          else
-            for (uint32_t x = 0; x < 320; ++x)
-              for (uint32_t y = 0; y < 240; ++y) {
-                const uint8_t* c = rgba + (y * 320 + x) * 4;
-                uint8_t* p = fb + x * stride + (239 - y) * px;
-                const uint16_t v = f == 2 ? uint16_t((c[0] >> 3) << 11 | (c[1] >> 2) << 5 | c[2] >> 3)
-                                 : f == 3 ? uint16_t((c[0] >> 3) << 11 | (c[1] >> 3) << 6 | (c[2] >> 3) << 1 | 1)
-                                          : uint16_t((c[0] >> 4) << 12 | (c[1] >> 4) << 8 | (c[2] >> 4) << 4 | 15);
-                if (f == 0) p[0] = 0xFF, p[1] = c[2], p[2] = c[1], p[3] = c[0];
-                else if (f == 1) p[0] = c[2], p[1] = c[1], p[2] = c[0];
-                else p[0] = uint8_t(v), p[1] = uint8_t(v >> 8);
-              }
-          pn_cpu_flushed(engine, s.address, size); // the screen's picture made from these bytes is forgotten: made again
-        };
+        host::overlay_show = [&](const uint8_t* rgba) { bottom_picture(screens[1], kept, rgba); };
+        host::overlay_window = window;
 #endif
         const bool stay = host::overlay_run(settings_look, apply_in_game, [&](unsigned& buttons) {
           pn_input now{};
@@ -1328,11 +1388,19 @@ int main(int argc, char** argv) {
         {
           auto lock = kernel.lock();
           const auto screens = gsp.screens();
+#if defined(__ANDROID__)
+          // the keyboard's picture on the bottom screen, as the in-game menu's; its keys are touched there
+          std::vector<uint8_t> kept;
+          host::overlay_show = [&](const uint8_t* rgba) { bottom_picture(screens[1], kept, rgba); };
+#endif
           open = services.keyboard_answer(kernel, [&](host::KeyboardAsk& ask, std::u16string& text, int& button) {
             return host::keyboard_run(ask, text, button, [&](unsigned& buttons) {
               pn_input now{};
               const bool still = pn_window_poll(window, &now) != 0;
               buttons = now.buttons;
+#if defined(__ANDROID__)
+              host::overlay_touch = {now.touching != 0, now.touch_x, now.touch_y};
+#endif
               if (still) pn_window_present(window, screens.data());
               return still;
             });
@@ -1350,11 +1418,7 @@ int main(int argc, char** argv) {
     if (!fixed_step) host::test_stall();
     host::Services::Input frame_input{input.buttons, input.circle_x, input.circle_y, input.touch_x, input.touch_y,
                                       input.touching != 0};
-    if (input.tilt_vertical) {
-      frame_input.accel[1] = 0.0f;
-      frame_input.accel[2] = -1.0f;
-    }
-    frame_input.gyro[input.tilt_vertical ? 2 : 1] = 90.0f * input.tilt_yaw;
+    motion_of(input, frame_input);
     test_input.apply(frames, frame_input);
     // real time: the window presents after the kernel's lock is let go (the game's code runs meanwhile; the engine
     // has its own lock). Fixed step: under it, each picture what the game had made at that refresh exactly
@@ -1444,6 +1508,53 @@ int main(int argc, char** argv) {
         picture_at = at;
       }
       last_top = screens[0].address;
+      // a plugin's writes into the game's .text (its hooks, CTRPF's: a branch to it, written before the game runs):
+      // the translation is of the code before them. Once a second, the words that differ from the code loaded; some
+      // not among the writes this translation has (CTRN_PLUGIN_CODE, "address word" lines) and the same two checks
+      // in a row: all written, saved there with the others for ctrn.py to translate the code with them. The game's
+      // memory keeps the code as loaded: a hook copies the instructions it replaces from there. No plugin this time:
+      // none saved, the code translated without them again
+      // shortcut: a hook the plugin takes out again still runs translated, upgrade when a plugin turns hooks off
+      if (static const char* plugin_code = std::getenv("CTRN_PLUGIN_CODE"); plugin_code && frames % 60 == 0) {
+        static const std::map<uint32_t, uint32_t> translated = [] {
+          std::map<uint32_t, uint32_t> writes;
+          std::ifstream in(plugin_code);
+          for (uint32_t address, word; in >> std::hex >> address >> word;) writes[address] = word;
+          return writes;
+        }();
+        const auto save = [&](const std::map<uint32_t, uint32_t>& writes) {
+          if (std::FILE* f = std::fopen(plugin_code, "w")) {
+            for (const auto& [address, word] : writes) std::fprintf(f, "%08X %08X\n", address, word);
+            std::fclose(f);
+            std::printf("[host] the plugin's writes into the game's code: %zu words\n", writes.size());
+            kernel.stop("the plugin's writes into the code saved for translation");
+          }
+        };
+        if (!services.plugin_loaded() && !translated.empty()) save({});
+        static std::vector<std::pair<uint32_t, uint32_t>> before;
+        std::vector<std::pair<uint32_t, uint32_t>> now;
+        bool fresh = false;
+        const uint32_t size = std::min<uint32_t>(image.text_pages * 0x1000u, static_cast<uint32_t>(code.size())) & ~3u;
+        for (uint32_t page = 0; page < size; page += 0x1000) {
+          const uint32_t length = std::min(0x1000u, size - page);
+          const uint8_t* at = memory.host(image.text_address + page);
+          if (!at || !std::memcmp(at, code.data() + page, length)) continue;
+          for (uint32_t o = 0; o < length; o += 4) {
+            uint32_t was, is;
+            std::memcpy(&was, code.data() + page + o, 4), std::memcpy(&is, at + o, 4);
+            if (is == was) continue;
+            now.emplace_back(image.text_address + page + o, is);
+            const auto known = translated.find(now.back().first);
+            fresh |= known == translated.end() || known->second != is;
+          }
+        }
+        if (fresh && now == before) {
+          std::map<uint32_t, uint32_t> writes = translated;
+          for (const auto& [address, word] : now) writes[address] = word;
+          save(writes);
+        }
+        before = std::move(now);
+      }
       if (shot_every && frames >= shot_start && frames % shot_every == 0) {
         char name[32];
         std::snprintf(name, sizeof name, "/f%06llu.ppm", static_cast<unsigned long long>(frames));
@@ -1612,8 +1723,7 @@ int main(int argc, char** argv) {
       }
       host::Services::Input pad{between.buttons, between.circle_x, between.circle_y, between.touch_x, between.touch_y,
                                 between.touching != 0};
-      if (between.tilt_vertical) pad.accel[1] = 0.0f, pad.accel[2] = -1.0f;
-      pad.gyro[between.tilt_vertical ? 2 : 1] = 90.0f * between.tilt_yaw;
+      motion_of(between, pad);
       test_input.apply(frames, pad);
       auto lock = kernel.lock();
       services.hid(kernel, pad);
@@ -1700,7 +1810,7 @@ int main(int argc, char** argv) {
   std::printf("[host] stopped after %llu frames: %s\n", static_cast<unsigned long long>(frames), why.c_str());
   std::fflush(stdout);
   // a report for a stop that is not the player's nor a tool's (a function not translated yet is the launcher's to learn)
-  if (why != "frame limit reached" && why != "the window was closed" && why != "the game exited" &&
+  if (why != "frame limit reached" && why != "the window was closed" && why != "the game exited" && why.rfind("the game jumped", 0) != 0 &&
       why.find("no recompiled code") == std::string::npos && why.find("saved for translation") == std::string::npos)
     host::report::write(why);
   module.finish();

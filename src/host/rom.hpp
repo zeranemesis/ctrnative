@@ -22,4 +22,7 @@ struct Rom {
 // the ExeFS code's compression (a backwards LZ, its footer at the end), in place; false if malformed
 bool decompress_code(std::vector<uint8_t>& data);
 
+// a system module a FIRM holds (Luma3DS's boot.firm: its rosalina), by its exheader's name: its exheader and code
+bool firm_module(const std::vector<uint8_t>& firm, const char* name, Rom& out);
+
 } // namespace host

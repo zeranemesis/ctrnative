@@ -14,7 +14,7 @@ if (NOT EXISTS "${RECOMP_DIR}/recomp.h")
 endif ()
 
 set(HOST_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/host")
-set(HOST_SOURCES main.cpp input.cpp rom.cpp kernel.cpp memory.cpp module.cpp cro.cpp trace.cpp report.cpp aac.cpp gfx_native.cpp engine_interp.cpp services.cpp gsp.cpp dsp.cpp y2r.cpp native.cpp profiler.cpp cheats.cpp overlay.cpp pc_camera.cpp pc_mic.cpp)
+set(HOST_SOURCES main.cpp input.cpp rom.cpp kernel.cpp memory.cpp module.cpp cro.cpp trace.cpp report.cpp aac.cpp gfx_native.cpp engine_interp.cpp services.cpp gsp.cpp dsp.cpp csnd.cpp y2r.cpp native.cpp profiler.cpp cheats.cpp overlay.cpp pc_camera.cpp pc_mic.cpp)
 list(TRANSFORM HOST_SOURCES PREPEND "${HOST_DIR}/")
 if (ANDROID)
   # libmain.so, which SDL's activity loads; the engine and SDL3 from picanative's Android build
@@ -26,7 +26,7 @@ if (ANDROID)
   set_source_files_properties("${HOST_DIR}/main.cpp" PROPERTIES COMPILE_DEFINITIONS main=host_main)
   target_include_directories(ctrnative PRIVATE "${SDL3_INCLUDE}")
   target_link_libraries(ctrnative PRIVATE "${PICANATIVE_ANDROID_BUILD}/libpicanative_engine.so"
-                        "${PICANATIVE_ANDROID_BUILD}/SDL3/libSDL3.so" dl log android jnigraphics)
+                        "${PICANATIVE_ANDROID_BUILD}/SDL3/libSDL3.so" dl log android jnigraphics mediandk)
 else ()
   add_executable(ctrnative ${HOST_SOURCES})
   # the engine's C interface, its DLLs next to the host
@@ -41,7 +41,8 @@ else ()
 endif ()
 target_include_directories(ctrnative PRIVATE "${RECOMP_DIR}" "${PICANATIVE_DIR}/include")
 # CTRN_VERSION: the release's tag (v2026.12.06), given only for a published build (tools/release): it then updates
-# itself from GitHub's releases (tools/release/maj.ps1 on PC, Maj.java on Android). Empty: never
+# itself from GitHub's releases (on PC the menu offers them: src/menu, tools/release/maj.ps1; Maj.java on Android).
+# Empty: never
 set(CTRN_VERSION "" CACHE STRING "the release's tag, for a published build that updates itself")
 if (CTRN_VERSION)
   target_compile_definitions(ctrnative PRIVATE CTRN_VERSION="${CTRN_VERSION}")

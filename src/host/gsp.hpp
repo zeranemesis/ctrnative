@@ -112,7 +112,9 @@ private:
   std::shared_ptr<SharedMemory> block_;
   uint32_t block_handle_ = 0;
   std::shared_ptr<Object> event_;
-  std::vector<uint32_t> registers_ = std::vector<uint32_t>(0x20000 / 4); // 0x1EF00000.., the LCD and transfer engines
+  // 0x1EF00000.., the LCD and transfer engines: the physical registers' page (Memory::kGpuIo)
+  static constexpr uint32_t kRegisterWords = Memory::kGpuIoSize / 4;
+  uint32_t* registers_;
   bool held_ = false, force_black_ = false;
   bool dirty_since_transfer_ = true;
   bool stereo_ = false;

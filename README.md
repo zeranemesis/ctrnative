@@ -58,12 +58,20 @@ recompiled game modules, no Nintendo code. You need **your own decrypted dumps**
   - anisotropic filtering up to 16×, and mipmaps;
   - texture packs;
   - stereoscopic 3D (anaglyph or side by side).
+- **amiibo.** In the in-game settings (F1), the "amiibo" row places a dump of
+  one of your own amiibo (a .bin file) on the console's reader. The dialog opens in the `amiibo`
+  folder next to the menu; the settings' "amiibo" button (R / F4) changes it. The game reads
+  which amiibo it is, as on a New 3DS. What a game writes on it is kept in the
+  user folder (`amiibo/<UID>.bin`); your dump is never changed. The dump is read
+  without its keys, so the amiibo reads as registered to your Mii, named after
+  its file, with no game's data until a game creates some.
 - **Screen layouts.** Stacked, side by side, large top screen, top only, or both
   screens placed freely with the mouse. An automatic layout fits the window.
-- **Automatic updates.** At launch, ctrnative checks GitHub for a newer release
-  and downloads it in the background. It checks the download's size and SHA-256,
-  then swaps the files once ctrnative is closed: all files are replaced, or none
-  are. Set `CTRN_NO_UPDATE=1` to turn this off.
+- **Updates, installed when you say so.** When the menu opens, it checks GitHub
+  for a newer release and downloads it in the background, checking its size and
+  SHA-256. The menu then shows what's new, in your language, and installs it only
+  if you choose "Install": it closes, the files are swapped (all of them or none),
+  and it opens again. Set `CTRN_NO_UPDATE=1` to turn the check off.
 - **One engine for every game.**
   - The kernel (threads, memory, synchronisation) and the services answer system
     requests (IPC) the same way for every game. There are no per-game patches at
@@ -102,8 +110,9 @@ Bug reports are welcome: give the game, its region, and the crash report.
 ## Using the release
 
 1. Install, once: Python 3 (in the PATH) and LLVM (clang, in `C:\Program Files\LLVM`).
-2. Put your decrypted ROMs (.3ds/.cci) in the `jeux` folder next to `ctrnative_menu.exe`.
-3. Run `ctrnative_menu.exe`.
+2. Run `ctrnative_menu.exe`. On the first launch it asks for the folder holding your
+   decrypted ROMs (.3ds/.cci), or keeps the `jeux` folder next to it. The settings'
+   "ROM" button (L / F3) changes it later.
 
 Other ROM folders are set in `%LOCALAPPDATA%\ctrnative\menu.json`, key `roms`, as
 folders separated by `;`. Built games, saves and mods (`mods\<title id>\`) are in

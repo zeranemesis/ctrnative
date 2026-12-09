@@ -285,6 +285,7 @@ uint32_t EngineInterp::tick_start(bool cmdlist_mode) {
   step_from_ns_.store(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count(), std::memory_order_relaxed);
   step_busy_.store(true, std::memory_order_relaxed);
   if (cmdlist_mode) cmdlist_mode_ = true;
+  placed_at_.clear();
   if (reset_requested_.exchange(false, std::memory_order_relaxed)) {
     prev_mtx34_.clear();
     curr_mtx34_.clear();
@@ -523,6 +524,8 @@ uint32_t EngineInterp::plan_tick(bool single) {
   for (; at <= 1.0 + 1e-3 && tick_alphas_.size() < 12; at += refresh) tick_alphas_.push_back(static_cast<float>(std::min(at, 1.0)));
   display_phase_ = at - 1.0;
   if (single_steps_ == 0) ++calm_steps_;
+  if (!gave_up_now_) slow_steps_ = 0; // the step before kept all its images
+  gave_up_now_ = false;
   if (single_steps_ > 0) {
     if (--single_steps_ == 0) {
       // back up by one level whatever the step's work was (it counts the wait for the queue too: 7 ms a step on the
@@ -582,6 +585,7 @@ void EngineInterp::calc_replay(uint32_t cursor_addr) {
 
 void EngineInterp::subframe_begin(uint32_t sub, uint32_t count) {
   mark(3);
+  if (!placed_by_step_) placed_at_.clear();
   drawn_ = false;
   image_tick_ = tick_time_;
   sub_start_ = Clock::now();
@@ -788,7 +792,7 @@ void EngineInterp::subframe_present(int mode) {
   }
   shown_tick_ = mode > 0 && mode != 3 ? image_tick_ : prev_image_tick_;
   ++subframes_drawn_;
-  if (mode == 2) pure_replay_ = true;
+  if (mode == 2 && !palettes_only_) pure_replay_ = true; // a list drawn again for each image is no replay
   // the step's last image when no refresh of the display falls on it: drawn, never shown
   const bool hidden = is_last_ && hidden_last_;
   if (mode > 0 && mode != 3) {
@@ -842,7 +846,9 @@ uint64_t EngineInterp::subframe_pace(bool& skip_to_last, bool by_first_refresh) 
   // Adaptive time-budget guard: reserve enough time for the final sub-frame (is_last, alpha=1.0)
   // so game physics & audio ALWAYS stay locked at exact 30.0 Hz even in heavy 3D levels!
   const double elapsed_s = std::chrono::duration<double>(now - tick_time_).count();
-  const double max_reserve = std::min(0.014, tick_period_s_ * 0.45);
+  // CTRN_ENGINE_RESERVE_MS=n: n ms kept back for the step's last image at most, instead of 0.45 of the step
+  static const double reserve_ms = std::getenv("CTRN_ENGINE_RESERVE_MS") ? std::atof(std::getenv("CTRN_ENGINE_RESERVE_MS")) : 0.0;
+  const double max_reserve = reserve_ms > 0 ? reserve_ms / 1000 : std::min(0.014, tick_period_s_ * 0.45);
   const double reserve_s = std::clamp(ema_sub_s_ * 1.25 + 0.0012, 0.0020, max_reserve);
   // the images left, at the usual time each, would end the step over 2.5 ms late (the refresh waits 3 for a step
   // just ending): the ones between are given up now. Waiting to see cost the whole step: measured on the AYN
@@ -896,6 +902,15 @@ uint64_t EngineInterp::subframe_pace(bool& skip_to_last, bool by_first_refresh) 
   if (past_first || past_refresh || too_many || elapsed_s + reserve_s >= tick_period_s_) {
     skip_to_last = true;
     ++subframes_skipped_;
+    // images too long for all of the step's, three steps in a row: the next steps planned with as many as fit, the
+    // latest of them (as the cap of the late steps), for a second. Without, every step gave up all the ones between:
+    // Mario Golf World Tour, 8.2 ms an image on the course, showed 2 of its 5 (70 images a second at 144), where 4 fit
+    if (too_many && exact_ && !past_first && !past_refresh && ema_sub_s_ > 0.0 && !gave_up_now_ && ++slow_steps_ >= 3) {
+      const uint32_t fits = std::max(1u, static_cast<uint32_t>(tick_period_s_ / ema_sub_s_));
+      if (fits >= 2 && fits < cur_count_ && (single_steps_ == 0 || fits < image_cap_))
+        image_cap_ = fits, single_steps_ = std::max(1u, static_cast<uint32_t>(native_tick_hz_ + 0.5)), calm_steps_ = 0;
+    }
+    gave_up_now_ = true;
     // CTRN_ENGINE_SKIP_LOG=1: each image given up, where in the step and why
     static const bool log = std::getenv("CTRN_ENGINE_SKIP_LOG") != nullptr;
     if (log) std::fprintf(stderr, "[engine-skip] after image %u: %.1f ms into the step, this image %.1f ms, usual %.1f, kept back %.1f; %u images, the rest would end at %.1f, to be done by %.1f%c",
@@ -1278,6 +1293,7 @@ static void write_pica_mtx44_cmd(Memory& m, uint32_t dst, uint32_t header, const
 
 bool EngineInterp::write_mtx34_cmd(uint32_t dst, uint32_t src, uint32_t header, uint32_t sp, uint32_t lr, uint32_t key) {
   if (!active()) return false;
+  if (but_matrices_) placed_at_.insert(memory_.to_physical(dst));
   float cur[3][4];
   memory_.read(src, cur, sizeof cur);
   const bool heap = key || is_heap_addr(src, sp);
@@ -1352,6 +1368,7 @@ bool EngineInterp::write_mtx34_data(uint32_t dst, uint32_t src, uint32_t sp, uin
 
 bool EngineInterp::write_mtx44_cmd(uint32_t dst, uint32_t src, uint32_t header, uint32_t sp) {
   if (!active()) return false;
+  if (but_matrices_) placed_at_.insert(memory_.to_physical(dst));
   float cur[4][4];
   memory_.read(src, cur, sizeof cur);
   const bool heap = is_heap_addr(src, sp);
@@ -1708,7 +1725,10 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
   // FAST PATH for pure GPU-replayed command lists on sub = 1..K-1:
   // ONLY used when pure_replay_ is true (command list bytes are immutable across sub-frames).
   // CPU-rebuilt command lists (OoT3D, MM3D, etc.) always run the full scan and record curr_cl_* on is_last_.
-  if (pure_replay_ && cur_sub_idx_ > 0u && pass < pass_cache_.size()) {
+  // the same with native 51's mode 10 for the images before the step's own when the game drew each at the same place
+  // (Super Pokemon Rumble: each put there before it runs): the same list but the matrices the natives placed, the
+  // first image's scan done again at each cost 0.4 ms (the step's own, elsewhere, is scanned in full as before)
+  if ((pure_replay_ || (placed_by_step_ && !is_last_)) && cur_sub_idx_ > 0u && pass < pass_cache_.size()) {
     const PassCache& pc = pass_cache_[pass];
     if (pc.valid && pc.phys_addr == phys_addr && pc.size == size) {
       if (!placed()) return false; // curr_cl_* already recorded on sub == 0, alpha == 1.0 needs no patch
@@ -1766,8 +1786,10 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
   // FULL SCAN PATH:
   // - In pure_replay_ mode: runs on sub == 0 to build pass_cache_ and populate curr_cl_* once per tick.
   // - In CPU-rebuilt mode (OoT3D, MM3D, etc.): runs on every sub-frame and records curr_cl_* ONLY on is_last_.
-  const bool build_cache = pure_replay_ && !is_last_ && cur_sub_idx_ == 0u;
-  const bool record_curr = is_last_ || build_cache;
+  // - With mode 10 (placed_by_step_): on the first image before the step's own, for the images after it at the same
+  //   place; the step's values recorded from the step's own list only (is_last_), as before.
+  const bool build_cache = (pure_replay_ || placed_by_step_) && !is_last_ && cur_sub_idx_ == 0u;
+  const bool record_curr = is_last_ || (build_cache && pure_replay_);
   const uint32_t patch_start = static_cast<uint32_t>(active_cmd_patches_.size());
   uint32_t hits_in_pass = 0;
 
@@ -2002,7 +2024,7 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
       // the texture combiner stages' constant colours and the blend colour (fades, flashes, tints: RGBA8), each on its
       // way between the steps as the 1-2 vec4 uniforms below; a channel that jumps leaves the colour at the step's.
       // Off by default (CTRN_INTERP_VEC).
-      if ((vec_mask & 2) && ((hdr >> 16) & 0xFu) == 0xFu && reg <= 0x103u && last_reg >= 0x0C3u) {
+      if ((vec_mask & 2) && (!palettes_only_ || but_matrices_) && ((hdr >> 16) & 0xFu) == 0xFu && reg <= 0x103u && last_reg >= 0x0C3u) {
         for (uint32_t k = 0; k <= extra; ++k) {
           const uint32_t r = consec ? reg + k : reg;
           if (r != 0x0C3u && r != 0x0CBu && r != 0x0D3u && r != 0x0DBu && r != 0x0F3u && r != 0x0FBu && r != 0x103u) continue;
@@ -2042,7 +2064,7 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
           }
         }
       }
-      if (vtx_on && reg <= 0x22Fu && last_reg >= 0x200u) {
+      if (vtx_on && (!palettes_only_ || but_matrices_) && reg <= 0x22Fu && last_reg >= 0x200u) {
         const uint32_t mask = (hdr >> 16) & 0xFu;
         const uint32_t bits = ((mask & 1u) ? 0xFFu : 0u) | ((mask & 2u) ? 0xFF00u : 0u) |
                               ((mask & 4u) ? 0xFF0000u : 0u) | ((mask & 8u) ? 0xFF000000u : 0u);
@@ -2077,11 +2099,12 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
         const bool is_f24 = !cur_f32;
         const uint32_t wpr = is_f24 ? 3u : 4u;
         const uint32_t nvec4 = (nwords % wpr == 0u) ? (nwords / wpr) : 0u;
-        const bool is_m34 = (nvec4 == 3u);
-        const bool is_m44 = (nvec4 == 4u);
+        const bool mtx_ours = !palettes_only_ || (but_matrices_ && !placed_at_.count(cur_phys + static_cast<uint32_t>(i * 4u)));
+        const bool is_m34 = mtx_ours && (nvec4 == 3u);
+        const bool is_m44 = mtx_ours && (nvec4 == 4u);
         const bool is_pal = (nvec4 >= 6u && nvec4 <= 96u && (nvec4 % 3u) == 0u);
-        const bool is_vec = (vec_mask & 1) && (nvec4 == 1u || nvec4 == 2u);
-        const bool is_blk = (vec_mask & 4) && !is_f24 && nvec4 >= 5u && nvec4 <= 32u && !is_pal;
+        const bool is_vec = (!palettes_only_ || but_matrices_) && (vec_mask & 1) && (nvec4 == 1u || nvec4 == 2u);
+        const bool is_blk = (!palettes_only_ || but_matrices_) && (vec_mask & 4) && !is_f24 && nvec4 >= 5u && nvec4 <= 32u && !is_pal;
         if (g_moved_dbg_on && build_cache && !(is_m34 || is_m44 || is_pal || is_vec || is_blk)) ++g_moved_dbg[4u << 8 | (nwords & 0xFFu)][1];
         if (is_m34 || is_m44 || is_pal || is_vec || is_blk) {
           // Key by (pass, cur_reg, nvec4, texture_addresses, per-texture ordinal) — NOT draw_idx!
