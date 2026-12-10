@@ -1,44 +1,39 @@
 #include "overrides.h"
 #include <stdlib.h>
-
-/* The bottom screen drawn at every image (zero judder: its maps, menus and scrolling backgrounds moved 30 times a
- * second); CTRN_BAS_PAR_PAS=1, and on Android, at the step's last image only, as before (the GPU's cost) */
-static int ctrn_bottom_every(void) {
-    static int every = -1;
-#if defined(__ANDROID__)
-    if (every < 0) every = getenv("CTRN_BAS_PAR_PAS") ? atoi(getenv("CTRN_BAS_PAR_PAS")) == 0 : 0;
-#else
-    if (every < 0) every = !(getenv("CTRN_BAS_PAR_PAS") && atoi(getenv("CTRN_BAS_PAR_PAS")) != 0);
-#endif
-    return every;
-}
+#include <string.h>
 
 /*
- * Paper Mario: Sticker Star (EUR, 00040000000A5F00) - engine mode: the step's command list replayed
+ * Paper Mario: Sticker Star (EUR, 00040000000A5F00) - engine mode: the game draws every image itself (Super Mario 3D
+ * Land's way)
  *
- * The game's step (30 a second, step counter 0x0043E77C) is f_00325EC4(fw): each screen's draw f_003232D4, whose
- * f_003137F0(this, ring, right ring) sets the display to the ring's next buffer (f_00255704: nngx's display buffer
- * set into the GSP's framebuffer info, its index toggled at nngx +0x14C + display * 4) and turns the ring (+0x24 its
- * index, +0x1C the buffers' addresses, +0xC their count, +0x10 and +8 passed on), the wait for a refresh
- * (f_0025567C(0x402)), then the step's list bound and run (nngxRunCmdlist 0x0011E6F8 called at 0x00325FCC), not waited
- * for (the next step's draw waits for it, nngxWaitCmdlistDone 0x002ACEC0). nngx's state 0x00488D38 (the same code as
- * Mario Tennis Open's and A Link Between Worlds' for the list: current list +0x9C, its requests +0x18, count +0x20).
- * Here, at that run only (lr 0x00325FD0), the list is run K times at once, one image per refresh of the display, each
- * with its moving matrices placed at its time by the host, waited for, and shown: the display set to the ring buffer
- * its top screen transfer writes into (the bottom screen's too at the step's last image) as f_003137F0 does, nngx's
- * index toggles put back after (the game's own setting at its next step writes the same slots), handed to the host's
- * queue. The step's last image is the game's own list; its own display setting at the next step shows the same
- * picture again.
+ * Each frame (30 a second, step counter 0x0043E77C), the main loop calls the frame's draw f_00325B94(fw) (each
+ * screen's scene into its lists, f_00228814 then its objects' calc for the next one), then the step f_00325EC4(fw), a
+ * virtual: each screen's draw f_003232D4 (fw+0x74, two screens, the phase 0x0043E0C8 at 5 meanwhile, then 3), the
+ * wait for a refresh (f_0025567C(0x402)), the list of fw's ring ([fw+0x80]: two lists, its index +0x18) bound
+ * (f_002ADBE4 the list's id, f_002ADA7C nngxBindCmdlist) and run (nngxRunCmdlist 0x0011E6F8 called at 0x00325FCC), not
+ * waited for, the ring turned (f_00323DF0), then the update of each screen (f_00322F28). nngx's state 0x00488D38 (the
+ * same code as Mario Tennis Open's for the list); nngxWaitCmdlistDone 0x002ACEC0, nngxClearCmdlist 0x002ACE30.
+ * The game's own course shows a draw's picture a step later (the step runs what the frame before left in the list).
+ * Here the override of the frame's draw makes every image of the step itself: the frame's draw, the two screens'
+ * (f_003232D4), the bound list run, waited for, handed to the host (54: the top picture the transfer made), cleared;
+ * the last one is the game's own draw (the matrices noted for the next step). The step's own run is left out (its
+ * list emptied): the step's picture comes out a step sooner than the game's own course. The host places each matrix
+ * the game sends (nw::gfx's writers 0x0025BA4C..0x0025BBDC, the same as Mario Tennis Open's) where it is at the
+ * image's time: by the address it is read from, or, copied on the stack, by its call and its rank in the draw. The
+ * smoke and the other nw::gfx particles (f_003144C0's draw) are placed by this override (below).
+ * Before (bench-ref/avant-manques/00040000000A5F00.c.avant-redessin): the finished list replayed (mode 3).
  */
 
 enum {
-    PMSS_G_NNGX = 0x00488D38u, PMSS_RUN = 0x0011E6F8u, PMSS_SENTINEL = 0x0011E6FCu, PMSS_WAIT = 0x002ACEC0u,
-    PMSS_SETDISP = 0x00255704u, PMSS_RUN_LR = 0x00325FD0u
+    PMSS_RUN = 0x0011E6F8u, PMSS_SENTINEL = 0x0011E6FCu, PMSS_WAIT = 0x002ACEC0u, PMSS_RUN_LR = 0x00325FD0u,
+    PMSS_CLEAR = 0x002ACE30u, PMSS_RING_LIST = 0x002ADBE4u, PMSS_BIND = 0x002ADA7Cu, PMSS_SCREEN_DRAW = 0x003232D4u,
+    PMSS_PHASE = 0x0043E0C8u
 };
 
 static uint32_t g_pmss_reenter = 0u;
-/* the rings f_003137F0 was last given, by display (0 top, 1 bottom): left eye's, right eye's (0 none) */
-static uint32_t g_pmss_ring[2][2];
+static uint32_t g_pmss_draw = 0u;   /* a draw under way: the matrices sent are the host's to place */
+static uint32_t g_pmss_nested = 0u; /* the game's own step called from the override below */
+static uint32_t g_pmss_last = 0u;   /* the step's last image (the game's own course) under way */
 
 static inline int pmss_call_arm_inner(Context *ctx, uint32_t entry) {
     uint32_t gone = 0; /* a slice ended in this call: the frames below it are the run loop's */
@@ -76,35 +71,6 @@ static inline int pmss_call_arm_inner(Context *ctx, uint32_t entry) {
  * slice, uncharged (svc 0xFE): charged, Mario Kart 7's race loading took 0.5 s longer at 144 than with the
  * mode off. An added image's work costs the game's time nothing (set_time_still) */
 static inline int pmss_call_arm(Context *ctx, uint32_t entry) { return pmss_call_arm_inner(ctx, entry); }
-
-/* the buffer of `ring` a transfer to `dest` writes into: the nearest at or below, 0 none */
-static uint32_t pmss_ring_buffer(Context *ctx, uint32_t ring, uint32_t dest) {
-    if (!ring) return 0u;
-    const uint32_t count = mem_read32(ctx, ring + 0xCu);
-    uint32_t best = 0x100000u, found = 0u;
-    for (uint32_t k = 0; k < count && k < 8u; ++k) {
-        const uint32_t a = mem_read32(ctx, ring + 0x1Cu + k * 4u);
-        if (a && dest >= a && dest - a < best) best = dest - a, found = a;
-    }
-    return found;
-}
-
-/* the display of `d` set to `left` (and `right`) as f_003137F0 does, nngx's index toggle put back */
-static int pmss_show(Context *ctx, uint32_t d, uint32_t left, uint32_t right) {
-    const uint32_t ring = g_pmss_ring[d][0];
-    const uint32_t toggle = mem_read32(ctx, PMSS_G_NNGX + 0x14Cu + d * 4u);
-    const uint32_t sp = ctx->r[13];
-    ctx->r[13] = sp - 8u;
-    mem_write32(ctx, ctx->r[13], mem_read32(ctx, ring + 8u));
-    ctx->r[0] = mem_read32(ctx, ring);
-    ctx->r[1] = left;
-    ctx->r[2] = right;
-    ctx->r[3] = mem_read32(ctx, ring + 0x10u);
-    const int ok = pmss_call_arm(ctx, PMSS_SETDISP);
-    ctx->r[13] = sp;
-    mem_write32(ctx, PMSS_G_NNGX + 0x14Cu + d * 4u, toggle);
-    return ok;
-}
 
 /* Tests only (load any map directly, bench-ref/agent-pmss/tp-carte.py). f_00334F28(field, r1) loads the map the field
  * was asked for: kind +4 (1: through a link), the map's name +0x90, the link it enters by +0x94. A link, loaded from
@@ -148,144 +114,247 @@ RECOMP_OVERRIDE(0x00334F28) {
     CALL(RECOMP_ORIGINAL(0x00334F28));
 }
 
-/* f_003137F0(this, ring, right ring): the rings noted for the display they set */
-RECOMP_OVERRIDE(0x003137F0) {
-    const uint32_t ring = ctx->r[1];
-    if (ring) {
-        const uint32_t d = mem_read32(ctx, ring) == 0x400u ? 0u : 1u;
-        g_pmss_ring[d][0] = ring;
-        g_pmss_ring[d][1] = ctx->r[2];
+
+/* the screens' draw as f_00325EC4 makes it (0x00325F38..0x00325F64) */
+static int pmss_draw(Context *ctx, uint32_t fw) {
+    mem_write32(ctx, PMSS_PHASE, 5u);
+    const uint32_t screens = mem_read32(ctx, fw + 0x74u);
+    for (uint32_t i = 0; i < 2u; ++i) {
+        ctx->r[0] = mem_read32(ctx, screens + i * 4u);
+        if (!pmss_call_arm(ctx, PMSS_SCREEN_DRAW)) return 0;
     }
-    CALL(RECOMP_ORIGINAL(0x003137F0));
+    mem_write32(ctx, PMSS_PHASE, 3u);
+    return 1;
 }
 
-/* nngxRunCmdlist() */
-RECOMP_OVERRIDE(0x0011E6F8) {
-    const uint32_t saved_lr = ctx->r[14];
-    if (g_pmss_reenter || saved_lr != PMSS_RUN_LR) {
-        CALL(RECOMP_ORIGINAL(0x0011E6F8));
-        return;
+static uint32_t g_pmss_gen = 0u; /* the draw's number: the ranks below start again at each */
+enum { PMSS_CALLS = 1024 };
+static uint32_t g_pmss_call_lr[PMSS_CALLS], g_pmss_call_gen[PMSS_CALLS], g_pmss_call_n[PMSS_CALLS];
+/* A matrix copied on the stack has no address of its own: named by the call that sends it and its rank among that
+ * call's in this draw (Mario Tennis Open's way). shortcut: an object appearing or leaving shifts the ranks of its call
+ * site for that step. */
+static uint32_t pmss_stack_name(uint32_t lr) {
+    uint32_t h = lr * 2654435761u >> 22;
+    for (uint32_t probe = 0; probe < 32u; ++probe, h = (h + 1u) & (PMSS_CALLS - 1u)) {
+        if (g_pmss_call_gen[h] != g_pmss_gen) g_pmss_call_gen[h] = g_pmss_gen, g_pmss_call_lr[h] = lr, g_pmss_call_n[h] = 0u;
+        else if (g_pmss_call_lr[h] != lr) continue;
+        const uint32_t name = (lr * 0x9E3779B1u) ^ (++g_pmss_call_n[h] * 0x85EBCA77u);
+        return name ? name : 1u;
     }
-    const uint32_t fw = ctx->r[4]; /* f_00325EC4's this */
+    return 0u;
+}
 
-    ctx->r[12] = 50u; /* engine mode on? (marks it used by the game) */
-    SVC(0x0011E6F8u, 0xF0u);
-    const uint32_t enabled = ctx->r[12] ? ctx->r[0] : 0u;
+/* the image drawn ended: handed to the host (its run waited for before) */
+#define PMSS_IMAGE_SHOWN(at) do { \
+        ctx->r[12] = 53u; \
+        SVC(at, 0xF0u); \
+        ctx->r[0] = 7u; /* 7: the top screen's picture the last transfer made, into the host's queue */ \
+        ctx->r[12] = 54u; \
+        SVC(at, 0xF0u); \
+    } while (0)
 
-    const uint32_t cur_cl = mem_read32(ctx, PMSS_G_NNGX + 0x9Cu);
-    const uint32_t saved_20 = cur_cl ? mem_read32(ctx, cur_cl + 0x20u) : 0u;
-    const uint32_t saved_24 = cur_cl ? mem_read32(ctx, cur_cl + 0x24u) : 0u;
-    const uint32_t saved_28 = cur_cl ? mem_read32(ctx, cur_cl + 0x28u) : 0u;
-    enum { PMSS_REQS = 64, PMSS_REQ_WORDS = 7 };
-    const uint32_t req_arr = cur_cl ? mem_read32(ctx, cur_cl + 0x18u) : 0u;
-    if (!enabled || !cur_cl || !req_arr || mem_read8(ctx, PMSS_G_NNGX + 0x11u) || saved_20 > PMSS_REQS || saved_24 ||
-        saved_28 || !saved_20 || !g_pmss_ring[0][0]) {
-        ctx->r[14] = saved_lr;
-        CALL(RECOMP_ORIGINAL(0x0011E6F8));
-        return;
-    }
+/* nw::gfx particles (the smoke, f_003144C0's draw): each attribute has two arrays, the step writing one from the
+ * other in turn; the object's byte +0x30 says which one is drawn (0: A, 1: B), the other one holds the step before.
+ * On an added image the drawn one gets, slot by slot, the step before's value moved to the image's time; a slot
+ * born again in the step (its age, attribute 4, back down) keeps its own. Given back once the image is drawn. */
+static float g_pmss_alpha = 1.0f;
+static uint32_t g_pmss_fw = 0u;
+static uint32_t g_pmss_step_run = 0u; /* the step's run to leave out */ /* the frame's framework (its ring at +0x80) */
+#define PMSS_SAVED 32768u
+static uint32_t g_pmss_saved_at[PMSS_SAVED], g_pmss_saved_word[PMSS_SAVED], g_pmss_saved_n = 0u;
+static uint32_t g_pmss_ptcl_obj[64], g_pmss_ptcl_n = 0u; /* the objects placed in this image */
 
-    /* The list's requests (28 bytes each: kind, then for a transfer, kind 3, source, destination, sizes in and out):
-     * the top screen's first transfer, the right eye's (its second, to another picture), the bottom screen's (320 wide
-     * out). Left out as in Mario Tennis Open: the bottom screen's after the top screen's last transfer at every image
-     * but the step's last (60 pictures a second at most there, the host shows the last bottom picture made), the
-     * right eye's at every image while the 3D slider is at 0. */
-    uint32_t reqs[PMSS_REQS * PMSS_REQ_WORDS];
-    for (uint32_t i = 0; i < saved_20 * PMSS_REQ_WORDS; ++i) reqs[i] = mem_read32(ctx, req_arr + i * 4u);
-    int32_t top[2] = {-1, -1};
-    int32_t bot = -1;
-    uint32_t tops = 0u, bot_from = 0u, bot_to = 0u, right_from = 0u, right_to = 0u;
-    for (uint32_t i = 0; i < saved_20; ++i) {
-        const uint32_t *r = reqs + i * PMSS_REQ_WORDS;
-        if ((r[0] & 0xFFu) != 3u) continue;
-        if ((r[4] >> 16) == 0x0140u) { /* the bottom screen's */
-            bot = (int32_t)i;
-            if (tops) bot_from = (uint32_t)top[tops > 1u] + 1u, bot_to = i + 1u;
-            if (tops == 2u && !mem_read32(ctx, 0x1FF81080u) && reqs[top[0] * PMSS_REQ_WORDS + 2] != reqs[top[1] * PMSS_REQ_WORDS + 2] &&
-                reqs[top[0] * PMSS_REQ_WORDS + 4] == reqs[top[1] * PMSS_REQ_WORDS + 4])
-                right_from = (uint32_t)top[0] + 1u, right_to = (uint32_t)top[1] + 1u;
-            break;
+static float pmss_f(uint32_t v) { float f; memcpy(&f, &v, 4); return f; }
+static uint32_t pmss_u(float f) { uint32_t v; memcpy(&v, &f, 4); return v; }
+
+static void pmss_ptcl_place(Context *ctx, uint32_t obj) {
+    for (uint32_t i = 0; i < g_pmss_ptcl_n; ++i) if (g_pmss_ptcl_obj[i] == obj) return;
+    if (g_pmss_ptcl_n >= 64u) return;
+    g_pmss_ptcl_obj[g_pmss_ptcl_n++] = obj;
+    const uint32_t side_b = mem_read8(ctx, obj + 0x30u) != 0u, count = mem_read32(ctx, obj + 0x34u);
+    if (count == 0u || count > 16u) return;
+    uint32_t cap = 0u, age_cur = 0u, age_prev = 0u;
+    for (uint32_t pass = 0; pass < 2u; ++pass)
+        for (uint32_t e = 0; e < count; ++e) {
+            const uint32_t at = obj + 0x38u + e * 28u;
+            const uint32_t usage = mem_read32(ctx, at), type = mem_read32(ctx, at + 4u), n = mem_read32(ctx, at + 8u) & 0xFFu;
+            const uint32_t a = mem_read32(ctx, at + 12u), b = mem_read32(ctx, at + 16u);
+            if (type != 0x1406u || n == 0u || n > 4u || a == 0u || b == 0u || b <= a) continue;
+            const uint32_t slots = (b - a) / (4u * n);
+            if (pass == 0u) { /* the slots: the position's arrays apart; the age's arrays */
+                if (usage == 0u) cap = slots;
+                if (usage == 4u && n == 1u) age_cur = side_b ? b : a, age_prev = side_b ? a : b;
+                continue;
+            }
+            if (cap == 0u || cap > 1024u || slots < cap) return;
+            const uint32_t cur = side_b ? b : a, prev = side_b ? a : b;
+            for (uint32_t k = 0; k < cap; ++k) {
+                if (age_cur && pmss_f(mem_read32(ctx, age_cur + k * 4u)) < pmss_f(mem_read32(ctx, age_prev + k * 4u))) continue;
+                for (uint32_t c = 0; c < n; ++c) {
+                    const uint32_t w = cur + (k * n + c) * 4u, now = mem_read32(ctx, w);
+                    const float p = pmss_f(mem_read32(ctx, prev + (k * n + c) * 4u)), q = pmss_f(now);
+                    const uint32_t placed = pmss_u(p + (q - p) * g_pmss_alpha);
+                    if (placed == now) continue;
+                    if (g_pmss_saved_n >= PMSS_SAVED) return;
+                    g_pmss_saved_at[g_pmss_saved_n] = w, g_pmss_saved_word[g_pmss_saved_n++] = now;
+                    mem_write32(ctx, w, placed);
+                }
+            }
         }
-        if (tops == 2u) break; /* not the layout known */
-        top[tops++] = (int32_t)i;
-    }
+}
 
-    /* the ring buffers the transfers write into: not those of the rings known, the game's own run */
-    const uint32_t top_left = tops ? pmss_ring_buffer(ctx, g_pmss_ring[0][0], reqs[top[0] * PMSS_REQ_WORDS + 2]) : 0u;
-    uint32_t top_right = 0u;
-    if (g_pmss_ring[0][1])
-        top_right = tops > 1u ? pmss_ring_buffer(ctx, g_pmss_ring[0][1], reqs[top[1] * PMSS_REQ_WORDS + 2]) : top_left;
-    const uint32_t bottom = bot >= 0 && g_pmss_ring[1][0] ? pmss_ring_buffer(ctx, g_pmss_ring[1][0], reqs[bot * PMSS_REQ_WORDS + 2]) : 0u;
-    if (!top_left || (g_pmss_ring[0][1] && !top_right)) {
-        ctx->r[14] = saved_lr;
-        CALL(RECOMP_ORIGINAL(0x0011E6F8));
+/* the arrays given back, last written first */
+static void pmss_ptcl_restore(Context *ctx) {
+    while (g_pmss_saved_n) --g_pmss_saved_n, mem_write32(ctx, g_pmss_saved_at[g_pmss_saved_n], g_pmss_saved_word[g_pmss_saved_n]);
+    g_pmss_ptcl_n = 0u;
+}
+
+RECOMP_OVERRIDE(0x003144C0) {
+    if (g_pmss_draw && g_pmss_alpha < 1.0f) {
+        const uint32_t list = mem_read32(ctx, ctx->r[2] + 0x240u);
+        const uint32_t obj = list ? mem_read32(ctx, list + mem_read32(ctx, ctx->r[1] + 0x18u) * 4u) : 0u;
+        if (obj) pmss_ptcl_place(ctx, obj);
+    }
+    CALL(RECOMP_ORIGINAL(0x003144C0));
+}
+
+/* the frame's draw (f_00325B94, called by the main loop before the step): K images a step */
+RECOMP_OVERRIDE(0x00325B94) {
+    const uint32_t fw = ctx->r[0], saved_lr = ctx->r[14];
+    pmss_ptcl_restore(ctx); /* (none left but by an image cut short) */
+    g_pmss_fw = fw;
+    if (g_pmss_nested) {
+        CALL(RECOMP_ORIGINAL(0x00325B94));
         return;
     }
-
-    const uint32_t saved_30 = mem_read32(ctx, cur_cl + 0x30u);
-    const uint32_t saved_34 = mem_read32(ctx, cur_cl + 0x34u);
-    const uint8_t saved_18 = mem_read8(ctx, PMSS_G_NNGX + 0x18u);
-
-    if (bot_to) {
-        ctx->r[12] = 75u;
-        SVC(0x0011E6F8u, 0xF0u);
+    ctx->r[12] = 50u; /* engine mode on? (marks it used by the game) */
+    SVC(0x00325B94u, 0xF0u);
+    const uint32_t enabled = ctx->r[12] ? ctx->r[0] : 0u;
+    if (!enabled) {
+        ctx->r[0] = fw, ctx->r[14] = saved_lr;
+        CALL(RECOMP_ORIGINAL(0x00325B94));
+        return;
     }
-    if (ctrn_bottom_every()) bot_from = bot_to = 0u; /* the host still shows the last bottom made: this image's */
+    uint32_t keep[9]; /* r4-r11 and sp of the caller */
+    for (uint32_t w = 0; w < 8u; ++w) keep[w] = ctx->r[4 + w];
+    keep[8] = ctx->r[13];
 
-    ctx->r[0] = 3u; /* a replayed list, one image per refresh of the display */
+    ctx->r[0] = 2u; /* 2: one image per refresh of the display, each matrix placed as it is sent */
     ctx->r[12] = 51u;
-    SVC(0x0011E6F8u, 0xF0u);
+    SVC(0x00325B94u, 0xF0u);
     const uint32_t sub_count = ctx->r[0] ? ctx->r[0] : 1u;
+    ctx->r[12] = 75u; /* the bottom screen shown is the last one made */
+    SVC(0x00325B94u, 0xF0u);
 
+    /* each image, the step's last one (the game's own draw, the matrices noted for the next step) too: drawn, sent
+     * (as the step does, 0x00325F38..0x00325FE8, without its waits and counters), run, waited for, handed to the host */
     for (uint32_t sub = 0; sub < sub_count; ++sub) {
+        const uint32_t last = sub + 1u == sub_count;
         ctx->r[0] = sub;
         ctx->r[1] = sub_count;
         ctx->r[12] = 52u;
-        SVC(0x0011E6F8u, 0xF0u);
-        const uint32_t is_last = ctx->r[1];
-
-        uint32_t n = 0u; /* the list without the requests run for nothing */
-        for (uint32_t i = 0; i < saved_20; ++i) {
-            /* memory fills (kind 2) kept: a buffer cleared there for the next picture */
-            if (!is_last && i >= bot_from && i < bot_to && (reqs[i * PMSS_REQ_WORDS] & 0xFFu) != 2u) continue;
-            if (i >= right_from && i < right_to) continue;
-            for (uint32_t w = 0; w < PMSS_REQ_WORDS; ++w)
-                mem_write32(ctx, req_arr + (n * PMSS_REQ_WORDS + w) * 4u, reqs[i * PMSS_REQ_WORDS + w]);
-            ++n;
+        SVC(0x00325B94u, 0xF0u);
+        g_pmss_alpha = pmss_f(ctx->r[0]);
+        ++g_pmss_gen, g_pmss_draw = 1u, g_pmss_last = last, g_pmss_nested = 1u;
+        ctx->r[0] = fw;
+        int ok = pmss_call_arm(ctx, 0x00325B94u);
+        g_pmss_nested = 0u;
+        if (ok) ok = pmss_draw(ctx, fw);
+        g_pmss_draw = 0u, g_pmss_last = 0u;
+        const uint32_t ring = mem_read32(ctx, fw + 0x80u);
+        if (ok) {
+            ctx->r[0] = ring, ctx->r[1] = 0u;
+            ok = pmss_call_arm(ctx, PMSS_RING_LIST);
         }
-        mem_write32(ctx, cur_cl + 0x20u, n);
-        mem_write32(ctx, cur_cl + 0x24u, saved_24);
-        mem_write32(ctx, cur_cl + 0x28u, saved_28);
-        mem_write32(ctx, cur_cl + 0x30u, saved_30);
-        mem_write32(ctx, cur_cl + 0x34u, saved_34);
-        mem_write8(ctx, PMSS_G_NNGX + 0x18u, saved_18);
-        mem_write8(ctx, PMSS_G_NNGX + 0x11u, 0u);
-        mem_write8(ctx, PMSS_G_NNGX + 0x12u, 0u);
-
+        if (ok) ok = pmss_call_arm(ctx, PMSS_BIND);
         g_pmss_reenter = 1u;
-        int ok = pmss_call_arm(ctx, PMSS_RUN);      /* nngxRunCmdlist */
-        if (ok) ok = pmss_call_arm(ctx, PMSS_WAIT); /* nngxWaitCmdlistDone */
+        if (ok) ok = pmss_call_arm(ctx, PMSS_RUN);
         g_pmss_reenter = 0u;
-
-        ctx->r[12] = 53u; /* subframe_end */
-        SVC(0x0011E6F8u, 0xF0u);
+        if (ok) ok = pmss_call_arm(ctx, PMSS_WAIT);
+        pmss_ptcl_restore(ctx);
         if (!ok) return;
-
-        /* the pictures made shown: the top screen's at every image, the bottom screen's at the last */
-        if (!pmss_show(ctx, 0u, top_left, top_right)) return;
-        if (is_last && bottom && !pmss_show(ctx, 1u, bottom, 0u)) return;
-
-        ctx->r[0] = 2u; /* into the host's queue, shown from there at the display's own pace */
-        ctx->r[12] = 54u;
-        SVC(0x0011E6F8u, 0xF0u);
-
-        if (!is_last) { /* straight to the last image when late */
-            ctx->r[12] = 63u;
-            SVC(0x0011E6F8u, 0xF0u);
-            if (ctx->r[2] && sub + 1u < sub_count - 1u) sub = sub_count - 2u;
-        }
+        PMSS_IMAGE_SHOWN(0x00325B94u);
+        if (!pmss_call_arm(ctx, PMSS_CLEAR)) return;
+        ctx->r[0] = 0u;
+        if (!pmss_call_arm(ctx, PMSS_BIND)) return;
+        if (last) break;
+        ctx->r[12] = 63u; /* straight to the last image when late */
+        SVC(0x00325B94u, 0xF0u);
+        if (ctx->r[2]) sub = sub_count - 2u;
     }
-    /* the list left as the last image ran it (waited for at the next step's draw, done already) */
-    ctx->r[4] = fw;
+    g_pmss_step_run = 1u; /* the step's own run: none (what it would run was this frame's, run above) */
+    for (uint32_t w = 0; w < 8u; ++w) ctx->r[4 + w] = keep[w];
+    ctx->r[13] = keep[8];
     RETURN_TO(saved_lr);
+}
+
+/* nngxRunCmdlist() of the step (0x00325FD0): the ring's list as the frame before left it, a step behind on its own (the
+ * picture of a draw came out a step later). Every image of the frame was run by the override above: the list emptied
+ * instead of run. */
+RECOMP_OVERRIDE(0x0011E6F8) {
+    if (g_pmss_reenter || !g_pmss_step_run || ctx->r[14] != PMSS_RUN_LR) {
+        CALL(RECOMP_ORIGINAL(0x0011E6F8));
+        return;
+    }
+    g_pmss_step_run = 0u;
+    const uint32_t saved_lr = ctx->r[14];
+    uint32_t keep[9];
+    for (uint32_t w = 0; w < 8u; ++w) keep[w] = ctx->r[4 + w];
+    keep[8] = ctx->r[13];
+    if (!pmss_call_arm(ctx, PMSS_CLEAR)) return;
+    for (uint32_t w = 0; w < 8u; ++w) ctx->r[4 + w] = keep[w];
+    ctx->r[13] = keep[8];
+    RETURN_TO(saved_lr);
+}
+
+/* nw::gfx's writers of a matrix into the list (Mario Tennis Open's natives): given to the host while a draw is under way */
+RECOMP_OVERRIDE(0x0025BB0C) {
+    if (g_pmss_draw) {
+        const uint32_t from = ctx->r[1];
+        const uint32_t key = from + 0x20000u >= ctx->r[13] && from <= ctx->r[13] + 0x20000u ? pmss_stack_name(ctx->r[14]) : 0u;
+        ctx->r[3] = key;
+        ctx->r[12] = key ? 77u : 21u;
+        SVC(0x0025BB0Cu, 0xF0u);
+        if (ctx->r[12] != 0) RETURN_TO(ctx->r[14]);
+    }
+    CALL(RECOMP_ORIGINAL(0x0025BB0C));
+}
+
+RECOMP_OVERRIDE(0x0025BB90) {
+    if (g_pmss_draw) {
+        ctx->r[12] = 22u;
+        SVC(0x0025BB90u, 0xF0u);
+        if (ctx->r[12] != 0) RETURN_TO(ctx->r[14]);
+    }
+    CALL(RECOMP_ORIGINAL(0x0025BB90));
+}
+
+RECOMP_OVERRIDE(0x0025BBDC) {
+    if (g_pmss_draw) {
+        ctx->r[12] = 23u;
+        SVC(0x0025BBDCu, 0xF0u);
+        if (ctx->r[12] != 0) RETURN_TO(ctx->r[14]);
+    }
+    CALL(RECOMP_ORIGINAL(0x0025BBDC));
+}
+
+RECOMP_OVERRIDE(0x0025BAD4) {
+    if (g_pmss_draw) {
+        const uint32_t from = ctx->r[1]; /* a copy on the stack (f_003144C0's bubbles): named as for 0x0025BB0C */
+        const uint32_t key = from + 0x20000u >= ctx->r[13] && from <= ctx->r[13] + 0x20000u ? pmss_stack_name(ctx->r[14]) : 0u;
+        ctx->r[3] = key;
+        ctx->r[12] = key ? 78u : 27u;
+        SVC(0x0025BAD4u, 0xF0u);
+        if (ctx->r[12] != 0) RETURN_TO(ctx->r[14]);
+    }
+    CALL(RECOMP_ORIGINAL(0x0025BAD4));
+}
+
+RECOMP_OVERRIDE(0x0025BA4C) {
+    if (g_pmss_draw) {
+        ctx->r[12] = 28u;
+        SVC(0x0025BA4Cu, 0xF0u);
+        if (ctx->r[12] != 0) RETURN_TO(ctx->r[14]);
+    }
+    CALL(RECOMP_ORIGINAL(0x0025BA4C));
 }
