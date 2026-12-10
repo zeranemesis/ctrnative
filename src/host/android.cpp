@@ -114,11 +114,17 @@ static void look_for_update() {
 // the game was chosen in the menu: when it stops (host_main ends the process just after), the menu again
 static bool g_from_menu = false;
 static std::string g_base, g_name;
+static std::vector<std::pair<std::string, std::string>> g_settings; // the menu's, for the game started again
 void ctrn_android_game_over(const std::string& why) {
   // code the game reached that is not translated yet (a function, a module it unpacked), as the PC's launcher learns
   // it: apprendre.txt tells the menu, which prepares the game again with it, then starts it again
   if (why.rfind("no recompiled code at ", 0) == 0 || (why.rfind("module ", 0) == 0 && why.ends_with(" saved for translation"))) {
-    std::ofstream(g_base + "/apprendre.txt") << g_name << '\n' << why << '\n';
+    {
+      // then the settings it ran with (a test's copy of the saves among them), the same once it starts again
+      std::ofstream learn(g_base + "/apprendre.txt");
+      learn << g_name << '\n' << why << '\n';
+      for (const auto& [key, value] : g_settings) learn << key << '=' << value << '\n';
+    }
     std::printf("[android] to learn: %s\n", why.c_str());
     return start_again();
   }
@@ -182,7 +188,7 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int, char**) {
     }
   }
   const std::string game = name == "sm3dl" ? base : base + "/" + name;
-  g_base = base, g_name = name;
+  g_base = base, g_name = name, g_settings = menu_settings;
   // game.env: what tools/ctrn.py found in the game's code for its natives (CTRN_COMMAND_CURSOR), made with the
   // module; env.txt: settings and test runs, read after it (the app's, then the game's own)
   read_settings(game + "/game.env");

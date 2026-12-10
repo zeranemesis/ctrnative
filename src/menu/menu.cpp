@@ -1202,6 +1202,8 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
 #else
   std::unique_ptr<Run> run; // a game's preparation on the device, the game after
   std::string learn;        // what that preparation learns first (apprendre.txt)
+  std::vector<std::pair<std::string, std::string>> relaunch; // and the settings the game is started again with
+  bool prepare_only = false; // preparer.txt: prepared, then the app leaves (the test starts the game itself)
 #endif
   Page page = first_page == "settings" ? Page::Settings : first_page == "layout" ? Page::Layout : Page::Home;
   int drawn = 0;
@@ -1427,6 +1429,7 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
           if (code.on) on += (on.empty() ? "" : ";") + code.name;
       pass(L"CTRN_CHEATS", on.empty() ? "" : cheats_path(g.title_id, "txt").string());
       pass(L"CTRN_CHEATS_ON", on);
+      for (const auto& setting : relaunch) passed->push_back(setting); // after the menu's: they win
     }
 #endif
 #if defined(_WIN32)
@@ -1726,6 +1729,10 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
       std::ifstream wanted(g_base / file);
       if (!std::getline(wanted, name)) continue;
       std::getline(wanted, learn);
+      for (std::string setting; std::getline(wanted, setting);) // apprendre.txt: the settings the game ran with
+        if (const auto equals = setting.find('='); equals != std::string::npos)
+          relaunch.emplace_back(setting.substr(0, equals), setting.substr(equals + 1));
+      prepare_only = std::string(file) == "preparer.txt"; // a test: the app leaves once the game is prepared
       wanted.close();
       std::error_code e;
       fs::remove(g_base / file, e);
@@ -1921,7 +1928,8 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
 #else
     if (run && run->poll() && run->then_play && !run->cancelled && run->code == 0 && !quit) {
       games[running].ready = true;
-      launch(running); // prepared: the game itself now
+      if (prepare_only) quit = true; // (no game chosen: the app leaves)
+      else launch(running); // prepared: the game itself now
     }
 #endif
     if (SDL_GetWindowFlags(window) & SDL_WINDOW_HIDDEN) continue;
