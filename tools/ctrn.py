@@ -1051,6 +1051,7 @@ ENGINE_PROFILES = {
     0x0004000000167800: ("ykw1_144hz.c",      30),  # Yo-kai Watch (EUR)
     0x000400000019AB00: ("ykw2_144hz.c",      30),  # Yo-kai Watch 2 Bony Spirits (EUR)
     0x000400000019AC00: ("ykw2_144hz.c",      30),  # Yo-kai Watch 2 Fleshy Souls (EUR), same code
+    0x0004000000113100: ("fantasy_life_144hz.c", 30),  # Fantasy Life (EUR)
 }
 
 
@@ -1387,15 +1388,16 @@ def main():
                    f"    RETURN_TO(back);\n"
                    f"}}\n")
     natives_dir.mkdir(exist_ok=True)
-    if engine_profile is not None:
-        override_src = HERE / "engine_overrides" / f"{title_id:016X}.c"
-        override_dst = natives_dir / engine_profile[0]
-        if override_src.is_file():
-            want = override_src.read_text(encoding="utf-8")
-            have = override_dst.read_text(encoding="utf-8") if override_dst.is_file() else ""
-            if have != want:
-                override_dst.write_text(want, encoding="utf-8")
-                natives_changed = True
+    override_src = HERE / "engine_overrides" / f"{title_id:016X}.c"
+    # a game's overrides without a high-FPS profile (a test's teleport): installed the same, its rate left alone
+    if override_src.is_file() and (engine_profile is not None or code_rom == rom):
+        override_dst = natives_dir / (engine_profile[0] if engine_profile is not None else "overrides.c")
+        want = override_src.read_text(encoding="utf-8")
+        have = override_dst.read_text(encoding="utf-8") if override_dst.is_file() else ""
+        if have != want:
+            override_dst.write_text(want, encoding="utf-8")
+            natives_changed = True
+        if engine_profile is not None:
             print(f"[ctrn] native high-FPS engine profile: {engine_profile[0]} (native {engine_profile[1]} Hz)", flush=True)
     old = (natives_dir / "gfx_natives.c").read_text() if (natives_dir / "gfx_natives.c").is_file() else ""
     if old != source:
