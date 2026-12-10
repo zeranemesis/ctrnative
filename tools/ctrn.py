@@ -1407,6 +1407,8 @@ def main():
         build()
     # the GPU programs, translated ahead (picanative loads them at start); again when picanative changes
     shaders, translator = game / "shaders", args.host.parent / ("pn_shaders.exe" if os.name == "nt" else "pn_shaders")
+    if os.environ.get("CTRN_PN_SHADERS"):  # an Android device: its own, beside no host (the app is the host)
+        translator = Path(os.environ["CTRN_PN_SHADERS"])
     # again when the search finds more (SHADER_SEARCH): what it found before, and the programs the game translated
     # as it went (played-*.shbin, written by picanative), stay
     searched, found_again = game / "shaders.search", False
