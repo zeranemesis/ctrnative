@@ -1327,7 +1327,11 @@ def main():
     # what the code's own patterns say 3dsrecomp cannot find; a cache made before a pattern was known gets it too
     known = {int(word, 16) for word in hints.read_text().split()} if hints.is_file() else set()
     constructors, tables = constructor_hints(code, text_start), jump_table_hints(code, text_start)
-    new = [a for a in dict.fromkeys(constructors + tables + hook_starts) if a not in known]
+    # what earlier runs of the same code learned (tools/known_hints/<id>-<code>.txt, from the PC's caches): a
+    # first preparation (an Android device's) gets them at once, not one stop and one rebuild each
+    shipped = HERE / "known_hints" / f"{base_game.name}.txt"
+    learned = [int(word, 16) for word in shipped.read_text().split()] if shipped.is_file() else []
+    new = [a for a in dict.fromkeys(constructors + tables + hook_starts + learned) if a not in known]
     if new:
         print(f"[ctrn] {len(constructors)} C++ constructors, {len(tables)} jump table targets in the code: "
               f"{len(new)} new hints", flush=True)
