@@ -41,12 +41,17 @@ uint32_t fill_width(uint32_t control) {
 
 } // namespace
 
-Gsp::Gsp(Kernel& kernel, pn_engine* engine) : kernel_(kernel), engine_(engine) {}
+Gsp::Gsp(Kernel& kernel, pn_engine* engine)
+    : kernel_(kernel), engine_(engine),
+      registers_(reinterpret_cast<uint32_t*>(kernel.memory().physical(Memory::kGpuIo, Memory::kGpuIoSize))) {}
 
 // a virtual address a title hands GSP (VRAM, the linear heap) to the physical one the GPU takes
 uint32_t Gsp::physical(uint32_t address) const {
   if (address >= 0x1F000000 && address < 0x1F600000) return Memory::kVram + (address - 0x1F000000);
   if (address >= 0x14000000 && address < 0x1C000000) return Memory::kFcram + (address - 0x14000000);
+  // any other page of the process, through its page table (a plugin's own pictures in its heap at 0x06000000,
+  // CTGP-7's)
+  if (const uint32_t mapped = kernel_.memory().to_physical(address)) return mapped;
   return address;
 }
 
@@ -85,7 +90,10 @@ void Gsp::write_register(uint32_t offset, uint32_t value) {
   // GSP offsets are from 0x1EB00000; the GPU's registers start at 0x1EF00000
   if (offset < 0x400000) return;
   const uint32_t at = offset - 0x400000;
-  if (at / 4 < registers_.size()) registers_[at / 4] = value;
+  // the fills, the transfer and the command list are done at once here: their busy bit (bit 0) never stays set (a
+  // plugin waits on it, CTGP-7's)
+  if (at == 0x1C || at == 0x2C || at == 0xC18 || at == 0x18F0) value &= ~1u;
+  if (at / 4 < kRegisterWords) registers_[at / 4] = value;
 }
 
 std::array<pn_screen, 2> Gsp::screens() const {
@@ -361,6 +369,16 @@ void Gsp::run_quiet(uint32_t id, const uint32_t* d) {
     }
     return;
   }
+  if (id == 0x00) { // RequestDma, as run_ring does, without its interrupt: the textures a step's list sends before its
+    // draws, sent before its images drawn ahead of it (Super Pokemon Rumble entering an area)
+    Memory& m = kernel_.memory();
+    std::vector<uint8_t> bytes(d[2]);
+    pn_sync_for_cpu(engine_, physical(d[0]), d[2]);
+    pn_cpu_wrote(engine_, physical(d[1]), d[2]);
+    m.read(d[0], bytes.data(), d[2]);
+    m.write(d[1], bytes.data(), d[2]);
+    return;
+  }
   Job job{};
   job.id = id;
   std::copy(d, d + 7, job.d);
@@ -556,7 +574,7 @@ bool Gsp::handle(Thread& thread, uint32_t* c) {
         uint32_t value = m.read32(c[4] + i * 4);
         if (id == 0x0002) {
           const uint32_t mask = m.read32(c[6] + i * 4), at = c[1] + i * 4;
-          const uint32_t old = at >= 0x400000 && (at - 0x400000) / 4 < registers_.size() ? registers_[(at - 0x400000) / 4] : 0;
+          const uint32_t old = at >= 0x400000 && (at - 0x400000) / 4 < kRegisterWords ? registers_[(at - 0x400000) / 4] : 0;
           value = (old & ~mask) | (value & mask);
         }
         write_register(c[1] + i * 4, value);
@@ -570,7 +588,7 @@ bool Gsp::handle(Thread& thread, uint32_t* c) {
   case 0x0004: { // ReadHWRegs(offset, size) into a static buffer
     for (uint32_t i = 0; i < c[2] / 4; ++i) {
       const uint32_t at = c[1] + i * 4;
-      const uint32_t value = at >= 0x400000 && (at - 0x400000) / 4 < registers_.size() ? registers_[(at - 0x400000) / 4] : 0;
+      const uint32_t value = at >= 0x400000 && (at - 0x400000) / 4 < kRegisterWords ? registers_[(at - 0x400000) / 4] : 0;
       m.write32(c[4] + i * 4, value);
     }
     reply();

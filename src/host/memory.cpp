@@ -21,9 +21,9 @@ namespace host {
 namespace {
 constexpr uint32_t kPages = 1u << 20;                 // 4 GiB of 4 KiB pages
 constexpr uint64_t kSpace = (1ull << 32) + 0x10000;   // and 64 KiB past them, for a span near the end
-// the section: FCRAM, VRAM, DSP RAM, AXI one after another
+// the section: FCRAM, VRAM, DSP RAM, AXI, the GPU's registers one after another
 constexpr uint32_t kVramAt = Memory::kFcramSize, kDspAt = kVramAt + Memory::kVramSize, kAxiAt = kDspAt + Memory::kDspRamSize,
-                   kSectionSize = kAxiAt + Memory::kAxiSize;
+                   kGpuIoAt = kAxiAt + Memory::kAxiSize, kSectionSize = kGpuIoAt + Memory::kGpuIoSize;
 
 const Memory* the_memory = nullptr; // one process, for the fault handler
 
@@ -91,6 +91,7 @@ int64_t Memory::section_offset(uint32_t address) {
   if (address - kVram < kVramSize) return kVramAt + (address - kVram);
   if (address - kDspRam < kDspRamSize) return kDspAt + (address - kDspRam);
   if (address - kAxi < kAxiSize) return kAxiAt + (address - kAxi);
+  if (address - kGpuIo < kGpuIoSize) return kGpuIoAt + (address - kGpuIo);
   return -1;
 }
 
@@ -147,6 +148,8 @@ void Memory::unmap_views(uint64_t start, uint64_t end) {
 }
 
 void Memory::map(uint32_t virtual_address, uint32_t physical_address, uint32_t size, bool writable) {
+  ++maps_;
+  writable |= force_writable_;
   for (uint32_t offset = 0; offset < size; offset += 0x1000) {
     uint8_t* page = physical(physical_address + offset, 0x1000);
     const uint32_t index = (virtual_address + offset) >> 12;
@@ -167,6 +170,21 @@ void Memory::map(uint32_t virtual_address, uint32_t physical_address, uint32_t s
       map_view(virtual_address + offset, static_cast<uint32_t>(at), run, writable);
     }
     offset += run;
+  }
+}
+
+void Memory::all_writable() {
+  force_writable_ = true;
+  // runs of read-only pages contiguous in both address spaces, mapped again writable
+  for (uint32_t page = 0; page < (1u << 20);) {
+    if (!reads_[page] || writes_[page]) {
+      ++page;
+      continue;
+    }
+    uint32_t end = page + 1;
+    while (end < (1u << 20) && reads_[end] && !writes_[end] && physical_[end] == physical_[page] + (end - page) * 0x1000u) ++end;
+    map(page << 12, physical_[page], (end - page) << 12, true);
+    page = end;
   }
 }
 

@@ -255,8 +255,8 @@ static std::vector<Game> find_games(const std::wstring&) {
 
 // ---- the settings, kept in menu.json ----
 // each setting: an index into its values, 0 the game as it is (the console's look) except the layout's
-enum { LANG, SCALE, LAYOUT, FILTER, FXAA, SHARPEN, LCD, SCANLINES, ANISOTROPY, MIPMAPS, STEREO, PACK,
-       SMALL_PLACE, SMALL_ALIGN, SMALL_SIZE, SWAP, kChoices };
+enum { LANG, SCALE, LAYOUT, SHARPEN, LCD, SCANLINES, ANISOTROPY, STEREO, PACK,
+       SMALL_PLACE, SMALL_ALIGN, SMALL_SIZE, SWAP, UPSCALE, SSAA, FPS, kChoices };
 struct Choice {
   const char* key;                     // in menu.json
   const wchar_t* label;
@@ -278,7 +278,8 @@ static const Choice kChoices_[kChoices] = {
 #else
    L"La langue de ce menu, des réglages en jeu et des jeux eux-mêmes (ceux qui l'ont). Automatique : celle d'Android."},
 #endif
-  {"scale", L"Échelle de rendu", {"1", "2", "3", "4"}, {L"1× (défaut)", L"2×", L"3×", L"4×"},
+  {"scale", L"Échelle de rendu", {"1", "2", "3", "4", "5", "6", "7", "8"},
+   {L"1× (défaut)", L"2×", L"3×", L"4×", L"5×", L"6×", L"7×", L"8×"},
    L"La résolution interne du rendu, en multiple de celle de la console. 1× donne les pixels d'origine (défaut)."},
   {"layout", L"Disposition", {"auto", "stacked", "side", "large", "top", "custom"},
    {L"Automatique", L"Console", L"Côte à côte", L"Grand haut", L"Haut seul", L"Personnalisée"},
@@ -286,11 +287,6 @@ static const Choice kChoices_[kChoices] = {
    L"l'autre ou côte à côte selon la forme de la fenêtre, celle qui les montre le plus grand. « Console » : l'un au-dessus de l'autre. "
    L"« Personnalisée » : les quatre réglages du petit écran plus bas, ou les écrans placés à la souris (X). "
    L"En jeu, F9 : placer les écrans à la souris dans la fenêtre (glisser, molette pour la taille) ; le choix est gardé."},
-  {"filter", L"Filtre de l'image", {"bilinear", "nearest", "sharp"}, {L"Désactivé", L"Pixels nets", L"Net lissé"},
-   L"Comment l'image est agrandie à la taille de la fenêtre. Pixels nets : sans lissage ; net lissé : les pixels "
-   L"restent nets, seuls leurs bords sont adoucis. Désactivé : lissage bilinéaire, comme jusqu'ici."},
-  {"fxaa", L"Anticrénelage (FXAA)", {"off", "on"}, {L"Désactivé", L"Activé"},
-   L"Adoucit les bords en escalier des objets 3D, sur l'image finale."},
   {"sharpen", L"Accentuation", {"off", "on"}, {L"Désactivé", L"Activé"},
    L"Rend l'image plus nette après l'agrandissement."},
   {"lcd", L"Couleurs de l'écran 3DS", {"off", "on"}, {L"Désactivé", L"Activé"},
@@ -299,8 +295,6 @@ static const Choice kChoices_[kChoices] = {
    L"Assombrit une ligne sur deux, façon écran cathodique."},
   {"anisotropy", L"Filtrage anisotrope", {"0", "2", "4", "8", "16"}, {L"Désactivé", L"2×", L"4×", L"8×", L"16×"},
    L"Des textures plus nettes quand on les voit de biais (sols, routes)."},
-  {"mipmaps", L"Mipmaps", {"off", "on"}, {L"Désactivé", L"Activé"},
-   L"Des versions réduites des textures qui n'en ont pas : moins de scintillement au loin."},
   {"stereo", L"3D", {"off", "anaglyph", "sbs"}, {L"Désactivé", L"Anaglyphe", L"Côte à côte"},
    L"L'écran du haut en relief, quand le jeu dessine les deux yeux. Anaglyphe : lunettes rouge et cyan ; "
    L"côte à côte : pour une télévision 3D ou un casque."},
@@ -316,7 +310,21 @@ static const Choice kChoices_[kChoices] = {
    L"Disposition personnalisée : la taille du petit écran, en part de sa taille d'origine."},
   {"swap", L"Inverser les écrans", {"off", "on"}, {L"Désactivé", L"Activé"},
    L"Disposition personnalisée : l'écran du bas en grand et celui du haut en petit, pour les jeux qui se jouent au tactile."},
+  // as the in-game menu (F1) has them, its words too
+  {"texture_upscale", L"Agrandir les textures", {"1", "2", "4"}, {L"Désactivé", L"2×", L"4×"},
+   L"Textures et interface agrandies en suivant leurs contours au lieu d'être étirées."},
+  {"ssaa", L"Suréchantillonnage", {"1", "2"}, {L"Désactivé", L"2×"},
+   L"Le rendu fait deux fois plus fin puis réduit : bords des objets 3D lissés. Coûteux pour la carte graphique."},
+  {"fps", L"Fréquence (FPS)", {"original", "60", "90", "120", "144"}, {L"Original", L"60 FPS", L"90 FPS", L"120 FPS", L"144 FPS"},
+   L"Cadence d'affichage : Original (30/60 Hz natif du jeu) ou rendu fluide à 60, 90, 120 ou 144 FPS."},
 };
+// the settings page's rows, in this order: the custom layout's four only when it is chosen
+static std::vector<int> shown_choices(const int* choice) {
+  std::vector<int> rows{LANG, SCALE, SSAA, UPSCALE, FPS, LAYOUT};
+  if (std::string(kChoices_[LAYOUT].names[choice[LAYOUT]]) == "custom") rows.insert(rows.end(), {SMALL_PLACE, SMALL_ALIGN, SMALL_SIZE, SWAP});
+  rows.insert(rows.end(), {SHARPEN, LCD, SCANLINES, ANISOTROPY, PACK, STEREO});
+  return rows;
+}
 struct Settings {
   int choice[kChoices] = {}; // all 0: the game as it is
 #if !defined(_WIN32)
@@ -1258,17 +1266,18 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
       pass(L"CTRN_LAYOUT_TOP", custom ? at[0] : ""), pass(L"CTRN_LAYOUT_BOTTOM", custom ? at[1] : "");
       pass(L"CTRN_LAYOUT_SAVE", narrow(chosen_layout_path().wstring()));
     }
-    pass(L"CTRN_FILTER", c[FILTER] ? kChoices_[FILTER].names[c[FILTER]] : "");
     std::string effects;
-    for (int e : {FXAA, SHARPEN, LCD, SCANLINES})
+    for (int e : {SHARPEN, LCD, SCANLINES})
       if (c[e]) effects += (effects.empty() ? "" : ",") + std::string(kChoices_[e].key);
     pass(L"CTRN_EFFECTS", effects);
     pass(L"PN_ANISOTROPY", c[ANISOTROPY] ? kChoices_[ANISOTROPY].names[c[ANISOTROPY]] : "");
-    pass(L"PN_MIPMAPS", c[MIPMAPS] ? "1" : "");
     pass(L"CTRN_STEREO", c[STEREO] ? kChoices_[STEREO].names[c[STEREO]] : "");
     char id[20];
     std::snprintf(id, sizeof id, "%016llX", static_cast<unsigned long long>(g.title_id));
     pass(L"PN_TEXTURE_PACK", c[PACK] ? narrow((cache_dir() / "textures" / id).wstring()) : "");
+    pass(L"PN_TEXTURE_UPSCALE", c[UPSCALE] ? kChoices_[UPSCALE].names[c[UPSCALE]] : "");
+    pass(L"CTRN_SSAA", c[SSAA] ? kChoices_[SSAA].names[c[SSAA]] : "");
+    pass(L"CTRN_FPS", c[FPS] ? kChoices_[FPS].names[c[FPS]] : ""); // (ctrn.py: the engine's rate, for a game it knows)
 #if defined(_WIN32)
     pass(L"CTRN_AMIIBO_DIR", narrow(settings.amiibo)); // where the game's F1 dialog opens
 #else
@@ -1396,7 +1405,7 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
       if (a == UP && selected >= kColumns) selected -= kColumns;
       if (a == DOWN && selected / kColumns < (games_count - 1) / kColumns) selected = std::min(selected + kColumns, games_count - 1);
       if (a == A) launch(selected);
-      if (a == Y) page = Page::Settings, option = 0;
+      if (a == Y) page = Page::Settings, option = option_top = 0; // (its list from the top, not where it was left)
       if (a == X) page = Page::Cheats, has_cheats = load_cheats(games[selected].title_id, cheats), cheat = cheat_top = 0;
 #if defined(_WIN32)
       if (a == MODS) open_mods();
@@ -1435,8 +1444,10 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
       if (a == Y) settings.placed = false, save_settings(settings); // back to the small screen's four settings
       if (a == A || a == B || a == X || a == QUIT) page = Page::Settings;
     } else if (page == Page::Settings) {
-      if (a == UP && option > 0) --option;
-      if (a == DOWN && option + 1 < kChoices) ++option;
+      const std::vector<int> rows = shown_choices(settings.choice);
+      const int at = int(std::find(rows.begin(), rows.end(), option) - rows.begin());
+      if (a == UP && at > 0) option = rows[at - 1];
+      if (a == DOWN && at + 1 < int(rows.size())) option = rows[at + 1];
       if (a == LEFT_ || a == RIGHT_ || a == A) {
         const int n = int(kChoices_[option].values.size());
         settings.choice[option] = (settings.choice[option] + (a == LEFT_ ? n - 1 : 1)) % n;
@@ -1450,7 +1461,9 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
       if (a == AMIIBO) choose_folder(picked_amiibo, settings.amiibo);
 #endif
       if (a == B || a == QUIT || a == Y) page = Page::Home;
-      option_top = std::clamp(option_top, std::max(0, option - kOptionRows + 1), option);
+      const std::vector<int> now = shown_choices(settings.choice); // (the layout changed: its four came or went)
+      const int row = int(std::find(now.begin(), now.end(), option) - now.begin());
+      option_top = std::clamp(std::min(option_top, std::max(0, int(now.size()) - kOptionRows)), std::max(0, row - kOptionRows + 1), row);
     }
 #if defined(_WIN32)
     else if (run) {
@@ -1491,9 +1504,10 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
       if (inside(x, y, 6, 3, 66, 20)) return act(MODS);
       if (inside(x, y, 76, 3, 70, 20)) return act(AMIIBO);
 #endif
+      const std::vector<int> rows = shown_choices(settings.choice);
       const int i = option_top + int((y - 32) / 26);
-      if (y >= 32 && y < 32 + kOptionRows * 26 && i < kChoices) {
-        option = i;
+      if (y >= 32 && y < 32 + kOptionRows * 26 && i < int(rows.size())) {
+        option = rows[i];
         if (x >= 180) act(x < 245 ? LEFT_ : RIGHT_);
       }
     } else if (page == Page::Cheats) {
@@ -1864,8 +1878,10 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
       text(TOP, 22, 207, tr(L"Dossier des ROM (L / F3 pour le changer) : ") + path_end(settings.roms, 28), {10, kMuted}, 356);
       text(TOP, 22, 221, tr(L"Dossier des amiibo (R / F4 pour le changer) : ") + path_end(settings.amiibo, 28), {10, kMuted}, 356);
 #endif
-      for (int i = option_top; i < std::min<int>(kChoices, option_top + kOptionRows); ++i) {
-        const float y = 32 + (i - option_top) * 26.f;
+      const std::vector<int> rows = shown_choices(settings.choice);
+      for (int r = option_top; r < std::min<int>(int(rows.size()), option_top + kOptionRows); ++r) {
+        const int i = rows[r];
+        const float y = 32 + (r - option_top) * 26.f;
         fill(BOTTOM, 6, y, 306, 24, 0xFFFFFF);
         if (i == option) frame(BOTTOM, 6, y, 306, 24, 2, kAccent);
         text(BOTTOM, 14, y + 5, tr(kChoices_[i].label), {11.5f, kInk, true}, 166);
@@ -1875,7 +1891,7 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
         text(BOTTOM, 302, y + 2, L"›", {15, i == option ? kAccent : kMuted, true, false, false, RIGHT});
       }
       fill(BOTTOM, 315, 32, 2, 180, 0xC9D0D8);
-      fill(BOTTOM, 315, 32 + 180.f * option_top / int(kChoices), 2, 180.f * kOptionRows / int(kChoices), 0x8A96A3);
+      fill(BOTTOM, 315, 32 + 180.f * option_top / int(rows.size()), 2, 180.f * kOptionRows / int(rows.size()), 0x8A96A3);
 #if defined(_WIN32)
     } else if (page == Page::News || page == Page::Welcome) {
       const bool offer = page == Page::News && !news_tag.empty(), one = page == Page::News && !offer;

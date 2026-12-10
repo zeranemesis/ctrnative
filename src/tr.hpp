@@ -81,6 +81,16 @@ inline const uint8_t kCfgLanguage[kLangs] = {2, 1, 5, 3, 4, 0, 6, 11, 7, 8, 9, 1
 // one: English, French, Spanish, Portuguese; a Japanese one: Japanese), else English, else the region's own.
 // regions: the icon's region lockout (bit 0 Japan, 1 the Americas, 2 Europe, 3 Australia, 4 China, 5 Korea,
 // 6 Taiwan), 0 unknown
+// the console's region (CFG: 0 Japan, 1 the Americas, 2 Europe, 3 Australia, 4 China, 5 Korea, 6 Taiwan), for the
+// game: a console its icon lets run it. Europe when it allows Europe or says nothing (the old answer); else the first
+// it allows. A game checks it (Pokémon Rumble Blast USA stops with svcBreak on a European console's answer).
+inline uint8_t console_region(uint32_t regions) {
+  if (!(regions & 0x7F) || (regions & 0x7F) == 0x7F || (regions >> 2 & 1)) return 2;
+  for (uint8_t r : {1, 3, 0, 4, 5, 6})
+    if (regions >> r & 1) return r;
+  return 2;
+}
+
 inline uint8_t console_language(uint32_t regions) {
   static const uint16_t kHas[7] = {0x001, 0x226, 0x73E, 0x73E, 0x040, 0x080, 0x800}; // bit n: CFG language n
   const uint8_t l = kCfgLanguage[tr_lang()];
@@ -658,6 +668,18 @@ inline const wchar_t* const kTr[][kLangs] = {
    L"Texturas e interface ampliadas seguindo seus contornos em vez de esticadas. Aplicado ao retomar.",
    L"Текстуры и интерфейс увеличиваются с учётом контуров, а не растягиваются. Применяется при "
    L"возобновлении."},
+  {L"Textures et interface agrandies en suivant leurs contours au lieu d'être étirées.",
+   L"Textures and interface enlarged along their outlines instead of being stretched.",
+   L"Texturas e interfaz ampliadas siguiendo sus contornos en lugar de estirarse.",
+   L"Texturen und Oberfläche entlang ihrer Konturen vergrößert statt gestreckt.",
+   L"Texture e interfaccia ingrandite seguendo i contorni invece di essere stirate.",
+   L"テクスチャとインターフェースを、引き伸ばさずに輪郭に沿って拡大します。",
+   L"纹理和界面沿轮廓放大，而不是简单拉伸。",
+   L"沿輪廓放大貼圖與介面，而非直接拉伸。",
+   L"텍스처와 인터페이스를 늘리는 대신 윤곽선을 따라 확대합니다.",
+   L"Texturen en interface worden vergroot langs hun contouren in plaats van uitgerekt.",
+   L"Texturas e interface ampliadas seguindo seus contornos em vez de esticadas.",
+   L"Текстуры и интерфейс увеличиваются с учётом контуров, а не растягиваются."},
   {L"Suréchantillonnage", L"Supersampling", L"Supermuestreo", L"Supersampling", L"Supercampionamento", L"スーパーサンプリング", L"超级采样", L"超取樣", L"슈퍼샘플링", L"Supersampling", L"Supersampling", L"Суперсэмплинг"},
   {L"Le rendu fait deux fois plus fin puis réduit : bords des objets 3D lissés. Coûteux pour la carte "
    L"graphique.",

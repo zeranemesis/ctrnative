@@ -19,6 +19,9 @@ public:
   static constexpr uint32_t kVram = 0x18000000, kVramSize = 0x00600000;   // 6 MiB
   static constexpr uint32_t kDspRam = 0x1FF00000, kDspRamSize = 0x00080000;
   static constexpr uint32_t kAxi = 0x1FF80000, kAxiSize = 0x00080000; // the configuration and shared pages
+  // the GPU's registers (the LCD and transfer engines, 0x1EF00000 to a process): what GSP keeps there, read by a
+  // plugin through Luma's kernel mirror (0x90400000)
+  static constexpr uint32_t kGpuIo = 0x10400000, kGpuIoSize = 0x00020000;
 
   Memory();
 
@@ -28,6 +31,10 @@ public:
   // maps virtual pages onto physical memory; writable or read-only
   void map(uint32_t virtual_address, uint32_t physical_address, uint32_t size, bool writable);
   void unmap(uint32_t virtual_address, uint32_t size);
+  // every read-only page writable too (Luma's ControlProcess MMU to RWX, done for a plugin)
+  void all_writable();
+  // mappings made so far (Luma's signal on a layout change counts them)
+  uint32_t maps() const { return maps_; }
   // the physical address behind a virtual one, or 0 when unmapped
   uint32_t to_physical(uint32_t virtual_address) const;
 
@@ -51,6 +58,8 @@ public:
   bool write_any(uint32_t address, const void* from, uint32_t size);
 
 private:
+  uint32_t maps_ = 0;
+  bool force_writable_ = false; // after all_writable: what is mapped later RWX too (Luma's ForceRWXPages)
   struct View {
     uint64_t end;
     uint32_t offset; // in the section

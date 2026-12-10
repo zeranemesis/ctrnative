@@ -15,6 +15,7 @@ from pathlib import Path
 import cheats  # cheats that patch the code (tools/cheats.py)
 import romfs  # a mod's RomFS (tools/romfs.py)
 import ccnt  # a mod's CCNTpatch.xml (tools/ccnt.py)
+import plugin_hooks  # a plugin's hooks in the game's code, translated guarded (tools/plugin_hooks.py)
 
 HERE = Path(__file__).resolve().parent
 
@@ -109,6 +110,28 @@ def update_title(cia):
         tmd = f.read(0x300)
     body = {0x10003: 0x240, 0x10004: 0x140, 0x10005: 0x80}.get(struct.unpack_from(">I", tmd)[0])
     return struct.unpack_from(">Q", tmd, body + 0x4C)[0] if body else None
+
+
+def code_title(code, base, path):
+    """a title of its own for code the host saved (Luma's plugin, Rosalina's function unpacking it): an NCCH whose
+    ExeFS .code is those bytes, all of it text at base, for 3dsrecomp as it is"""
+    pages = (len(code) + 0xFFF) // 0x1000
+    code = code + bytes(pages * 0x1000 - len(code))
+    exheader = bytearray(0x400)
+    exheader[:4] = b"code"
+    struct.pack_into("<III", exheader, 0x10, base, pages, len(code))
+    struct.pack_into("<I", exheader, 0x20, base + pages * 0x1000)
+    struct.pack_into("<I", exheader, 0x30, base + pages * 0x1000)
+    exefs = bytearray(0x200)
+    exefs[:5] = b".code"
+    struct.pack_into("<II", exefs, 8, 0, len(code))
+    header = bytearray(0x200)
+    header[0x100:0x104] = b"NCCH"
+    struct.pack_into("<I", header, 0x104, (0x200 + 0x400 + 0x200 + len(code)) // 0x200)
+    struct.pack_into("<I", header, 0x180, 0x400)
+    header[0x18F] = 4  # NoCrypto
+    struct.pack_into("<II", header, 0x1A0, 3, (0x200 + len(code)) // 0x200)
+    path.write_bytes(header + exheader + exefs + code)
 
 
 def read_code(rom):
@@ -1026,6 +1049,8 @@ ENGINE_PROFILES = {
     0x0004000000137800: ("pdz_144hz.c",       30),  # Puzzle & Dragons Z + Super Mario Bros. Edition (EUR)
     0x00040000000D0900: ("art_academy_144hz.c", 60),  # Pokemon Art Academy (EUR)
     0x0004000000167800: ("ykw1_144hz.c",      30),  # Yo-kai Watch (EUR)
+    0x000400000019AB00: ("ykw2_144hz.c",      30),  # Yo-kai Watch 2 Bony Spirits (EUR)
+    0x000400000019AC00: ("ykw2_144hz.c",      30),  # Yo-kai Watch 2 Fleshy Souls (EUR), same code
 }
 
 
@@ -1172,11 +1197,23 @@ def main():
         if cheat_writes:
             cheat_digest = hashlib.sha256(repr(cheat_writes).encode()).hexdigest()[:8]
             print(f"[ctrn] cheats patch the code in {len(cheat_writes)} places ({cheat_digest})", flush=True)
+    # a plugin's writes into the game's code (its hooks: a branch to it), as the host saved them seeing it run
+    # (CTRN_PLUGIN_CODE): the code translated with them, in a cache of its own; the game's memory keeps its own code
+    base_game = args.cache / "games" / f"{title_id:016X}-{digest[:12]}"
+    plugin_file = base_game / "plugin-code.txt"
+    plugin_words = {int(a, 16): int(w, 16) for a, w in (l.split() for l in plugin_file.read_text().splitlines()
+                                                         if l.strip())} if plugin_file.is_file() else {}
+    # with the relays' maker: another of them, another translation
+    plugin_digest = hashlib.sha256(repr(sorted(plugin_words.items())).encode() +
+                                   Path(plugin_hooks.__file__).read_bytes()).hexdigest()[:8]
+    if plugin_words:
+        print(f"[ctrn] the plugin's writes into the code: {len(plugin_words)} words ({plugin_digest})", flush=True)
     # a mod that changes code (code.ips, modules) has a cache of its own; one of data files shares the game's
     has_modules = lambda d: any(p.suffix.lower() in (".cro", ".crs", ".crr") for p in d.rglob("*"))
     code_mod = bool(ips_files) or any(map(has_modules, romfs_dirs))
     game = args.cache / "games" / (f"{title_id:016X}-{digest[:12]}" + (f"-mod{mod_digest}" if code_mod else "") +
-                                   (f"-asm{cheat_digest}" if cheat_writes else ""))
+                                   (f"-asm{cheat_digest}" if cheat_writes else "") +
+                                   (f"-plg{plugin_digest}" if plugin_words else ""))
     module = game / ("module.dll" if os.name == "nt" else "module.so")
 
     hints = game / "hints.txt"  # function starts 3dsrecomp cannot find, one address a line
@@ -1198,7 +1235,9 @@ def main():
         # modules the game loaded that its RomFS has not as files (saved by the host when it met them)
         modules = ["--modules", str(modules_dir)] if any(modules_dir.glob("*.cro")) else []
         mod_args = []
-        if (code_mod or cheat_writes) and (game / "mod-code.bin").is_file():
+        if plugin_words:
+            mod_args += ["--code", str(game / "plugin-code.bin")]
+        elif (code_mod or cheat_writes) and (game / "mod-code.bin").is_file():
             mod_args += ["--code", str(game / "mod-code.bin")]
         # shortcut: the modules of one mod only (the last that has some); several mods changing modules, merged later
         if code_mod and (modules_mod := next((d for d in reversed(romfs_dirs) if has_modules(d)), None)):
@@ -1226,13 +1265,15 @@ def main():
     text_start, text_pages = struct.unpack_from("<II", exheader, 0x10)
     # a variant of the game (a mod's code, cheats patching it) starts from what the game's own cache learned
     # (function starts, unpacked modules): the same code but for a few words, no learning all over again
-    base_game = args.cache / "games" / f"{title_id:016X}-{digest[:12]}"
     if game != base_game and not game.exists() and base_game.is_dir():
         game.mkdir(parents=True)
-        if (base_game / "hints.txt").is_file():
-            shutil.copy2(base_game / "hints.txt", game / "hints.txt")
-        if (base_game / "modules").is_dir():
-            shutil.copytree(base_game / "modules", game / "modules")
+        # a plugin's other writes: the newest translation with some, what it learned of the plugin's own code too
+        seed = max((d for d in base_game.parent.glob(base_game.name + "*-plg*") if d.is_dir() and d != game),
+                   key=lambda d: d.stat().st_mtime, default=base_game) if plugin_words else base_game
+        if (seed / "hints.txt").is_file():
+            shutil.copy2(seed / "hints.txt", game / "hints.txt")
+        if (seed / "modules").is_dir():
+            shutil.copytree(seed / "modules", game / "modules")
     game.mkdir(parents=True, exist_ok=True)
     # the mod's code: its IPS patch over the game's (decompressed, as Luma patches it); its RomFS: the game's with
     # the mod's files in place, built once into the cache
@@ -1242,6 +1283,21 @@ def main():
         code = cheats.patch(code, text_start, cheat_writes)
     if ips_files or cheat_writes or code_rom != rom:
         (game / "mod-code.bin").write_bytes(code)
+    # the plugin's hooks guarded: the code to translate branches to relays that run them once the plugin wrote them
+    hook_starts, relays_name = [], None
+    if plugin_words:
+        translated, relays, relay_starts, hook_starts, plain = plugin_hooks.guard(code, text_start, plugin_words)
+        (game / "plugin-code.bin").write_bytes(translated)
+        if plain:
+            print(f"[ctrn] {plain} of the plugin's writes with an instruction its relay cannot move: written as they "
+                  f"are, in force from the start", flush=True)
+        relays_hash = 14695981039346656037
+        for b in relays:
+            relays_hash = (relays_hash ^ b) * 1099511628211 & 0xFFFFFFFFFFFFFFFF
+        relays_name = f"{plugin_hooks.RELAYS:08x}-{relays_hash:016x}"
+        modules_dir.mkdir(parents=True, exist_ok=True)
+        (modules_dir / f"{relays_name}.bin").write_bytes(relays)
+        (modules_dir / f"{relays_name}.hints").write_text("".join(f"{a:08X}\n" for a in relay_starts))
     mod_romfs = game / f"romfs-{mod_digest}.bin"
     if romfs_dirs and not mod_romfs.is_file():
         start = time.monotonic()
@@ -1270,7 +1326,7 @@ def main():
     # what the code's own patterns say 3dsrecomp cannot find; a cache made before a pattern was known gets it too
     known = {int(word, 16) for word in hints.read_text().split()} if hints.is_file() else set()
     constructors, tables = constructor_hints(code, text_start), jump_table_hints(code, text_start)
-    new = [a for a in dict.fromkeys(constructors + tables) if a not in known]
+    new = [a for a in dict.fromkeys(constructors + tables + hook_starts) if a not in known]
     if new:
         print(f"[ctrn] {len(constructors)} C++ constructors, {len(tables)} jump table targets in the code: "
               f"{len(new)} new hints", flush=True)
@@ -1432,8 +1488,31 @@ def main():
     # a title that jumps to another (a launcher to its game): the host leaves what the console keeps across the jump
     handoff = game / "jump.bin"
     env["CTRN_HANDOFF"] = str(handoff)
+    base_game.mkdir(parents=True, exist_ok=True)
+    env["CTRN_PLUGIN_CODE"] = str(plugin_file)
     # a run that reaches code 3dsrecomp did not find (a call through a computed address) stops there:
     # that address becomes a hint, the module is rebuilt (only what changed) and the game starts again
+    def build_code(name):
+        """code the host saved apart (<modules>/<name>.bin from the address name starts with, its entries in
+        <name>.hints): translated and compiled into <modules>/<name>.dll, the host adds it"""
+        recomp = shutil.which(args.recomp) or args.recomp
+        work = modules_dir / name
+        work.mkdir(parents=True, exist_ok=True)
+        code_title((modules_dir / f"{name}.bin").read_bytes(), int(name.split("-")[0], 16), work / "code.cxi")
+        for old in (work / "recomp").glob("code_*.c"):
+            old.unlink()
+        subprocess.run([recomp, "generate", str(work / "code.cxi"), str(work / "recomp"), "--hints",
+                        str(modules_dir / f"{name}.hints")], check=True)
+        subprocess.run([sys.executable, str(HERE / "build_module.py"), str(work / "recomp"),
+                        str(modules_dir / (name + module.suffix)), "--compiler", args.compiler], check=True)
+
+    if relays_name:  # the relays of the plugin's hooks, translated apart, added by the host as it starts
+        if not (modules_dir / (relays_name + module.suffix)).is_file():
+            print(f"[ctrn] the relays of the plugin's hooks: translating them", flush=True)
+            build_code(relays_name)
+        env["CTRN_PLUGIN_HOOKS"] = str(modules_dir / relays_name)
+        env["CTRN_TRANSLATED_CODE"] = str(game / "plugin-code.bin")
+
     for attempt in range(80):  # each new hint or module costs a rebuild and a fresh start
         # the code patched (a mod's code.ips, cheats that patch it): the host runs that code, with the ROM's
         # exheader and RomFS (CTRN_ROM)
@@ -1446,9 +1525,12 @@ def main():
                                text=True, errors="replace")
         missing = None
         saved = None
+        saved_code = None
         jump = None
+        plugin_saved = False
         for line in run.stdout:
             print(line, end="", flush=True)
+            plugin_saved |= "stopped after" in line and "the plugin's writes into the code saved for translation" in line
             if m := re.search(r"stopped after \d+ frames: the game jumped to ([0-9a-f]{16}) "
                               r"\(media (\d+), memory mode (\d+)(, no patches)?\)", line):
                 jump = int(m.group(1), 16), int(m.group(2)), int(m.group(3)), m.group(4) is not None
@@ -1456,9 +1538,35 @@ def main():
                 missing = int(m.group(1), 16)
             if m := re.search(r"stopped after \d+ frames: module (\S+) saved for translation", line):
                 saved = m.group(1)
+            if m := re.search(r"stopped after \d+ frames: code (\S+) saved for translation", line):
+                saved_code = m.group(1)
         code_returned = run.wait()
         if jump is not None:
             sys.exit(jump_to(*jump, handoff, args))
+        if plugin_saved:  # the code to translate is another: this script once more, as it was started
+            print("[ctrn] the plugin wrote into the game's code: translating the code as it made it, starting again",
+                  flush=True)
+            sys.exit(subprocess.run([sys.executable, *sys.argv]).returncode)
+        if saved_code is not None:
+            print(f"[ctrn] code {saved_code}: translating it apart", flush=True)
+            env["CTRN_MODULES_REBUILT"] = ";".join(filter(None, [env.get("CTRN_MODULES_REBUILT"), saved_code]))
+            build_code(saved_code)
+            continue
+        # code reached in what was translated apart, at an entry not known yet: a hint of that code's, built again
+        if missing is not None and not text_start <= missing < text_start + text_pages * 0x1000:
+            # the newest of them there: code written anew is saved under a new name
+            owner = max((p for p in modules_dir.glob("*.bin") if re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{16}", p.stem)
+                         and 0 <= missing - int(p.stem[:8], 16) < p.stat().st_size),
+                        key=lambda p: p.stat().st_mtime, default=None)
+            if owner is not None:
+                hints_file = owner.with_suffix(".hints")
+                if missing in [int(word, 16) for word in hints_file.read_text().split()]:
+                    sys.exit(f"[ctrn] {missing:08X} is a hint of {owner.stem} already and still not translated")
+                print(f"[ctrn] {missing:08X} was not translated: a hint of {owner.stem}, rebuilding it", flush=True)
+                with hints_file.open("a") as f:
+                    f.write(f"{missing:08X}\n")
+                build_code(owner.stem)
+                continue
         if saved is not None:
             print(f"[ctrn] module {saved}: translating it with the others, rebuilding", flush=True)
             # still without code after this build (a module with none): the host goes on with it, no new build

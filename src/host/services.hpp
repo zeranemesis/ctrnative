@@ -87,9 +87,14 @@ private:
   // a camera port's picture at the next refresh, into the game's buffer
   void camera_picture(Kernel& kernel, unsigned port);
 
-  // the console's settings (as the runtime had them for Zakuro)
-  static constexpr uint8_t kRegionEurope = 2;
 public:
+  // the console's settings: its region (CFG's: 2 Europe, set by main from the game's, console_region in tr.hpp), its
+  // country as that region's (the United States, the United Kingdom...)
+  uint8_t region = 2;
+  uint8_t country() const {
+    static const uint8_t kCountry[7] = {1, 49, 110, 65, 160, 136, 128};
+    return region < 7 ? kCountry[region] : 110;
+  }
   uint8_t language = 2; // CFG's: 2 French; set by main from the player's (console_language in tr.hpp)
 private:
   // StreetPass: idle, two events the service keeps
@@ -111,6 +116,7 @@ private:
   bool nfc(Kernel& kernel, Thread& thread, uint32_t* command);
   // plg:ldr, Luma3DS's plugin loader (Rosalina's, version 1.0.3): what a launcher sets for the next plugin it loads
   bool plgldr(Kernel& kernel, uint32_t* command);
+  bool ps_aes(Kernel& kernel, uint32_t* command); // ps:ps EncryptDecryptAes
   struct PluginLoader {
     bool enabled = false, user_params = false;
     uint8_t no_flash = 0, strategy = 0, persistent = 0;
@@ -123,6 +129,8 @@ private:
     uint32_t exe_load_args[4] = {}, swap_args[4] = {};
     char swap_file[256] = {};
   } plg_;
+  bool add_code(Kernel& kernel, uint32_t base, const std::vector<uint8_t>& bytes, uint32_t entry);
+  uint32_t plg_words_ = 0;            // the plugin's event and reply words (physical), the loader's own page
   bool next_game_unpatched_ = false; // Luma's loader 0x100 (DisableNextGamePatch): no /luma/titles patch on the next game
   // a title's jump to another (APT PrepareToDoApplicationJump, DoApplicationJump): the title, its media and what a
   // console keeps across it, written for the next run (CTRN_HANDOFF) and read back by it (CTRN_JUMPED_FROM)
@@ -138,6 +146,8 @@ private:
   bool jumped_ = false; // started by a jump: its parameter for ReceiveDeliverArg
 public:
   void read_jump(Kernel& kernel); // at start: a jump's state, when this run is one (CTRN_JUMPED_FROM)
+  void load_plugin(Kernel& kernel); // at start, after read_jump: Luma's plugin for this game, when its loader is on
+  bool plugin_loaded() const { return plg_.plugin_path[0] != 0; }
 private:
   std::shared_ptr<Arbiter> plg_arbiter_;
   uint32_t plg_arbiter_handle_ = 0;
@@ -228,6 +238,8 @@ private:
     double owed = 0;
   } mic_;
   uint32_t library_applet_ = 0;
+  uint64_t debug_title_ = 0; // APT MapProgramIdForDebug's for the application (Azahar's), its media
+  uint32_t debug_media_ = 0;
 };
 
 } // namespace host
