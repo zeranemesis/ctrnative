@@ -219,6 +219,17 @@ RECOMP_OVERRIDE(0x003144C0) {
 }
 
 /* the frame's draw (f_00325B94, called by the main loop before the step): K images a step */
+/* f_003135A0(owner) draws what the step queued with f_0027327C (the battle's shadows, ...): its count +0x7600 and its
+ * two items +0x7604, +0x7608, emptied as it draws them; the step's later images would have none (the shadows only on
+ * the first). The owner is noted here; the queue is read before a step's first image and put back before each of the
+ * others: each draws it, the last empties it as the game's own course does. */
+static uint32_t g_pmss_queue_owner = 0u;
+
+RECOMP_OVERRIDE(0x003135A0) {
+    g_pmss_queue_owner = ctx->r[0];
+    CALL(RECOMP_ORIGINAL(0x003135A0));
+}
+
 RECOMP_OVERRIDE(0x00325B94) {
     const uint32_t fw = ctx->r[0], saved_lr = ctx->r[14];
     pmss_ptcl_restore(ctx); /* (none left but by an image cut short) */
@@ -248,6 +259,9 @@ RECOMP_OVERRIDE(0x00325B94) {
 
     /* each image, the step's last one (the game's own draw, the matrices noted for the next step) too: drawn, sent
      * (as the step does, 0x00325F38..0x00325FE8, without its waits and counters), run, waited for, handed to the host */
+    const uint32_t queue_owner = g_pmss_queue_owner;
+    uint32_t queue[3] = {0u, 0u, 0u};
+    for (uint32_t w = 0; queue_owner && w < 3u; ++w) queue[w] = mem_read32(ctx, queue_owner + 0x7600u + w * 4u);
     for (uint32_t sub = 0; sub < sub_count; ++sub) {
         const uint32_t last = sub + 1u == sub_count;
         ctx->r[0] = sub;
@@ -255,6 +269,8 @@ RECOMP_OVERRIDE(0x00325B94) {
         ctx->r[12] = 52u;
         SVC(0x00325B94u, 0xF0u);
         g_pmss_alpha = pmss_f(ctx->r[0]);
+        if (sub && queue_owner && queue_owner == g_pmss_queue_owner)
+            for (uint32_t w = 0; w < 3u; ++w) mem_write32(ctx, queue_owner + 0x7600u + w * 4u, queue[w]);
         ++g_pmss_gen, g_pmss_draw = 1u, g_pmss_last = last, g_pmss_nested = 1u;
         ctx->r[0] = fw;
         int ok = pmss_call_arm(ctx, 0x00325B94u);
