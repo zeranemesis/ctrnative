@@ -264,14 +264,19 @@ if [ -n "$A" ]; then # as the PC's launcher does when the game stops there (tool
   case "$A" in
   "no recompiled code at "*)
     H=$(echo ${A##* } | tr a-f A-F)
-    if grep -q "^$H\$" $D/hints.txt; then echo "[prep] $H is a hint already and still not translated: 3dsrecomp needs a fix"; exit 1; fi
-    $P/py/bin/python3 -c "import struct, sys; sys.path.insert(0, sys.argv[2]); from ctrn import read_code; e, _ = read_code(sys.argv[1]); s, p = struct.unpack_from('<II', e, 0x10); a = int(sys.argv[3], 16); sys.exit(0 if s <= a < s + p * 0x1000 else 3)" "$G/rom.3ds" $P/tools $H \
-      || { echo "[prep] $H is outside the game's code (a loaded module, data): no hint for it"; exit 1; }
-    echo "[prep] $H was not translated: added to the hints, rebuilding"
-    echo $H >> $D/hints.txt;;
+    # a hint already: a fault only once a module was built with it (a preparation stopped before: built now)
+    if grep -q "^$H\$" $D/hints.txt 2>/dev/null; then
+      if [ $D/module.so -nt $D/hints.txt ]; then echo "[prep] $H is a hint already and still not translated: 3dsrecomp needs a fix"; exit 1; fi
+      echo "[prep] $H is a hint already, its module not built yet (a preparation stopped): rebuilding"
+    else
+      $P/py/bin/python3 -c "import struct, sys; sys.path.insert(0, sys.argv[2]); from ctrn import read_code; e, _ = read_code(sys.argv[1]); s, p = struct.unpack_from('<II', e, 0x10); a = int(sys.argv[3], 16); sys.exit(0 if s <= a < s + p * 0x1000 else 3)" "$G/rom.3ds" $P/tools $H \
+        || { echo "[prep] $H is outside the game's code (a loaded module, data): no hint for it"; exit 1; }
+      echo "[prep] $H was not translated: added to the hints, rebuilding"
+      echo $H >> $D/hints.txt
+    fi;;
   "module "*)
     C=${A#module }; C=${C% saved for translation}
-    if [ -f $D/modules/$C.cro ]; then echo "[prep] module $C translated already and still without code"; exit 1; fi
+    if [ -f $D/modules/$C.cro ] && [ $D/module.so -nt $D/modules/$C.cro ]; then echo "[prep] module $C translated already and still without code"; exit 1; fi
     echo "[prep] module $C: translating it with the others, rebuilding"
     mkdir -p $D/modules; cp $G/modules/$C.cro $D/modules/;;
   esac
