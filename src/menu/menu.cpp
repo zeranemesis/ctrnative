@@ -241,10 +241,11 @@ static fs::path library_dir() {
 // clang and lld (executables among its libraries, the only place an app may start one from; the rest in
 // libpreparation.so, a tar.gz unpacked once per version of the app: android/paquet_preparation.py). Then the game's
 // files beside its ROM, as android/aligner_jeux.py puts them from the PC
-static std::string prepare_script(const Game& g) {
+// learn: why the game stopped last (apprendre.txt: an address not translated, a module it unpacked), learnt first
+static std::string prepare_script(const Game& g, const std::string& learn = {}) {
   const char* internal = SDL_GetAndroidInternalStoragePath();
   return "L='" + library_dir().string() + "' I='" + std::string(internal ? internal : "") + "' G='" + g.rom.parent_path().string() +
-         "' B='" + g_base.string() + "' N='" + g.name + "'\n" R"SH(set -e -o pipefail
+         "' B='" + g_base.string() + "' N='" + g.name + "' A='" + learn + "'\n" R"SH(set -e -o pipefail
 umask 007 # the files readable by adb too (their group), as those it pushed
 P=$I/prep X=$I/prep/tx/usr
 S=$(stat -c '%s %Y' $L/libpreparation.so)
@@ -257,6 +258,25 @@ if [ "$(cat $P/stamp 2>/dev/null)" != "$S" ]; then
 fi
 export LD_LIBRARY_PATH=$P/py/lib:$X/lib PYTHONHOME=$P/py HOME=$P TMPDIR=$P/tmp CTRN_PN_SHADERS=$L/libpn_shaders.so
 export CTRN_CC_FLAGS="--target=aarch64-linux-android29 -resource-dir $X/lib/clang/21 --sysroot=$P/tx -O1"
+if [ -n "$A" ]; then # as the PC's launcher does when the game stops there (tools/ctrn.py): learnt, then rebuilt
+  D=$I/jeux/games/$($P/py/bin/python3 -c "import sys; sys.path.insert(0, sys.argv[2]); from ctrn import game_identity; t, d = game_identity(sys.argv[1]); print(f'{t:016X}-{d[:12]}')" "$G/rom.3ds" $P/tools)
+  mkdir -p $D # a game whose module came from the PC: prepared here from the start, with what it learns
+  case "$A" in
+  "no recompiled code at "*)
+    H=$(echo ${A##* } | tr a-f A-F)
+    if grep -q "^$H\$" $D/hints.txt; then echo "[prep] $H is a hint already and still not translated: 3dsrecomp needs a fix"; exit 1; fi
+    $P/py/bin/python3 -c "import struct, sys; sys.path.insert(0, sys.argv[2]); from ctrn import read_code; e, _ = read_code(sys.argv[1]); s, p = struct.unpack_from('<II', e, 0x10); a = int(sys.argv[3], 16); sys.exit(0 if s <= a < s + p * 0x1000 else 3)" "$G/rom.3ds" $P/tools $H \
+      || { echo "[prep] $H is outside the game's code (a loaded module, data): no hint for it"; exit 1; }
+    echo "[prep] $H was not translated: added to the hints, rebuilding"
+    echo $H >> $D/hints.txt;;
+  "module "*)
+    C=${A#module }; C=${C% saved for translation}
+    if [ -f $D/modules/$C.cro ]; then echo "[prep] module $C translated already and still without code"; exit 1; fi
+    echo "[prep] module $C: translating it with the others, rebuilding"
+    mkdir -p $D/modules; cp $G/modules/$C.cro $D/modules/;;
+  esac
+  rm -f $D/module.so # ctrn.py builds again a module that is not there (only the files that changed are compiled)
+fi
 export CTRN_LINK_FLAGS="--ld-path=$P/bin/ld.lld -nostdlib $X/lib/crtbegin_so.o $X/lib/clang/21/lib/linux/libclang_rt.builtins-aarch64-android.a /system/lib64/libc.so /system/lib64/libm.so /system/lib64/libdl.so $X/lib/crtend_so.o"
 $P/py/bin/python3 -u $P/tools/ctrn.py "$G/rom.3ds" --build-only --cache $I/jeux --3dsrecomp $L/lib3dsrecomp.so --compiler $L/libclang.so --host $P/sans-hote 2>&1 | tee $P/derniere.txt
 M=$(tail -n 1 $P/derniere.txt); D=${M%/*}
@@ -1181,6 +1201,7 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
   std::set<fs::path> unreadable;       // not a game, or a second copy of one
 #else
   std::unique_ptr<Run> run; // a game's preparation on the device, the game after
+  std::string learn;        // what that preparation learns first (apprendre.txt)
 #endif
   Page page = first_page == "settings" ? Page::Settings : first_page == "layout" ? Page::Layout : Page::Home;
   int drawn = 0;
@@ -1355,7 +1376,7 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
       running = i;
       page = Page::Launch;
       error.clear();
-      if (!run->begin(prepare_script(g), g_base / "preparation.log")) error = tr(L"La préparation n'a pas pu démarrer."), run->finished = true;
+      if (!run->begin(prepare_script(g, learn), g_base / "preparation.log")) error = tr(L"La préparation n'a pas pu démarrer."), run->finished = true;
       return;
     }
 #endif
@@ -1698,15 +1719,19 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
   }
 #endif
 #if !defined(_WIN32)
-  { // preparer.txt (a test, as jeu.txt is for a game): that game prepared again on the device, then launched
-    std::ifstream wanted(g_base / "preparer.txt");
+  { // apprendre.txt (android.cpp: the game stopped at code not translated yet): that game prepared again with it, then
+    // launched again; preparer.txt (a test, as jeu.txt is for a game): that game prepared again, then launched
     std::string name;
-    if (std::getline(wanted, name)) {
+    for (const char* file : {"apprendre.txt", "preparer.txt"}) {
+      std::ifstream wanted(g_base / file);
+      if (!std::getline(wanted, name)) continue;
+      std::getline(wanted, learn);
       wanted.close();
       std::error_code e;
-      fs::remove(g_base / "preparer.txt", e);
+      fs::remove(g_base / file, e);
       for (int i = 0; i < games_count; ++i)
         if (games[i].name == name) games[i].ready = false, selected = i, launch(i);
+      break;
     }
   }
 #endif
