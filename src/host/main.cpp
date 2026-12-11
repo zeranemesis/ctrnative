@@ -1695,6 +1695,18 @@ int main(int argc, char** argv) {
         save_screen(engine, memory, screens[0], shot_dir + name, 400);
         std::snprintf(name, sizeof name, "/b%06llu.ppm", static_cast<unsigned long long>(frames));
         save_screen(engine, memory, screens[1], shot_dir + name, 320); // the bottom screen
+        // with CTRN_PEEK, three floats at each address beside each picture (a position, to find the way in a test)
+        for (const char* p = std::getenv("CTRN_PEEK"); p && *p;) {
+          char* end;
+          const uint32_t address = static_cast<uint32_t>(std::strtoul(p, &end, 16));
+          if (end == p) break;
+          float v[3] = {};
+          memory.read(address, v, sizeof v);
+          uint32_t w;
+          std::memcpy(&w, v, 4);
+          std::printf("[host] frame %llu peek %08x: %.1f %.1f %.1f (%08x)\n", static_cast<unsigned long long>(frames), address, v[0], v[1], v[2], w);
+          p = *end == ',' ? end + 1 : end;
+        }
         if (look) {
           std::snprintf(name, sizeof name, "/w%06llu.ppm", static_cast<unsigned long long>(frames));
           pn_window_shot(look, screens.data(), (shot_dir + name).c_str());
