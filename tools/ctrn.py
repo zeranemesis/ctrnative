@@ -1052,6 +1052,7 @@ ENGINE_PROFILES = {
     0x000400000019AB00: ("ykw2_144hz.c",      30),  # Yo-kai Watch 2 Bony Spirits (EUR)
     0x000400000019AC00: ("ykw2_144hz.c",      30),  # Yo-kai Watch 2 Fleshy Souls (EUR), same code
     0x0004000000113100: ("fantasy_life_144hz.c", 30),  # Fantasy Life (EUR)
+    0x00040000001D1A00: ("lm_144hz.c",        30),  # Luigi's Mansion (EUR)
 }
 
 
