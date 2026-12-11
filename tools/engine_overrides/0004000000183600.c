@@ -31,6 +31,8 @@ static uint32_t g_kpr_alpha = 0x3F800000u; /* this image's place between the ste
 #include <stdlib.h>
 static void kpr_listpass(Context *ctx, uint32_t a, uint32_t b, uint32_t alpha_bits, uint32_t salt);
 static void kpr_reqpass(Context *ctx, uint32_t lp0);
+static void kpr_undo(Context *ctx);
+static void kpr_walk(Context *ctx, uint32_t a, uint32_t bytes, int depth, uint32_t *seen, uint32_t *jr);
 
 static inline int kpr_call_arm_inner(Context *ctx, uint32_t entry, uint32_t sentinel) {
     uint32_t gone = 0; /* a slice ended in this call: the frames below it are the run loop's */
@@ -88,6 +90,7 @@ RECOMP_OVERRIDE(0x00101908) {
     }
     const uint32_t self = ctx->r[0], scene = ctx->r[1];
     const uint32_t saved_lr = ctx->r[14];
+    kpr_undo(ctx); /* anything left by a step cut short */
     
 
     ctx->r[12] = 50u; /* engine mode on? (marks it used by the game) */
@@ -129,7 +132,7 @@ RECOMP_OVERRIDE(0x00101908) {
         
         g_kpr_defer = 0u, g_kpr_inner = 0u, g_kpr_draw = 0u;
         const uint32_t gfx = g_kpr_gfx;
-        if (!drawn) {  return; }
+        if (!drawn) { kpr_undo(ctx); return; }
         if (!gfx) { /* nothing drawn after all */
             
             ctx->r[12] = 53u;
@@ -138,7 +141,7 @@ RECOMP_OVERRIDE(0x00101908) {
         }
 
         /* the list submitted: the game's own, with the GFX object's mode forced to 2 (started here, run, waited for) */
-        if (!kpr_call_arm(ctx, 0x004F8580u, kpr_SENTINEL)) {  return; }
+        if (!kpr_call_arm(ctx, 0x004F8580u, kpr_SENTINEL)) { kpr_undo(ctx); return; }
         const uint8_t orig_mode = mem_read8(ctx, gfx + 0xC0u);
         mem_write8(ctx, gfx + 0xC0u, 2u);
         g_kpr_inner = 1u;
@@ -149,13 +152,13 @@ RECOMP_OVERRIDE(0x00101908) {
 
         ctx->r[12] = 53u; /* subframe_end */
         SVC(0x00101908u, 0xF0u);
-        if (!ok) {  return; }
+        if (!ok) { kpr_undo(ctx); return; }
 
         /* publish the transfer by nngxSwapbuffers(0x402) WITHOUT flipping the swap index */
         const uint32_t swap0 = g_nngx_swap ? mem_read32(ctx, g_nngx_swap + 0x14Cu) : 0u;
         const uint32_t swap1 = g_nngx_swap ? mem_read32(ctx, g_nngx_swap + 0x150u) : 0u;
         ctx->r[0] = 0x00000402u;
-        if (!kpr_call_arm(ctx, 0x001059B4u, 0x0040A2B4u)) {  return; }
+        if (!kpr_call_arm(ctx, 0x001059B4u, 0x0040A2B4u)) { kpr_undo(ctx); return; }
         if (g_nngx_swap) {
             mem_write32(ctx, g_nngx_swap + 0x14Cu, swap0);
             mem_write32(ctx, g_nngx_swap + 0x150u, swap1);
@@ -167,6 +170,7 @@ RECOMP_OVERRIDE(0x00101908) {
         SVC(0x00101908u, 0xF0u);
 
         /* budget guard without a mid-step sleep: when late, straight to the step's last image */
+        kpr_undo(ctx);
         ctx->r[12] = 63u;
         SVC(0x00101908u, 0xF0u);
         if (ctx->r[2]) break;
@@ -190,11 +194,12 @@ RECOMP_OVERRIDE(0x00101908) {
     g_kpr_inner = 1u;
     const int last_ok = kpr_call_arm(ctx, 0x00101908u, kpr_SENTINEL);
     g_kpr_inner = 0u;
-    if (!last_ok) return;
+    if (!last_ok) { kpr_undo(ctx); return; }
     const uint32_t ret_pc = saved_lr;
     
         kpr_listpass(ctx, lp0, mem_read32(ctx, 0x006E8104u), g_kpr_alpha, 0u); kpr_reqpass(ctx, lp0);
     g_kpr_draw = 0u;
+    kpr_undo(ctx);
     ctx->r[12] = 53u; /* the last image is drawn */
     SVC(0x00101908u, 0xF0u);
     g_kpr_need_present = 1u;
@@ -245,7 +250,10 @@ RECOMP_OVERRIDE(0x004F8E44) {
         /* named only when copied on the stack: a matrix read from its own place is followed by that place (the mesh's name
          * is shared by its draws: its second matrix, from an object, put the glass bulbs' reflections wrong) */
         const int on_stack = src + 0x20000u - ctx->r[13] < 0x40000u;
-        const uint32_t key = !on_stack ? 0u : lr == 0x00471DCCu ? ctx->r[4] : lr == 0x00471CD0u ? ctx->r[7] + 1u : lr == 0x00471CACu ? ctx->r[7] : 0u;
+        /* the mesh's first matrix copied on the stack (lr 0x471CAC) is not named: r7 is not the mesh there, a few values serve
+         * tens of sends and not as many in each image (named by it, the far background of level 1-1 was put out of sight) */
+        if (on_stack && lr == 0x00471CACu) { CALL(RECOMP_ORIGINAL(0x004F8E44)); return; }
+        const uint32_t key = !on_stack ? 0u : lr == 0x00471DCCu ? ctx->r[4] : lr == 0x00471CD0u ? ctx->r[7] + 1u : 0u;
         
         ctx->r[3] = key;
         ctx->r[12] = key ? 77u : 71u;
@@ -348,13 +356,30 @@ RECOMP_OVERRIDE(0x0063D78C) {
  *    through the host): left alone, and so is one that did the step before.
  * Layout of a block: [param = the first word][header 0x2C1..0x2C8][the other words], w z y x for each vec4, after a
  * 0x2C0 command naming the register and the word type. */
-enum { KPR_L_SMALL = 16, KPR_L_BIG = 384, KPR_L_NS = 16384, KPR_L_NB = 256, KPR_L_CNT = 4096 };
+enum { KPR_L_SMALL = 32, KPR_L_BIG = 384, KPR_L_NS = 16384, KPR_L_NB = 256, KPR_L_CNT = 4096 };
 typedef struct { uint64_t key; uint32_t tick, nv; uint8_t varied, pvaried; float prev[KPR_L_SMALL], cur[KPR_L_SMALL]; } kpr_lent_s;
 typedef struct { uint64_t key; uint32_t tick, nv; uint8_t varied, pvaried; float prev[KPR_L_BIG], cur[KPR_L_BIG]; } kpr_lent_b;
 static kpr_lent_s g_kpr_ls[KPR_L_NS];
 static kpr_lent_b g_kpr_lb[KPR_L_NB];
 static struct { uint64_t base; uint32_t count, image; } g_kpr_lcnt[KPR_L_CNT];
 static uint32_t g_kpr_limage;
+/* the words the pass changes in the lists a list runs (kept from step to step: the game does not write them again), with
+ * the game's: put back once the image is sent */
+enum { KPR_UNDO_N = 65536 };
+static struct { uint32_t addr, val; } g_kpr_undo[KPR_UNDO_N];
+static uint32_t g_kpr_nundo;
+static void kpr_put(uint32_t *w, uint32_t a, uint32_t idx, uint32_t v, uint32_t salt) {
+    if (w[idx] == v) return;
+    if (salt >> 31) {
+        if (g_kpr_nundo >= KPR_UNDO_N) return; /* no room to put it back: left as the game wrote it */
+        g_kpr_undo[g_kpr_nundo].addr = a + idx * 4u, g_kpr_undo[g_kpr_nundo].val = w[idx], ++g_kpr_nundo;
+    }
+    w[idx] = v;
+}
+static void kpr_putf(uint32_t *w, uint32_t a, uint32_t idx, float f, uint32_t salt) { uint32_t v; memcpy(&v, &f, 4); kpr_put(w, a, idx, v, salt); }
+static void kpr_undo(Context *ctx) {
+    while (g_kpr_nundo) { --g_kpr_nundo; mem_write32(ctx, g_kpr_undo[g_kpr_nundo].addr, g_kpr_undo[g_kpr_nundo].val); }
+}
 /* a combiner stage's constant colour (Planet Robobot's stage marker pulsing on the area map), the same way */
 enum { KPR_L_NC = 4096 };
 static struct { uint64_t key; uint32_t tick, prev, cur; uint8_t varied, pvaried; } g_kpr_lc[KPR_L_NC];
@@ -434,7 +459,7 @@ static void kpr_listpass(Context *ctx, uint32_t a, uint32_t b, uint32_t alpha_bi
             }
         } else if ((reg == 0xC3u || reg == 0xCBu || reg == 0xD3u || reg == 0xDBu || reg == 0xF3u || reg == 0xFBu) && extra == 0u && mask == 0xFu) {
             /* paired as the blocks are; each channel that moves by less than 0.4 by the image's place, the rest left */
-            uint64_t base = (((uint64_t)salt << 40) ^ (0x10000u | reg)) * 0x9E3779B97F4A7C15ull;
+            uint64_t base = (((uint64_t)salt << 20) ^ (0x10000u | reg)) * 0x9E3779B97F4A7C15ull;
             for (uint32_t u = 0; u < 3u; ++u) base = (base ^ (tex[u] & 0x0FFFFFFFu)) * 0x9E3779B97F4A7C15ull;
             typeof(g_kpr_lcnt[0]) *c = &g_kpr_lcnt[(base >> 20) % KPR_L_CNT];
             if (c->image != g_kpr_limage || c->base != base) c->image = g_kpr_limage, c->base = base, c->count = 0;
@@ -457,7 +482,7 @@ static void kpr_listpass(Context *ctx, uint32_t a, uint32_t b, uint32_t alpha_bi
                     const int o = abs(y - x) > 102 ? y : (int)((float)x + (float)(y - x) * alpha + 0.5f);
                     v |= (uint32_t)o << k;
                 }
-                w[i] = v;
+                kpr_put(w, a, i, v, salt);
             }
         }
         if (reg >= 0x2C1u && reg <= 0x2C8u && cur_f32 && !consec) {
@@ -467,7 +492,7 @@ static void kpr_listpass(Context *ctx, uint32_t a, uint32_t b, uint32_t alpha_bi
             /* in a skinned mesh's part (an odd name) only its palette: its other blocks put the next step's image wrong */
             if ((nw & 3u) == 0u && (pal || (!(salt & 1u) && (nv <= 4u || blk)))) {
                 /* the block's place among the ones set up for the same draw */
-                uint64_t base = (((uint64_t)salt << 40) ^ ((uint64_t)cur_reg << 8 | nv)) * 0x9E3779B97F4A7C15ull;
+                uint64_t base = (((uint64_t)salt << 16) ^ ((uint64_t)cur_reg << 8 | nv)) * 0x9E3779B97F4A7C15ull; /* the name in the low bits: the slot is taken from the middle ones */
                 for (uint32_t u = 0; u < 3u; ++u) base = (base ^ (tex[u] & 0x0FFFFFFFu)) * 0x9E3779B97F4A7C15ull;
                 typeof(g_kpr_lcnt[0]) *c = &g_kpr_lcnt[(base >> 20) % KPR_L_CNT];
                 if (c->image != g_kpr_limage || c->base != base) c->image = g_kpr_limage, c->base = base, c->count = 0;
@@ -511,7 +536,7 @@ static void kpr_listpass(Context *ctx, uint32_t a, uint32_t b, uint32_t alpha_bi
                         const float x = prev[k], y = cur[k];
                         if (x == y || fabsf(y - x) > 0.4f || (x == floorf(x) && y == floorf(y))) continue;
                         const float v = x + (y - x) * alpha;
-                        memcpy(&w[at[k]], &v, 4);
+                        kpr_putf(w, a, at[k], v, salt);
                     }
                     /* its values (a layer's scroll, its place): each that moves a little, by the image's place; one that jumps or
                      * goes from a whole number to another is left at the step's (Planet Robobot's sky behind Kirby on the map) */
@@ -519,7 +544,7 @@ static void kpr_listpass(Context *ctx, uint32_t a, uint32_t b, uint32_t alpha_bi
                         const float x = prev[k], y = cur[k];
                         if (!(x == x && y == y) || x == y || fabsf(y - x) > 0.4f * fmaxf(1.0f, fmaxf(fabsf(x), fabsf(y))) || (x == floorf(x) && y == floorf(y))) continue;
                         const float v = x + (y - x) * alpha;
-                        memcpy(&w[at[k]], &v, 4);
+                        kpr_putf(w, a, at[k], v, salt);
                     }
                 } else if (place && !(nv > 2u && (*varied || *pvaried))) {
                     const uint32_t piece = nv <= 2u ? nf : nv == 4u ? 16u : 12u;
@@ -545,7 +570,7 @@ static void kpr_listpass(Context *ctx, uint32_t a, uint32_t b, uint32_t alpha_bi
                             if (!rot) continue;
                             for (uint32_t k = 0; k < piece; ++k) o[k] = x[k] + (y[k] - x[k]) * alpha;
                         }
-                        for (uint32_t k = 0; k < piece; ++k) memcpy(&w[at[p * piece + k]], &o[k], 4);
+                        for (uint32_t k = 0; k < piece; ++k) kpr_putf(w, a, at[p * piece + k], o[k], salt);
                     }
                 }
             }
@@ -578,9 +603,42 @@ static void kpr_reqpass(Context *ctx, uint32_t lp0) {
     const uint32_t cl = mem_read32(ctx, 0x0070B3F0u + 0x9Cu), lp1 = mem_read32(ctx, 0x006E8104u);
     if (!cl) return;
     const uint32_t ra = mem_read32(ctx, cl + 0x18u), rn = mem_read32(ctx, cl + 0x20u);
+    uint32_t jr[4] = {0, 0, 0, 0}; /* the jump registers, kept by the GPU from one request to the next */
     for (uint32_t q = 0; ra && q < rn && q < 64u; ++q) {
         const uint32_t at = ra + q * 28u, a = mem_read32(ctx, at + 4u), size = mem_read32(ctx, at + 8u);
-        if (mem_read32(ctx, at) != 1u || size < 0x40u || size > 0x100000u || (a < lp1 && a + size > lp0)) continue;
-        kpr_listpass(ctx, a, a + size, g_kpr_alpha, (q + 1u) << 1);
+        if (mem_read32(ctx, at) != 1u) continue;
+        if (size >= 0x40u && size <= 0x100000u && !(a < lp1 && a + size > lp0)) kpr_listpass(ctx, a, a + size, g_kpr_alpha, (q + 1u) << 1);
+        uint32_t seen = 0;
+        kpr_walk(ctx, a, size, 0, &seen, jr);
+    }
+}
+
+/* the lists a list runs (a size and a place written to 0x238-0x23B, then a write to 0x23C/0x23D; the GPU keeps those
+ * registers from one list to the next): the area map's materials, each a few commands run from the scene's small lists.
+ * Each is given to the pass, named by its own place (the same from step to step): the stage marker's turning ring, the
+ * materials' colours. Named by their place along the chain instead, some were paired wrong (white images) */
+static void kpr_walk(Context *ctx, uint32_t a, uint32_t bytes, int depth, uint32_t *seen, uint32_t *jr) {
+    /* a jump does not come back: the chain is followed list after list */
+    for (; a && bytes >= 8u && bytes <= 0x100000u && ++*seen <= 20000u; ++depth) {
+        if (depth) kpr_listpass(ctx, a, a + bytes, g_kpr_alpha, 0x80000000u | ((a >> 1) & ~1u)); /* even: not a skinned mesh's */
+        const uint32_t *w = (const uint32_t *)(FASTMEM(ctx) + a), nn = bytes >> 2;
+        uint32_t next = 0, nbytes = 0;
+        for (uint32_t i = 0; i + 1u < nn && !next;) {
+            const uint32_t h = w[i + 1u], r = h & 0xFFFFu, ex = (h >> 20) & 0x7FFu, cs = h >> 31;
+            if (i + 2u + ex > nn) break;
+            for (uint32_t k = 0; k <= ex && !next; ++k) {
+                const uint32_t rr = cs ? r + k : r, v = k ? w[i + 1u + k] : w[i];
+                if (rr >= 0x238u && rr <= 0x23Bu) jr[rr - 0x238u] = v * 8u;
+                else if (rr == 0x23Cu || rr == 0x23Du) {
+                    const uint32_t p = jr[2u + rr - 0x23Cu];
+                    next = p >= 0x18000000u && p < 0x18600000u ? p - 0x18000000u + 0x1F000000u : p >= 0x20000000u && p < 0x28000000u ? p - 0x20000000u + 0x14000000u : 0u;
+                    nbytes = jr[rr - 0x23Cu];
+                    if (!next) nbytes = 0, next = 1u; /* a place out of reach: the chain ends */
+                }
+            }
+            i += 2u + ex;
+            i += i & 1u;
+        }
+        a = next > 1u ? next : 0u, bytes = nbytes;
     }
 }
