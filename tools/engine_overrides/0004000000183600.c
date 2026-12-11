@@ -529,9 +529,12 @@ static void kpr_listpass(Context *ctx, uint32_t a, uint32_t b, uint32_t alpha_bi
                     if (!place) memcpy(cur, now, nf * 4u); /* the step's own image: what the game ended at */
                 }
                 if (blk) {
-                    /* the corners' colours, when all of them are in 0-1: each value that moves a little on its way, the rest left at the step's */
-                    int unit = place && memcmp(prev + cf, cur + cf, (nf - cf) * 4u) != 0;
-                    for (uint32_t k = cf; k < nf && unit; ++k) unit = prev[k] >= 0.0f && prev[k] <= 1.0f && cur[k] >= 0.0f && cur[k] <= 1.0f;
+                    /* the corners' colours, when all of them are in 0-1: each value that moves a little on its way, the rest left at the step's;
+                     * a tail out of 0-1 is no colour (a material's texture scroll, the water of level 3-6) and is placed as the values are */
+                    int colours = 1;
+                    for (uint32_t k = cf; k < nf && colours; ++k) colours = prev[k] >= 0.0f && prev[k] <= 1.0f && cur[k] >= 0.0f && cur[k] <= 1.0f;
+                    const int unit = colours && place && memcmp(prev + cf, cur + cf, (nf - cf) * 4u) != 0;
+                    const uint32_t vend = colours ? cf : nf;
                     for (uint32_t k = cf; unit && k < nf; ++k) {
                         const float x = prev[k], y = cur[k];
                         if (x == y || fabsf(y - x) > 0.4f || (x == floorf(x) && y == floorf(y))) continue;
@@ -540,7 +543,7 @@ static void kpr_listpass(Context *ctx, uint32_t a, uint32_t b, uint32_t alpha_bi
                     }
                     /* its values (a layer's scroll, its place): each that moves a little, by the image's place; one that jumps or
                      * goes from a whole number to another is left at the step's (Planet Robobot's sky behind Kirby on the map) */
-                    for (uint32_t k = 0; place && !*varied && !*pvaried && k < cf; ++k) {
+                    for (uint32_t k = 0; place && !*varied && !*pvaried && k < vend; ++k) {
                         const float x = prev[k], y = cur[k];
                         if (!(x == x && y == y) || x == y || fabsf(y - x) > 0.4f * fmaxf(1.0f, fmaxf(fabsf(x), fabsf(y))) || (x == floorf(x) && y == floorf(y))) continue;
                         const float v = x + (y - x) * alpha;
