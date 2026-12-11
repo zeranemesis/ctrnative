@@ -1212,6 +1212,12 @@ int main(int argc, char** argv) {
       }
       engine_interp.request_reset();
       if (guest_deadlines) frames = saved_frames, audio_at = saved_audio; // the game's clock went back or forward
+#if defined(_WIN32)
+      if (g_watch.page[0]) { // CTRN_WATCH_WRITE: the memory put back is new pages, armed again on them
+        DWORD old;
+        for (void*& page : g_watch.page) VirtualProtect(page, 0x1000, PAGE_READWRITE, &old), page = nullptr;
+      }
+#endif
       kernel.thaw();
     }
     state_say("etat " + std::to_string(slot) + " charge");
