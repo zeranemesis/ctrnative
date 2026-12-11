@@ -107,6 +107,9 @@ struct Thread : Object {
   Clock::time_point wake_at = Clock::time_point::max();
   uint32_t result0 = 0, result1 = 0; // what the blocking svc returns when it wakes
   Clock::time_point running_since{};
+  // a loop with no call, where the last looks at the scheduler found it (give_way's rest for the idle priority)
+  uint32_t spin_pc = 0, spins = 0;
+  Clock::time_point spun_since{};
   // threads on their own host threads (no fibers): the core is this thread's (hand_to), read without the lock by
   // wait_for_core, which looks for it a moment before sleeping when the thread's last wait was a short one (a
   // sleeping thread's wake took the AYN Thor longer than the wait itself: seven a picture, for the game's GPU

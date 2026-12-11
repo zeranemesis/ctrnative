@@ -1177,7 +1177,7 @@ void Kernel::thread_main(Thread* self) {
     test_stall();
     const bool sharing = core1_threads_ && core1_limit; // both cores' threads, a share to keep (share_cores)
     if (c.exit == EXIT_BUDGET &&
-        (preempt_ || virtual_ || sharing || (fibers_ && (poked_ || Clock::now() >= check_at_)))) {
+        (preempt_ || virtual_ || sharing || (fibers_ && (poked_ || self->spins >= 15 || Clock::now() >= check_at_)))) {
       auto lock = this->lock();
       give_way(*self, lock);
     }
@@ -1189,6 +1189,25 @@ void Kernel::thread_main(Thread* self) {
 void Kernel::give_way(Thread& self, std::unique_lock<std::mutex>& lock) {
   if (core1_threads_) share_cores(self);
   if (virtual_) return spend_slice(self, lock);
+  // The console's idle priority (63: it has the core only while every other thread waits) turning in a loop with no
+  // call, a delay counted down (Mario Golf: World Tour's 0x10DAF0, 65 % of the game's host thread on a PC and a whole
+  // core of the AYN Thor, its battery's): after each slice it rests four times as long as it ran, until the next
+  // deadline or host signal at most. Whoever wakes takes the core as before; what the loop counts (the processor's
+  // free time) goes on in proportion. CTRN_IDLE_SPINS=1: no rest.
+  // shortcut: a thread doing real work at priority 63 in 64 bytes of code with no call would run five times slower;
+  // upgrade to a check that the loop writes no memory if a game does that.
+  if (fibers_ && self.priority == 0x3F) {
+    static const bool rests = std::getenv("CTRN_IDLE_SPINS") == nullptr;
+    const uint32_t pc = self.ctx.r[15];
+    self.spins = pc - self.spin_pc + 32 < 64 ? self.spins + 1 : 0, self.spin_pc = pc;
+    if (rests && self.spins >= 16 && !poked_ && pick() == &self) { // (preempt_ is no sign: share_cores raises it)
+      const auto from = Clock::now();
+      wake_timekeeper_.wait_until(lock, std::min(check_at_, from + 4 * (from - self.spun_since)),
+                                  [&] { return poked_.load() || stopped_.load(); });
+      idle_ += Clock::now() - from; // no game code ran: the load reported says so
+    }
+    self.spun_since = Clock::now();
+  }
   // fibers, real time: the timekeeper cannot look while this fiber has its thread; it looks itself
   if (fibers_ && !virtual_ && (poked_.exchange(false) || Clock::now() >= check_at_)) {
     pass();
@@ -1395,6 +1414,7 @@ std::string Kernel::wait() {
 // ---- the system calls
 
 void Kernel::svc(Thread& self, uint32_t number) {
+  if (number < 0xF0) self.spins = 0; // a call of the game's: no loop turning by itself (give_way's rest)
   Context& c = self.ctx;
   uint32_t* r = c.r;
   if (number == 0xF0) { // the launcher's natives: the host's own work, no kernel state (they lock their own)
