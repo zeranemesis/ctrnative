@@ -258,9 +258,14 @@ if [ "$(cat $P/stamp 2>/dev/null)" != "$S" ]; then
 fi
 export LD_LIBRARY_PATH=$P/py/lib:$X/lib PYTHONHOME=$P/py HOME=$P TMPDIR=$P/tmp CTRN_PN_SHADERS=$L/libpn_shaders.so
 export CTRN_CC_FLAGS="--target=aarch64-linux-android29 -resource-dir $X/lib/clang/21 --sysroot=$P/tx -O1"
+D=$I/jeux/games/$($P/py/bin/python3 -c "import sys; sys.path.insert(0, sys.argv[2]); from ctrn import game_identity; t, d = game_identity(sys.argv[1]); print(f'{t:016X}-{d[:12]}')" "$G/rom.3ds" $P/tools)
+mkdir -p $D # a game whose module came from the PC: prepared here from the start, with what it learns
+# the modules the game unpacks itself, known already (the PC's, put beside the game by android/aligner_jeux.py, or
+# saved here by the host): translated with the others from the start, not learnt one stop at a time
+for f in $G/modules/*.cro; do
+  [ -f "$f" ] && [ ! -f $D/modules/${f##*/} ] && { mkdir -p $D/modules; cp $f $D/modules/; rm -f $D/module.so; }
+done; : # (the last file's test false: no stop under set -e)
 if [ -n "$A" ]; then # as the PC's launcher does when the game stops there (tools/ctrn.py): learnt, then rebuilt
-  D=$I/jeux/games/$($P/py/bin/python3 -c "import sys; sys.path.insert(0, sys.argv[2]); from ctrn import game_identity; t, d = game_identity(sys.argv[1]); print(f'{t:016X}-{d[:12]}')" "$G/rom.3ds" $P/tools)
-  mkdir -p $D # a game whose module came from the PC: prepared here from the start, with what it learns
   case "$A" in
   "no recompiled code at "*)
     H=$(echo ${A##* } | tr a-f A-F)
