@@ -114,6 +114,20 @@ struct Thread : Object {
   std::atomic<bool> core_given{false};
   bool waits_short = false;
   uint32_t last_pc = 0; // the last address the host loop dispatched, for a bad-pc report
+  // save states: the svc it last called (what a wait returns when it wakes, put in its registers by a thread made
+  // again from a save state), whether it stopped with hand-written code on its stack (no safe point), and whether it
+  // was made again waiting (its results then in its registers when it runs)
+  uint32_t last_svc = 0;
+  bool on_hand_code = false, results_owed = false;
+  // fixed step: where it gave the core up, for what the host does when it gets it back (a thread made again does it
+  // first): 0 elsewhere, 1 a wait (block), 2 a slice spent (spend_slice); both fit its next slice (fit_slice)
+  uint8_t stopped_in = 0;
+  bool restartable = false; // stopped at an override's first question to the host: run again from its entry when made again
+  // its host registers where it last let the core go (Windows' CONTEXT), from which a save state unwinds its stack to
+  // look for hand-written code; captured only where the module has some (set_hand_code)
+  alignas(16) unsigned char stop_context[1232];
+  bool stop_captured = false;
+  uintptr_t hand_frame = 0; // the frame of hand-written code found there (an offset in its section), for the log
 };
 
 // What a service answers: the command buffer is at TLS + 0x80; returns false
@@ -219,6 +233,22 @@ public:
   // Luma runs in its own process: the function unpacking a plugin); false when it cannot (no code, an svc)
   bool call(uint32_t function, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t& result);
 
+  // save states (savestate.hpp). The module's hand-written code: a thread stopped with it on its stack holds state
+  // only that C code has, so no save state is taken while one is (a thread made again starts from its registers).
+  void set_hand_code(uintptr_t begin, uintptr_t end) { hand_begin_ = begin, hand_end_ = end; }
+  uint64_t elapsed_ns() const { return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(now() - start_).count()); }
+  bool save_states() const { return hand_end_ != 0 && fibers_; }
+  // with the lock: no game thread runs from the next switch on, once none is in hand-written code when `safe`; true
+  // once that is so (false past the limit, or the run stopped); thaw lets them run again
+  // keep: not there yet, the freeze stays asked for (the threads go on and stop at their next safe places; fixed step,
+  // where no thread runs while the host waits here)
+  bool freeze(std::unique_lock<std::mutex>& lock, bool safe, std::chrono::milliseconds limit, bool keep = false);
+  void thaw();
+  void say_unsafe() const; // the log: which threads were in hand-written code, and where
+  void collect(class Writer& w); // its objects named, before the others'
+  void save(class Writer& w);    // the objects all named, then its own state (frozen, with the lock)
+  bool load(class Reader& r);    // the same back; the threads made again (frozen, with the lock)
+
 private:
   friend struct Callbacks;
   void svc(Thread& self, uint32_t number);
@@ -247,6 +277,12 @@ private:
   void virtual_keeper(std::unique_lock<std::mutex>& lock);
   Clock::time_point now() const; // the host's clock, or the game's virtual one
   void map_tls(Thread& thread);
+  uintptr_t hand_begin_ = 0, hand_end_ = 0;
+  bool hand_code_on_stack(const Thread& thread) const;
+  void note_stop(Thread& self);
+  std::atomic<int> freeze_{0}; // 0 none, 1 any moment, 2 a safe one (save states); read by svc 0xF0 without the lock
+  bool freeze_ready() const;
+  std::condition_variable frozen_;
 
   Memory& memory_;
   const Module& module_;

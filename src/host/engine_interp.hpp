@@ -46,6 +46,7 @@ public:
   uint32_t subframes() const { return subframes_.load(std::memory_order_relaxed); }
   void set_target_hz(double hz);
   bool enabled() const { return target_hz_.load(std::memory_order_relaxed) > 0.0; }
+  void request_reset() { reset_requested_.store(true, std::memory_order_relaxed); } // a save state put back
   void mark_used_by_game() { used_by_game_.store(true, std::memory_order_relaxed); }
   bool used_by_game() const { return used_by_game_.load(std::memory_order_relaxed); }
   bool active() const { return enabled() && in_frame_; }

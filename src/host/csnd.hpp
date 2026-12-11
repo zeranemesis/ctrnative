@@ -37,6 +37,12 @@ private:
     bool started = false, fading = false, stop_pending = false, pause_pending = false;
   };
 
+public:
+  // save states (savestate.hpp): collect names its kernel objects, save and load its state
+  void collect(class Writer& w);
+  void save(class Writer& w);
+  bool load(class Reader& r);
+private:
   // the unit
   void set_cnt(int channel, uint16_t value);
   void begin(Channel& ch);

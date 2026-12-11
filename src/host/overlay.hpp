@@ -27,6 +27,8 @@ struct Look {
 // true when the menu was just asked for: F1 over the game's window (Windows), Start and Select held together
 // (Android: buttons, the console's as just read); false elsewhere
 bool overlay_asked(unsigned buttons = 0);
+// save states: F5 save, F6 and F7 the slot before and after, F8 load (Windows, read after overlay_asked); 0 none
+int state_key();
 // the menu over the game's window until it is closed (F1, Escape); apply at each change; frame between messages
 // (the window kept alive, the console's buttons it read), false once the game's window is closed.
 // False when the player asked to leave the game (Android: its last row, back to the list of games)

@@ -89,9 +89,13 @@ struct State {
   float row_top = 0, row_h = 1; // in client pixels, for the mouse
 } g;
 bool g_f1 = false;     // F1 pressed over the game's window (its messages, seen by a hook as SDL takes them)
+int g_state_key = 0;   // F5 to F8 pressed there (save states), 0 none
 HWND g_overlay = nullptr;
 LRESULT CALLBACK on_message(int code, WPARAM wp, LPARAM lp) {
   const MSG* m = reinterpret_cast<const MSG*>(lp);
+  if (code == HC_ACTION && wp == PM_REMOVE && m->message == WM_KEYDOWN && m->wParam >= VK_F5 && m->wParam <= VK_F8 &&
+      !(m->lParam & (1 << 30)) && m->hwnd != g_overlay)
+    g_state_key = int(m->wParam - VK_F5) + 5;
   if (code == HC_ACTION && wp == PM_REMOVE && m->message == WM_KEYDOWN && m->wParam == VK_F1 && !(m->lParam & (1 << 30)) &&
       m->hwnd != g_overlay)
     g_f1 = true;
@@ -254,6 +258,12 @@ bool overlay_asked(unsigned) {
   const bool asked = g_f1;
   g_f1 = false;
   return asked;
+}
+
+int state_key() {
+  const int key = g_state_key;
+  g_state_key = 0;
+  return key;
 }
 
 bool overlay_run(Look& look, const std::function<void(const Look&)>& apply, const std::function<bool(unsigned&)>& frame) {
@@ -602,6 +612,8 @@ bool overlay_asked(unsigned buttons) {
   return asked;
 }
 
+int state_key() { return 0; } // shortcut: no save states on Android yet (no stack walk there, Kernel::hand_code_on_stack)
+
 bool overlay_run(Look& look, const std::function<void(const Look&)>& apply, const std::function<bool(unsigned&)>& frame) {
   if (!overlay_show) return true;
   int selected = 0, learning = -1; // learning: the console's control the gamepad gives now (kPad), -1: none
@@ -834,6 +846,7 @@ bool keyboard_run(const KeyboardAsk& ask, std::u16string& text, int& button, con
 #else
 namespace host {
 bool overlay_asked(unsigned) { return false; }
+int state_key() { return 0; }
 bool overlay_run(Look&, const std::function<void(const Look&)>&, const std::function<bool(unsigned&)>&) { return true; }
 } // namespace host
 #endif

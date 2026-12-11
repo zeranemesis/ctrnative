@@ -19,6 +19,7 @@
 #include "overlay.hpp"
 #include "services.hpp"
 #include "trace.hpp"
+#include "savestate.hpp"
 #include "y2r.hpp"
 
 #include <chrono>
@@ -1114,6 +1115,116 @@ int main(int argc, char** argv) {
   uint32_t last_top = 0, pictures = 0;
   double longest_gap = 0, usual_gap = 0;
   uint64_t late_pictures = 0;
+  // save states (savestate.hpp): F5 saves the game as it is into the slot, F8 puts it back, F6 and F7 choose the slot
+  // (1 to 10); files in CTRN_USER_DIR/savestates/<title ID>/. Between two frames, with every game thread stopped
+  // where none is inside hand-written code (Kernel::freeze). CTRN_SAVESTATE_AT=<frame>s or <frame>l (comma separated):
+  // a save or a load of the slot at that frame, for tests
+  kernel.set_hand_code(module.hand_code().first, module.hand_code().second);
+  int state_slot = 1;
+  constexpr char kStateMagic[8] = {'C', 'T', 'R', 'N', 'S', 'T', 'A', 'T'};
+  constexpr uint32_t kStateVersion = 1;
+  const auto state_file = [&](int slot) {
+    const char* user = std::getenv("CTRN_USER_DIR");
+    char id[17];
+    std::snprintf(id, sizeof id, "%016llX", static_cast<unsigned long long>(program_id));
+    return std::filesystem::path(user ? user : ".") / "savestates" / id / ("etat" + std::to_string(slot) + ".ctrs");
+  };
+  const auto state_say = [&](const std::string& text) {
+    std::fprintf(stderr, "[savestate] %s\n", text.c_str());
+    if (window) pn_window_title(window, (title + " - " + text).c_str());
+  };
+  // false: no safe moment yet (a thread inside hand-written code), to try again at the next frame
+  const auto save_state = [&](int slot, bool last_try) {
+    if (!kernel.save_states()) return state_say("sauvegarde d'etat impossible ici (module sans section ovtext, ou sans fibres)"), true;
+    host::Writer w;
+    {
+      auto lock = kernel.lock();
+      // fixed step: between two frames no game thread runs, so there is nothing to wait for
+      if (!kernel.freeze(lock, true, std::chrono::milliseconds(guest_deadlines ? 0 : 20), guest_deadlines && !last_try)) {
+        if (last_try) kernel.say_unsafe(), state_say("pas de moment sur pour sauvegarder (code ecrit a la main en cours)");
+        return last_try;
+      }
+      gsp.drain();
+      pn_sync_for_cpu(engine, host::Memory::kFcram, host::Memory::kFcramSize);
+      pn_sync_for_cpu(engine, host::Memory::kVram, host::Memory::kVramSize);
+      w.raw(kStateMagic, 8), w.put(kStateVersion), w.put(program_id), w.put(module.entry_count());
+      kernel.collect(w), services.collect(w), gsp.collect(w), dsp.collect(w), csnd.collect(w), y2r.collect(w);
+      kernel.save(w), memory.save(w), module.save(w), services.save(w), gsp.save(w), dsp.save(w), csnd.save(w), y2r.save(w);
+      const auto main_at = w.begin("MAIN"); // the refreshes and sound blocks so far (fixed step: the game's clock)
+      w.put(frames), w.put(audio_at);
+      w.end(main_at);
+      const auto at = w.begin("GPU ");
+      std::vector<uint8_t> gpu(pn_state_size());
+      pn_save_state(engine, gpu.data());
+      w.vec(gpu);
+      w.end(at);
+      kernel.thaw();
+    }
+    const auto file = state_file(slot);
+    std::error_code error;
+    std::filesystem::create_directories(file.parent_path(), error);
+    const auto temporary = std::filesystem::path(file).concat(".tmp");
+    std::ofstream out(temporary, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(w.bytes.data()), std::streamsize(w.bytes.size()));
+    out.close();
+    if (!out || (std::filesystem::rename(temporary, file, error), error))
+      return state_say("etat " + std::to_string(slot) + " non ecrit: " + file.string()), true;
+    state_say("etat " + std::to_string(slot) + " sauvegarde (" + std::to_string(w.bytes.size() >> 20) + " Mo)");
+    return true;
+  };
+  int save_tries = 0; // a save asked and not taken yet: tried again at each frame, up to 5 s of them
+  const auto load_state = [&](int slot) {
+    if (!kernel.save_states()) return state_say("chargement d'etat impossible ici");
+    std::ifstream in(state_file(slot), std::ios::binary);
+    if (!in) return state_say("etat " + std::to_string(slot) + " vide");
+    const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    host::Reader r(bytes.data(), bytes.size());
+    char magic[8];
+    r.raw(magic, 8);
+    const auto version = r.get<uint32_t>();
+    const auto id = r.get<uint64_t>();
+    const auto entries = r.get<uint32_t>();
+    if (!r.ok || std::memcmp(magic, kStateMagic, 8) != 0 || version != kStateVersion)
+      return state_say("etat " + std::to_string(slot) + ": pas un etat de cette version de l'hote");
+    if (id != program_id || entries != module.entry_count())
+      return state_say("etat " + std::to_string(slot) + ": d'un autre jeu ou d'un autre module");
+    {
+      auto lock = kernel.lock();
+      if (!kernel.freeze(lock, false, std::chrono::milliseconds(3000))) return state_say("le jeu ne s'arrete pas");
+      gsp.drain();
+      // from here the game as it was is gone: a file that fails now stops the run (the old state is not kept)
+      pn_cpu_wrote(engine, host::Memory::kFcram, host::Memory::kFcramSize);
+      pn_cpu_wrote(engine, host::Memory::kVram, host::Memory::kVramSize);
+      bool loaded = kernel.load(r) && memory.load(r) && module.load(r) && services.load(r, kernel) && gsp.load(r) &&
+                          dsp.load(r) && csnd.load(r) && y2r.load(r) && r.section("MAIN");
+      uint64_t saved_frames = 0, saved_audio = 0;
+      if (loaded) r.get(saved_frames), r.get(saved_audio);
+      loaded = loaded && r.section_done("MAIN") && r.section("GPU ");
+      std::vector<uint8_t> gpu;
+      if (loaded) r.vec(gpu);
+      pn_cpu_flushed(engine, host::Memory::kFcram, host::Memory::kFcramSize);
+      pn_cpu_flushed(engine, host::Memory::kVram, host::Memory::kVramSize);
+      if (!loaded || !r.section_done("GPU ") || !pn_load_state(engine, gpu.data(), uint32_t(gpu.size()))) {
+        state_say("etat " + std::to_string(slot) + " illisible: " + (r.error.empty() ? "GPU" : r.error));
+        kernel.stop("a save state could not be put back");
+        return;
+      }
+      engine_interp.request_reset();
+      if (guest_deadlines) frames = saved_frames, audio_at = saved_audio; // the game's clock went back or forward
+      kernel.thaw();
+    }
+    state_say("etat " + std::to_string(slot) + " charge");
+  };
+  std::vector<std::pair<uint64_t, char>> state_tests;
+  if (const char* at = std::getenv("CTRN_SAVESTATE_AT"))
+    for (const char* p = at; *p;) {
+      char* end;
+      const uint64_t frame = std::strtoull(p, &end, 10);
+      if (end == p || !*end) break;
+      state_tests.emplace_back(frame, *end);
+      p = end + 1;
+      if (*p == ',') ++p;
+    }
   auto picture_at = std::chrono::steady_clock::now();
   bool shown = false; // the first picture, for the start time
   // CTRN_SHOT_EVERY=n: the top screen every n frames into CTRN_SHOT_DIR (default .), f<frame>.ppm
@@ -1328,6 +1439,23 @@ int main(int argc, char** argv) {
           std::fclose(f);
         }
     }
+    for (size_t i = 0; i < state_tests.size(); ++i) // once each: a load takes the frames back
+      if (state_tests[i].first == frames) {
+        const char what = state_tests[i].second;
+        state_tests.erase(state_tests.begin() + std::ptrdiff_t(i));
+        if (what == 'l') load_state(state_slot);
+        else save_tries = 1;
+        break;
+      }
+    if (save_tries && save_state(state_slot, save_tries >= 300)) save_tries = 0;
+    else if (save_tries) ++save_tries;
+    if (window) switch (host::state_key()) {
+      case 5: save_tries = 1; break;
+      case 8: load_state(state_slot); break;
+      case 6: state_slot = state_slot == 1 ? 10 : state_slot - 1, state_say("emplacement " + std::to_string(state_slot)); break;
+      case 7: state_slot = state_slot % 10 + 1, state_say("emplacement " + std::to_string(state_slot)); break;
+      default: break;
+      }
     // F1: the settings over the game, the game paused (its threads wait for the kernel's lock, the sound too)
     if (window && host::overlay_asked(input.buttons)) {
       stop_presenter();

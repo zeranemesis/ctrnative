@@ -69,6 +69,10 @@ public:
   // image added between two steps, which the console never drew (native 80). id 0x100: the memory at d[0] (d[1] bytes)
   // kept aside, 0x101: put back, for what the added images draw over and the game's own run still reads
   void run_quiet(uint32_t id, const uint32_t* d);
+  // save states (savestate.hpp): collect names its kernel objects, save and load its state
+  void collect(class Writer& w);
+  void save(class Writer& w);
+  bool load(class Reader& r);
 
 private:
   bool quiet_ = false; // run_quiet: the request's interrupts dropped

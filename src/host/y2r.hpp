@@ -24,6 +24,10 @@ public:
   int16_t coefficients[8] = {0x100, 0x166, 0xB6, 0x58, 0x1C5, -0x166F, 0x10EE, -0x1C5B}; // ITU-R BT.601
   Stream y, u, v, yuyv, out;
   void convert(Kernel& kernel);
+  // save states (savestate.hpp): collect names its kernel objects, save and load its state
+  void collect(class Writer& w);
+  void save(class Writer& w);
+  bool load(class Reader& r);
 
 private:
   std::shared_ptr<Event> done_;

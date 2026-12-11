@@ -1,6 +1,10 @@
 #include "module.hpp"
+#include "savestate.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <cstring>
+#include <vector>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -223,6 +227,82 @@ bool Module::place(const std::string& name, uint32_t base) {
     return true;
   }
   return false;
+}
+
+// ---- save states ----
+
+void Module::save(Writer& w) const {
+  const auto at = w.begin("MODU");
+  w.put(uint32_t(placed_.size()));
+  for (const Placed& p : placed_) w.str(p.module->name), w.put(p.base);
+  // the module's own variables (the hand-written code's tables): put back only in this same run, where the pointers
+  // among them still point where they did
+  // shortcut: another run starts them as the module starts; upgrade if an override's state must cross runs
+  w.put(run_token());
+  const auto data = writable();
+  w.put(uint32_t(data.size()));
+  for (auto& [begin, size] : data) w.put(uint64_t(begin)), w.put(uint64_t(size)), w.raw(reinterpret_cast<const void*>(begin), size);
+  w.end(at);
+}
+
+bool Module::load(Reader& r) {
+  if (!r.section("MODU")) return false;
+  for (uint32_t i = 0; i < module_count_; ++i) place(modules_[i].name, 0); // none placed, then the saved ones
+  for (uint32_t n = r.get<uint32_t>(); n-- && r.ok;) {
+    const std::string name = r.str();
+    const uint32_t base = r.get<uint32_t>();
+    if (r.ok && !place(name, base)) r.fail("a CRO module this game's module has no code for: " + name);
+  }
+  const bool same_run = r.get<uint64_t>() == run_token();
+  const auto data = writable();
+  const uint32_t n = r.get<uint32_t>();
+  if (r.ok && same_run && n != data.size()) r.fail("the module's variables");
+  for (uint32_t i = 0; i < n && r.ok; ++i) {
+    const auto begin = r.get<uint64_t>(), size = r.get<uint64_t>();
+    std::vector<uint8_t> bytes(static_cast<size_t>(size));
+    r.raw(bytes.data(), bytes.size());
+    if (same_run && r.ok && begin == data[i].first && size == data[i].second) std::memcpy(reinterpret_cast<void*>(begin), bytes.data(), bytes.size());
+  }
+  return r.section_done("MODU");
+}
+
+uint64_t Module::run_token() const {
+  static const uint64_t token = uint64_t(std::chrono::steady_clock::now().time_since_epoch().count()) ^ reinterpret_cast<uintptr_t>(library_);
+  return token;
+}
+
+// the hand-written code's variables (ovtext.h): ovdata and ovbss
+std::vector<std::pair<uintptr_t, size_t>> Module::writable() const {
+  std::vector<std::pair<uintptr_t, size_t>> out;
+#if defined(_WIN32)
+  if (!library_) return out;
+  const auto base = reinterpret_cast<uintptr_t>(library_);
+  const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
+  const IMAGE_SECTION_HEADER* section = IMAGE_FIRST_SECTION(nt);
+  for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++section)
+    if (std::strncmp(reinterpret_cast<const char*>(section->Name), "ovdata", 8) == 0 ||
+        std::strncmp(reinterpret_cast<const char*>(section->Name), "ovbss", 8) == 0)
+      out.emplace_back(base + section->VirtualAddress, section->Misc.VirtualSize);
+#endif
+  return out;
+}
+
+std::pair<uintptr_t, uintptr_t> Module::hand_code() const {
+#if defined(_WIN32)
+  // shortcut: the game's module only, not those added later (add, a plugin's): their hand-written code is not looked
+  // for on the stacks; upgrade when a plugin's module has overrides
+  if (!library_) return {0, 0};
+  const auto base = reinterpret_cast<uintptr_t>(library_);
+  const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+  const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+  const IMAGE_SECTION_HEADER* section = IMAGE_FIRST_SECTION(nt);
+  for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++section)
+    if (std::strncmp(reinterpret_cast<const char*>(section->Name), "ovtext", 8) == 0)
+      return {base + section->VirtualAddress, base + section->VirtualAddress + section->Misc.VirtualSize};
+  return {0, 0};
+#else
+  return {0, 0}; // shortcut: no stack walk off Windows (Kernel::hand_code_on_stack), so no save states there
+#endif
 }
 
 } // namespace host

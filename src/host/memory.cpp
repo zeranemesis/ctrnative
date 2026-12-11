@@ -1,4 +1,7 @@
 #include "memory.hpp"
+#include "savestate.hpp"
+
+#include <vector>
 
 #include <cstdio>
 #include <cstdlib>
@@ -234,6 +237,78 @@ bool Memory::write_any(uint32_t address, const void* from, uint32_t size) {
     else all = false;
   }
   return all;
+}
+
+// ---- save states ----
+
+void Memory::save(Writer& w) const {
+  const auto at = w.begin("MEMO");
+  // the section page by page: which hold anything, then those (most of FCRAM is zeros)
+  const uint32_t pages = kSectionSize / 0x1000;
+  std::vector<uint8_t> used(pages);
+  static const uint8_t zero[0x1000] = {};
+  for (uint32_t i = 0; i < pages; ++i) used[i] = std::memcmp(section_ + uint64_t(i) * 0x1000, zero, 0x1000) != 0;
+  w.put(kSectionSize), w.vec(used);
+  for (uint32_t i = 0; i < pages; ++i)
+    if (used[i]) w.raw(section_ + uint64_t(i) * 0x1000, 0x1000);
+  // the mappings, in runs contiguous in both address spaces and of one permission
+  struct Run {
+    uint32_t virtual_page, physical, pages;
+    uint8_t writable;
+  };
+  std::vector<Run> runs;
+  for (uint32_t page = 0; page < kPages; ++page) {
+    if (!reads_[page]) continue;
+    const uint8_t writable = writes_[page] != nullptr;
+    if (!runs.empty()) {
+      Run& last = runs.back();
+      if (last.virtual_page + last.pages == page && last.writable == writable &&
+          last.physical + last.pages * 0x1000 == physical_[page]) {
+        ++last.pages;
+        continue;
+      }
+    }
+    runs.push_back({page, physical_[page], 1, writable});
+  }
+  w.vec(runs), w.put(maps_), w.put(uint8_t(force_writable_));
+  w.end(at);
+}
+
+bool Memory::load(Reader& r) {
+  if (!r.section("MEMO")) return false;
+  if (r.get<uint32_t>() != kSectionSize) return r.fail("memory of another size"), false;
+  std::vector<uint8_t> used;
+  r.vec(used);
+  if (!r.ok || used.size() != kSectionSize / 0x1000) return r.fail("memory pages"), false;
+  for (uint32_t i = 0; i < used.size() && r.ok; ++i) {
+    uint8_t* page = section_ + uint64_t(i) * 0x1000;
+    if (used[i]) r.raw(page, 0x1000);
+    else std::memset(page, 0, 0x1000);
+  }
+  struct Run {
+    uint32_t virtual_page, physical, pages;
+    uint8_t writable;
+  };
+  std::vector<Run> runs;
+  r.vec(runs);
+  uint32_t maps = r.get<uint32_t>();
+  const bool force = r.get<uint8_t>() != 0;
+  if (!r.section_done("MEMO")) return false;
+  // every mapping of now gone, the saved ones made
+  for (uint32_t page = 0; page < kPages;) {
+    if (!reads_[page]) {
+      ++page;
+      continue;
+    }
+    uint32_t end = page;
+    while (end < kPages && reads_[end]) ++end;
+    unmap(page << 12, (end - page) << 12);
+    page = end;
+  }
+  force_writable_ = false;
+  for (const Run& run : runs) map(run.virtual_page << 12, run.physical, run.pages << 12, run.writable != 0);
+  force_writable_ = force, maps_ = maps;
+  return true;
 }
 
 } // namespace host

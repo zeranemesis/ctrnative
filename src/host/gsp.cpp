@@ -1,4 +1,5 @@
 #include "gsp.hpp"
+#include "savestate.hpp"
 #include "profiler.hpp"
 #include "trace.hpp"
 
@@ -685,6 +686,31 @@ bool Gsp::handle(Thread& thread, uint32_t* c) {
   }
   default: return false;
   }
+}
+
+// ---- save states ----
+// with the kernel's lock and the worker drained (drain): its queue empty, every interrupt out
+
+void Gsp::collect(Writer& w) { w.id(block_), w.id(event_); }
+
+void Gsp::save(Writer& w) {
+  const auto at = w.begin("GSP ");
+  w.put(w.id_of(block_.get())), w.put(w.id_of(event_.get())), w.put(block_handle_);
+  w.put(uint8_t(held_)), w.put(uint8_t(force_black_)), w.put(uint8_t(dirty_since_transfer_)), w.put(made_top_);
+  w.put(made_bottom_.load()), w.put(made_top_any_.load()), w.put(made_top_right_.load());
+  w.vec(top_left_), w.vec(top_right_), w.raw(&waiting_, sizeof waiting_), w.put(has_waiting_);
+  w.end(at);
+}
+
+bool Gsp::load(Reader& r) {
+  if (!r.section("GSP ")) return false;
+  block_ = r.object_as<SharedMemory>(r.get<uint32_t>()), event_ = r.object(r.get<uint32_t>());
+  r.get(block_handle_);
+  held_ = r.get<uint8_t>(), force_black_ = r.get<uint8_t>(), dirty_since_transfer_ = r.get<uint8_t>();
+  r.get(made_top_);
+  made_bottom_ = r.get<uint32_t>(), made_top_any_ = r.get<uint32_t>(), made_top_right_ = r.get<uint32_t>();
+  r.vec(top_left_), r.vec(top_right_), r.raw(&waiting_, sizeof waiting_), r.get(has_waiting_);
+  return r.section_done("GSP ");
 }
 
 } // namespace host

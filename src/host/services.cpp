@@ -1,4 +1,5 @@
 #include "services.hpp"
+#include "savestate.hpp"
 #include "pc_camera.hpp"
 #include "pc_mic.hpp"
 
@@ -3255,6 +3256,151 @@ bool Services::nfc(Kernel& kernel, Thread& thread, uint32_t* c) {
   }
   default: return false;
   }
+}
+
+// ---- save states ----
+
+namespace {
+void put_path(Writer& w, const std::filesystem::path& p) {
+  const auto u = p.u8string();
+  w.str(std::string(u.begin(), u.end()));
+}
+std::filesystem::path get_path(Reader& r) {
+  const std::string s = r.str();
+  return std::filesystem::path(std::u8string(s.begin(), s.end()));
+}
+} // namespace
+
+void Services::collect(Writer& w) {
+  w.id(shared_font_), w.id(hid_shared_), w.id(apt_parameter_event_), w.id(capture_block_), w.id(plg_arbiter_);
+  w.id(mic_.block), w.id(mic_.event);
+  for (auto& port : camera_ports_) w.id(port.vsync), w.id(port.error), w.id(port.complete);
+  for (auto& e : hid_events_) w.id(e);
+  for (auto& e : ir_events_) w.id(e);
+  for (auto& e : nfc_events_) w.id(e);
+  for (auto& e : cecd_events_) w.id(e);
+}
+
+// shortcut: the amiibo on the reader, the camera's and microphone's PC devices and what the keyboard window shows are
+// the player's now, not the save state's; the sessions of the services are the kernel's objects (their names)
+void Services::save(Writer& w) {
+  const auto at = w.begin("SERV");
+  w.put(w.id_of(shared_font_.get())), w.put(w.id_of(hid_shared_.get())), w.put(w.id_of(apt_parameter_event_.get()));
+  w.put(w.id_of(capture_block_.get())), w.put(w.id_of(plg_arbiter_.get()));
+  w.put(w.id_of(mic_.block.get())), w.put(w.id_of(mic_.event.get()));
+  for (auto& port : camera_ports_) {
+    w.put(w.id_of(port.vsync.get())), w.put(w.id_of(port.error.get())), w.put(w.id_of(port.complete.get()));
+    w.put(port.address), w.put(port.size), w.put(port.transfer_bytes), w.put(uint8_t(port.active)), w.put(uint8_t(port.trimming));
+    w.raw(port.trim, sizeof port.trim);
+  }
+  for (auto& e : hid_events_) w.put(w.id_of(e.get()));
+  for (auto& e : ir_events_) w.put(w.id_of(e.get()));
+  for (auto& e : nfc_events_) w.put(w.id_of(e.get()));
+  for (auto& e : cecd_events_) w.put(w.id_of(e.get()));
+  w.raw(cameras_, sizeof cameras_), w.put(cameras_active_);
+  w.put(cecd_state_), w.put(fs_priority_), w.put(accelerometer_users_), w.put(gyroscope_users_);
+  w.put(hid_physical_), w.put(hid_previous_), w.put(hid_index_), w.put(hid_reset_tick_);
+  w.put(accel_index_), w.put(gyro_index_), w.put(accel_reset_tick_), w.put(gyro_reset_tick_), w.put(accel_next_), w.put(gyro_next_);
+  w.put(plg_), w.put(plg_words_), w.put(uint8_t(next_game_unpatched_)), w.put(jump_), w.put(uint8_t(jumped_));
+  w.put(plg_arbiter_handle_), w.put(nfc_state_), w.put(nfc_mode_), w.put(nfc_comm_), w.put(uint8_t(nfc_open_));
+  w.put(uint32_t(cro_copies_.size()));
+  for (auto& [k, v] : cro_copies_) w.put(k), w.put(v);
+  w.put(uint8_t(cro_ != nullptr));
+  if (cro_) cro_->save(w);
+  w.put(uint32_t(archives_.size()));
+  for (auto& [k, v] : archives_) w.put(k), put_path(w, v);
+  w.put(uint32_t(files_.size()));
+  for (auto& [k, v] : files_) w.put(k), put_path(w, v.path), w.put(v.base), w.put(v.size), w.put(uint8_t(v.slice));
+  w.put(uint32_t(memory_files_.size()));
+  for (auto& [k, v] : memory_files_) w.put(k), w.vec(v);
+  w.put(uint32_t(directories_.size()));
+  for (auto& [k, v] : directories_) {
+    w.put(k), w.put(uint64_t(v.next)), w.put(uint32_t(v.entries.size()));
+    for (auto& e : v.entries) put_path(w, e.path());
+  }
+  w.put(next_archive_), w.put(next_file_);
+  put_path(w, cecd_file_), w.put(cecd_title_), w.put(cecd_type_), w.put(cecd_flags_);
+  w.put(notification_), w.put(apt_lock_), w.put(uint8_t(has_parameter_));
+  w.put(parameter_.sender), w.put(parameter_.signal), w.vec(parameter_.buffer), w.put(parameter_.handle);
+  w.vec(capture_info_);
+  w.put(uint8_t(keyboard_.waiting)), w.vec(keyboard_.config), w.put(keyboard_.memory);
+  w.put(uint8_t(mic_.sampling)), w.put(uint8_t(mic_.loop)), w.put(uint8_t(mic_.power)), w.put(uint8_t(mic_.clamp));
+  w.put(mic_.encoding), w.put(mic_.rate), w.put(mic_.offset), w.put(mic_.size), w.put(mic_.at), w.put(mic_.gain), w.put(mic_.owed);
+  w.put(library_applet_), w.put(debug_title_), w.put(debug_media_);
+  w.end(at);
+}
+
+bool Services::load(Reader& r, Kernel& kernel) {
+  if (!r.section("SERV")) return false;
+  auto ev = [&](std::shared_ptr<Event>& e) { e = r.object_as<Event>(r.get<uint32_t>()); };
+  auto sm = [&](std::shared_ptr<SharedMemory>& e) { e = r.object_as<SharedMemory>(r.get<uint32_t>()); };
+  sm(shared_font_), sm(hid_shared_), ev(apt_parameter_event_), sm(capture_block_);
+  plg_arbiter_ = r.object_as<Arbiter>(r.get<uint32_t>());
+  sm(mic_.block), ev(mic_.event);
+  for (auto& port : camera_ports_) {
+    ev(port.vsync), ev(port.error), ev(port.complete);
+    r.get(port.address), r.get(port.size), r.get(port.transfer_bytes);
+    port.active = r.get<uint8_t>(), port.trimming = r.get<uint8_t>();
+    r.raw(port.trim, sizeof port.trim);
+  }
+  for (auto& e : hid_events_) ev(e);
+  for (auto& e : ir_events_) ev(e);
+  for (auto& e : nfc_events_) ev(e);
+  for (auto& e : cecd_events_) ev(e);
+  r.raw(cameras_, sizeof cameras_), r.get(cameras_active_);
+  r.get(cecd_state_), r.get(fs_priority_), r.get(accelerometer_users_), r.get(gyroscope_users_);
+  r.get(hid_physical_), r.get(hid_previous_), r.get(hid_index_), r.get(hid_reset_tick_);
+  r.get(accel_index_), r.get(gyro_index_), r.get(accel_reset_tick_), r.get(gyro_reset_tick_), r.get(accel_next_), r.get(gyro_next_);
+  r.get(plg_), r.get(plg_words_);
+  next_game_unpatched_ = r.get<uint8_t>();
+  r.get(jump_);
+  jumped_ = r.get<uint8_t>();
+  r.get(plg_arbiter_handle_), r.get(nfc_state_), r.get(nfc_mode_), r.get(nfc_comm_);
+  nfc_open_ = r.get<uint8_t>();
+  cro_copies_.clear();
+  for (uint32_t n = r.get<uint32_t>(); n-- && r.ok;) {
+    const auto k = r.get<uint32_t>();
+    cro_copies_[k] = r.get<CroCopy>();
+  }
+  if (r.get<uint8_t>()) {
+    if (!cro_) cro_ = std::make_unique<Cro>(kernel.memory());
+    cro_->load(r);
+  } else {
+    cro_.reset();
+  }
+  archives_.clear();
+  for (uint32_t n = r.get<uint32_t>(); n-- && r.ok;) {
+    const auto k = r.get<uint64_t>();
+    archives_[k] = get_path(r);
+  }
+  files_.clear();
+  for (uint32_t n = r.get<uint32_t>(); n-- && r.ok;) {
+    const auto k = r.get<uint32_t>();
+    HostFile f;
+    f.path = get_path(r), r.get(f.base), r.get(f.size), f.slice = r.get<uint8_t>();
+    files_[k] = f;
+  }
+  memory_files_.clear();
+  for (uint32_t n = r.get<uint32_t>(); n-- && r.ok;) r.vec(memory_files_[r.get<uint32_t>()]);
+  directories_.clear();
+  for (uint32_t n = r.get<uint32_t>(); n-- && r.ok;) {
+    auto& d = directories_[r.get<uint32_t>()];
+    d.next = size_t(r.get<uint64_t>());
+    for (uint32_t m = r.get<uint32_t>(); m-- && r.ok;) d.entries.emplace_back(get_path(r));
+  }
+  r.get(next_archive_), r.get(next_file_);
+  cecd_file_ = get_path(r);
+  r.get(cecd_title_), r.get(cecd_type_), r.get(cecd_flags_);
+  r.get(notification_), r.get(apt_lock_);
+  has_parameter_ = r.get<uint8_t>();
+  r.get(parameter_.sender), r.get(parameter_.signal), r.vec(parameter_.buffer), r.get(parameter_.handle);
+  r.vec(capture_info_);
+  keyboard_.waiting = r.get<uint8_t>();
+  r.vec(keyboard_.config), r.get(keyboard_.memory);
+  mic_.sampling = r.get<uint8_t>(), mic_.loop = r.get<uint8_t>(), mic_.power = r.get<uint8_t>(), mic_.clamp = r.get<uint8_t>();
+  r.get(mic_.encoding), r.get(mic_.rate), r.get(mic_.offset), r.get(mic_.size), r.get(mic_.at), r.get(mic_.gain), r.get(mic_.owed);
+  r.get(library_applet_), r.get(debug_title_), r.get(debug_media_);
+  return r.section_done("SERV");
 }
 
 } // namespace host

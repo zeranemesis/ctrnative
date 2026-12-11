@@ -38,6 +38,8 @@ public:
   // the last module loaded
   const Module& last() const { return modules_.back(); }
   const std::vector<std::string>& unresolved() const { return unresolved_; }
+  void save(class Writer& w) const;
+  void load(class Reader& r);
 
 private:
   struct Segment {
