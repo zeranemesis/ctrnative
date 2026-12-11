@@ -1247,7 +1247,7 @@ def main():
                     *mod_args]
         subprocess.run(generate, check=True)
         # code the translation stopped in the middle of: its next instruction a function of its own, translated again
-        known = {int(word, 16) for word in hints.read_text().split()}
+        known = {int(word, 16) for word in hints.read_text().split() if "+" not in word}
         if cuts := [a for a in cut_hints(game / "recomp") if a not in known]:
             print(f"[ctrn] {len(cuts)} places the translation left in the middle of code: hints, translating again",
                   flush=True)
@@ -1325,7 +1325,7 @@ def main():
               flush=True)
     hints.touch()  # 3dsrecomp refuses a missing --hints file, and a game may have none
     # what the code's own patterns say 3dsrecomp cannot find; a cache made before a pattern was known gets it too
-    known = {int(word, 16) for word in hints.read_text().split()} if hints.is_file() else set()
+    known = {int(word, 16) for word in hints.read_text().split() if "+" not in word} if hints.is_file() else set()
     constructors, tables = constructor_hints(code, text_start), jump_table_hints(code, text_start)
     # what earlier runs of the same code learned (tools/known_hints/<id>-<code>.txt, from the PC's caches): a
     # first preparation (an Android device's) gets them at once, not one stop and one rebuild each
@@ -1532,6 +1532,7 @@ def main():
         run = subprocess.Popen([str(args.host), str(module), *game_args], env=env, stdout=subprocess.PIPE,
                                text=True, errors="replace")
         missing = None
+        loaded = {}  # the game's CRO modules this run, by name: where the host placed them
         saved = None
         saved_code = None
         jump = None
@@ -1546,6 +1547,8 @@ def main():
                 missing = int(m.group(1), 16)
             if m := re.search(r"stopped after \d+ frames: module (\S+) saved for translation", line):
                 saved = m.group(1)
+            if m := re.search(r"ldr:ro: module (\S+) loaded at ([0-9a-f]{8})", line):
+                loaded[m.group(1)] = int(m.group(2), 16)
             if m := re.search(r"stopped after \d+ frames: code (\S+) saved for translation", line):
                 saved_code = m.group(1)
         code_returned = run.wait()
@@ -1582,12 +1585,26 @@ def main():
             env["CTRN_MODULES_REBUILT"] = ";".join(filter(None, [env.get("CTRN_MODULES_REBUILT"), saved]))
             build()
             continue
+        # in a CRO module of the RomFS, translated with the game: a hint <module>+<offset> (3dsrecomp, apply_module_hints)
+        # shortcut: the module placed nearest below it taken as its owner (modules have no size here); upgrade if two
+        # modules ever leave a gap a missing address falls in
+        if missing is not None and not text_start <= missing < text_start + text_pages * 0x1000 and \
+                (owners := [(base, name) for name, base in loaded.items() if base <= missing < base + 0x1000000]):
+            base, name = max(owners)
+            hint = f"{name}+{missing - base:08X}"
+            if hint in hints.read_text().split():
+                sys.exit(f"[ctrn] {hint} is a hint already and still not translated: 3dsrecomp needs a fix")
+            print(f"[ctrn] {missing:08X} was not translated: {hint} added to the hints, rebuilding", flush=True)
+            with hints.open("a") as f:
+                f.write(hint + "\n")
+            build()
+            continue
         if missing is None or not text_start <= missing < text_start + text_pages * 0x1000:
             if missing is not None:
                 print(f"[ctrn] {missing:08X} is outside the game's code (a loaded module, data): no hint for it",
                       flush=True)
             sys.exit(code_returned)
-        if missing in [int(word, 16) for word in hints.read_text().split()]:
+        if missing in [int(word, 16) for word in hints.read_text().split() if "+" not in word]:
             sys.exit(f"[ctrn] {missing:08X} is a hint already and still not translated: 3dsrecomp needs a fix")
         print(f"[ctrn] {missing:08X} was not translated: added to the hints, rebuilding", flush=True)
         with hints.open("a") as f:

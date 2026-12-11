@@ -1663,6 +1663,8 @@ int main(int argc, char** argv) {
           }
         };
         if (!services.plugin_loaded() && !translated.empty()) save({});
+        // no plugin: writes into the code are the game's own (Animal Crossing Welcome amiibo stores pointers in its
+        // .text), not hooks to translate; looked at, they made it translate with them and without them by turns
         static std::vector<std::pair<uint32_t, uint32_t>> before;
         std::vector<std::pair<uint32_t, uint32_t>> now;
         bool fresh = false;
@@ -1680,7 +1682,7 @@ int main(int argc, char** argv) {
             fresh |= known == translated.end() || known->second != is;
           }
         }
-        if (fresh && now == before) {
+        if (fresh && now == before && services.plugin_loaded()) {
           std::map<uint32_t, uint32_t> writes = translated;
           for (const auto& [address, word] : now) writes[address] = word;
           save(writes);
