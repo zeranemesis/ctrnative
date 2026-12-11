@@ -356,11 +356,21 @@ RECOMP_OVERRIDE(0x0063D78C) {
  *    through the host): left alone, and so is one that did the step before.
  * Layout of a block: [param = the first word][header 0x2C1..0x2C8][the other words], w z y x for each vec4, after a
  * 0x2C0 command naming the register and the word type. */
-enum { KPR_L_SMALL = 32, KPR_L_BIG = 384, KPR_L_NS = 16384, KPR_L_NB = 256, KPR_L_CNT = 4096 };
+enum { KPR_L_SMALL = 32, KPR_L_BIG = 384, KPR_L_NS = 65536, KPR_L_NB = 1024, KPR_L_CNT = 4096, KPR_L_WAYS = 8 };
 typedef struct { uint64_t key; uint32_t tick, nv; uint8_t varied, pvaried; float prev[KPR_L_SMALL], cur[KPR_L_SMALL]; } kpr_lent_s;
 typedef struct { uint64_t key; uint32_t tick, nv; uint8_t varied, pvaried; float prev[KPR_L_BIG], cur[KPR_L_BIG]; } kpr_lent_b;
 static kpr_lent_s g_kpr_ls[KPR_L_NS];
 static kpr_lent_b g_kpr_lb[KPR_L_NB];
+/* a block's entry: one of KPR_L_WAYS places after its slot, its own or else the one unused the longest (a level's chained
+ * lists hold far more blocks than one place each can keep: level 3-6's water was thrown out before its next step) */
+#define KPR_L_FIND(T, N, KEY) do { \
+        const uint32_t h_ = (uint32_t)((KEY) >> 24) % (N); e = &T[h_]; \
+        for (uint32_t p_ = 0; p_ < KPR_L_WAYS; ++p_) { \
+            const uint32_t s_ = (h_ + p_) % (N); \
+            if (T[s_].key == (KEY)) { e = &T[s_]; break; } \
+            if (g_kpr_tick - T[s_].tick > g_kpr_tick - e->tick) e = &T[s_]; \
+        } \
+    } while (0)
 static struct { uint64_t base; uint32_t count, image; } g_kpr_lcnt[KPR_L_CNT];
 static uint32_t g_kpr_limage;
 /* the words the pass changes in the lists a list runs (kept from step to step: the game does not write them again), with
@@ -383,6 +393,40 @@ static void kpr_undo(Context *ctx) {
 /* a combiner stage's constant colour (Planet Robobot's stage marker pulsing on the area map), the same way */
 enum { KPR_L_NC = 4096 };
 static struct { uint64_t key; uint32_t tick, prev, cur; uint8_t varied, pvaried; } g_kpr_lc[KPR_L_NC];
+/* one register's word paired with the step before's: its entry when the image is placed and it moved over the step
+ * (and not within either step), else 0 */
+static const typeof(g_kpr_lc[0]) *kpr_lc(uint32_t salt, uint32_t reg, const uint32_t tex[3], uint32_t now, int place) {
+    uint64_t base = (((uint64_t)salt << 20) ^ (0x10000u | reg)) * 0x9E3779B97F4A7C15ull;
+    for (uint32_t u = 0; u < 3u; ++u) base = (base ^ (tex[u] & 0x0FFFFFFFu)) * 0x9E3779B97F4A7C15ull;
+    typeof(g_kpr_lcnt[0]) *c = &g_kpr_lcnt[(base >> 20) % KPR_L_CNT];
+    if (c->image != g_kpr_limage || c->base != base) c->image = g_kpr_limage, c->base = base, c->count = 0;
+    const uint64_t key = base ^ ((uint64_t)(c->count++) * 0xC2B2AE3D27D4EB4Full);
+    typeof(g_kpr_lc[0]) *e = &g_kpr_lc[(key >> 24) % KPR_L_NC];
+    if (e->key != key) e->key = key, e->tick = g_kpr_tick - 1u, e->cur = now, e->varied = e->pvaried = 0u;
+    if (e->tick != g_kpr_tick) {
+        const int follows = e->tick + 1u == g_kpr_tick;
+        e->prev = follows ? e->cur : now, e->cur = now;
+        e->pvaried = follows ? e->varied : 0u, e->varied = 0u, e->tick = g_kpr_tick;
+    } else if (e->cur != now) {
+        e->varied = 1u;
+        if (!place) e->cur = now;
+    }
+    return place && !e->varied && !e->pvaried && e->prev != e->cur ? e : 0;
+}
+/* half floats (the noise phase): normal numbers only, the rest as zero; rounded to the nearest */
+static float kpr_h2f(uint32_t h) {
+    const uint32_t ex = h >> 10 & 0x1Fu;
+    if (!ex || ex == 0x1Fu) return 0.0f;
+    const uint32_t b = (h & 0x8000u) << 16 | (ex + 112u) << 23 | (h & 0x3FFu) << 13;
+    float f; memcpy(&f, &b, 4); return f;
+}
+static uint16_t kpr_f2h(float f) {
+    uint32_t b; memcpy(&b, &f, 4);
+    const int ex = (int)(b >> 23 & 0xFFu) - 112;
+    if (ex <= 0 || ex >= 0x1F) return (uint16_t)(b >> 16 & 0x8000u);
+    const uint32_t h = (b >> 16 & 0x8000u) | (uint32_t)ex << 10 | (b >> 13 & 0x3FFu);
+    return (uint16_t)(h + ((b >> 12 & 1u) && ((b & 0xFFFu) || (h & 1u)) ? 1u : 0u)); /* to the nearest, ties to even */
+}
 
 
 /* a 3x4 matrix (rows of x y z w, w the translation) between two: the translation and the scales each on a line, the
@@ -459,23 +503,8 @@ static void kpr_listpass(Context *ctx, uint32_t a, uint32_t b, uint32_t alpha_bi
             }
         } else if ((reg == 0xC3u || reg == 0xCBu || reg == 0xD3u || reg == 0xDBu || reg == 0xF3u || reg == 0xFBu) && extra == 0u && mask == 0xFu) {
             /* paired as the blocks are; each channel that moves by less than 0.4 by the image's place, the rest left */
-            uint64_t base = (((uint64_t)salt << 20) ^ (0x10000u | reg)) * 0x9E3779B97F4A7C15ull;
-            for (uint32_t u = 0; u < 3u; ++u) base = (base ^ (tex[u] & 0x0FFFFFFFu)) * 0x9E3779B97F4A7C15ull;
-            typeof(g_kpr_lcnt[0]) *c = &g_kpr_lcnt[(base >> 20) % KPR_L_CNT];
-            if (c->image != g_kpr_limage || c->base != base) c->image = g_kpr_limage, c->base = base, c->count = 0;
-            const uint64_t key = base ^ ((uint64_t)(c->count++) * 0xC2B2AE3D27D4EB4Full);
-            typeof(g_kpr_lc[0]) *e = &g_kpr_lc[(key >> 24) % KPR_L_NC];
-            const uint32_t now = w[i];
-            if (e->key != key) e->key = key, e->tick = g_kpr_tick - 1u, e->cur = now, e->varied = e->pvaried = 0u;
-            if (e->tick != g_kpr_tick) {
-                const int follows = e->tick + 1u == g_kpr_tick;
-                e->prev = follows ? e->cur : now, e->cur = now;
-                e->pvaried = follows ? e->varied : 0u, e->varied = 0u, e->tick = g_kpr_tick;
-            } else if (e->cur != now) {
-                e->varied = 1u;
-                if (!place) e->cur = now;
-            }
-            if (place && !e->varied && !e->pvaried && e->prev != e->cur) {
+            const typeof(g_kpr_lc[0]) *e = kpr_lc(salt, reg, tex, w[i], place);
+            if (e) {
                 uint32_t v = 0;
                 for (uint32_t k = 0; k < 32u; k += 8u) {
                     const int x = (int)(e->prev >> k & 0xFFu), y = (int)(e->cur >> k & 0xFFu);
@@ -485,8 +514,24 @@ static void kpr_listpass(Context *ctx, uint32_t a, uint32_t b, uint32_t alpha_bi
                 kpr_put(w, a, i, v, salt);
             }
         }
-        if (reg >= 0x2C1u && reg <= 0x2C8u && cur_f32 && !consec) {
-            const uint32_t nw = extra + 1u, nv = nw >> 2;
+        if (reg <= 0xAAu && reg + (consec ? extra : 0u) >= 0xA9u && mask == 0xFu) {
+            /* the procedural texture's noise phase (0xA9 u, 0xAA v: a half float over the amplitude), paired the same way:
+             * placed when the amplitude stays and the phase moves a little (the circuit behind levels 6-5 and 6-8) */
+            for (uint32_t r = 0xA9u; r <= 0xAAu; ++r) {
+                if (r < reg || r > reg + (consec ? extra : 0u)) continue;
+                const uint32_t off = consec ? r - reg : extra, at = off ? i + 1u + off : i;
+                if (!consec && r != reg) continue;
+                const typeof(g_kpr_lc[0]) *e = kpr_lc(salt, r, tex, w[at], place);
+                if (!e || (e->prev & 0xFFFFu) != (e->cur & 0xFFFFu)) continue;
+                const float x = kpr_h2f(e->prev >> 16), y = kpr_h2f(e->cur >> 16);
+                if (!(x == x && y == y) || fabsf(y - x) > 0.4f * fmaxf(1.0f, fmaxf(fabsf(x), fabsf(y)))) continue;
+                kpr_put(w, a, at, (e->cur & 0xFFFFu) | (uint32_t)kpr_f2h(x + (y - x) * alpha) << 16, salt);
+            }
+        }
+        /* a block, or a vec4 or two sent in the same command as their register's number (0x2C0, then 0x2C1...: level 3-6) */
+        const int inl = reg == 0x2C0u && consec && cur_f32 && extra >= 4u && extra <= 8u;
+        if (inl || (reg >= 0x2C1u && reg <= 0x2C8u && cur_f32 && !consec)) {
+            const uint32_t nw = inl ? extra : extra + 1u, nv = nw >> 2;
             const int pal = nv >= 6u && nv <= 96u && nv % 3u == 0u;
             const int blk = nv >= 5u && nv <= 32u && !pal; /* a layout's pane: its matrices and values, then the four corners' colours */
             /* in a skinned mesh's part (an odd name) only its palette: its other blocks put the next step's image wrong */
@@ -503,18 +548,18 @@ static void kpr_listpass(Context *ctx, uint32_t a, uint32_t b, uint32_t alpha_bi
                 for (uint32_t r = 0; r < rows; ++r)
                     for (uint32_t k = 0; k < 4u; ++k) {
                         const uint32_t widx = (r0 + r) * 4u + (3u - k);
-                        at[r * 4u + k] = widx ? i + 1u + widx : i;
+                        at[r * 4u + k] = inl ? i + 2u + widx : widx ? i + 1u + widx : i;
                         memcpy(&now[r * 4u + k], &w[at[r * 4u + k]], 4);
                     }
                 float *prev, *cur;
                 uint8_t *varied, *pvaried;
                 uint32_t *tick;
                 if (nf <= KPR_L_SMALL) {
-                    kpr_lent_s *e = &g_kpr_ls[(key >> 24) % KPR_L_NS];
+                    kpr_lent_s *e; KPR_L_FIND(g_kpr_ls, KPR_L_NS, key);
                     if (e->key != key || e->nv != nv) { e->key = key, e->nv = nv, e->tick = g_kpr_tick - 1u, e->varied = e->pvaried = 0u; memcpy(e->cur, now, nf * 4u); }
                     prev = e->prev, cur = e->cur, varied = &e->varied, pvaried = &e->pvaried, tick = &e->tick;
                 } else {
-                    kpr_lent_b *e = &g_kpr_lb[(key >> 24) % KPR_L_NB];
+                    kpr_lent_b *e; KPR_L_FIND(g_kpr_lb, KPR_L_NB, key);
                     if (e->key != key || e->nv != nv) { e->key = key, e->nv = nv, e->tick = g_kpr_tick - 1u, e->varied = e->pvaried = 0u; memcpy(e->cur, now, nf * 4u); }
                     prev = e->prev, cur = e->cur, varied = &e->varied, pvaried = &e->pvaried, tick = &e->tick;
                 }
