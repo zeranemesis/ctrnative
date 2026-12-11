@@ -1132,6 +1132,7 @@ int main(int argc, char** argv) {
   const auto state_say = [&](const std::string& text) {
     std::fprintf(stderr, "[savestate] %s\n", text.c_str());
     if (window) pn_window_title(window, (title + " - " + text).c_str());
+    host::state_notice(text);
   };
   // false: no safe moment yet (a thread inside hand-written code), to try again at the next frame
   const auto save_state = [&](int slot, bool last_try) {
@@ -1449,13 +1450,16 @@ int main(int argc, char** argv) {
       }
     if (save_tries && save_state(state_slot, save_tries >= 300)) save_tries = 0;
     else if (save_tries) ++save_tries;
-    if (window) switch (host::state_key()) {
+    if (int key = window ? host::state_key() : 0) {
+      if (key / 100) state_slot = key / 100; // Android's menu: the slot chosen there with what it asks
+      switch (key % 100) {
       case 5: save_tries = 1; break;
       case 8: load_state(state_slot); break;
       case 6: state_slot = state_slot == 1 ? 10 : state_slot - 1, state_say("emplacement " + std::to_string(state_slot)); break;
       case 7: state_slot = state_slot % 10 + 1, state_say("emplacement " + std::to_string(state_slot)); break;
       default: break;
       }
+    }
     // F1: the settings over the game, the game paused (its threads wait for the kernel's lock, the sound too)
     if (window && host::overlay_asked(input.buttons)) {
       stop_presenter();

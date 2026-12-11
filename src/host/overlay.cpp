@@ -265,6 +265,7 @@ int state_key() {
   g_state_key = 0;
   return key;
 }
+void state_notice(const std::string&) {}
 
 bool overlay_run(Look& look, const std::function<void(const Look&)>& apply, const std::function<bool(unsigned&)>& frame) {
   HWND game = game_window();
@@ -490,7 +491,9 @@ namespace {
 
 // after the look's rows, as on Windows: the amiibo on the console's reader, the gamepad's buttons, then the way back
 // to the list of games
-constexpr int kAmiibo = kCount, kPad = kCount + 1, kLeave = kCount + 2;
+// and the save states: save in the slot, load it (both rows show the same slot)
+constexpr int kAmiibo = kCount, kPad = kCount + 1, kSave = kCount + 2, kLoad = kCount + 3, kLeave = kCount + 4;
+int g_slot = 1, g_request = 0; // the slot of the rows; 5 save, 8 load asked by the menu, for state_key
 // the console's controls, in pn_window_pad_learn's order
 const wchar_t* const kPadNames[14] = {L"A", L"B", L"X", L"Y", L"L", L"R", L"ZL", L"ZR", L"START", L"SELECT",
                                       L"↑", L"↓", L"←", L"→"};
@@ -561,6 +564,11 @@ void paint(const Look& look, int selected, int learning, std::vector<uint8_t>& o
         say(tr(L"Retour au choix des jeux"), 10, on, 0xE6EAEE, 8, y + 9, false);
         break;
       }
+      if (i == kSave || i == kLoad) {
+        say(tr(i == kSave ? L"Sauvegarder l'état" : L"Charger l'état"), 10, on, 0xE6EAEE, 8, y + 9, false);
+        say(std::wstring(on ? L"‹  " : L"") + tr(L"Emplacement") + L" " + std::to_wstring(g_slot) + (on ? L"  ›" : L""), 10, on, on ? 0xFFFFFF : 0xAAB4BE, 240, y + 9, true);
+        continue;
+      }
       const int v = i == kAmiibo ? !look.amiibo.empty() : i == kPad ? pn_window_pad_mapping(overlay_window, 0) : get(look, i);
       const std::wstring value = i == kPad ? (v ? tr(L"Personnalisée") : tr(L"Par position"))
                                  : i != kAmiibo ? tr(kRows[i].values[v])
@@ -573,6 +581,8 @@ void paint(const Look& look, int selected, int learning, std::vector<uint8_t>& o
         selected < kCount ? tr(kRows[selected].about)
         : selected == kAmiibo ? tr(L"Pose un amiibo sur le lecteur de la console : ← → parcourent les fichiers .bin du dossier « amiibo » de l'application.")
         : selected == kPad ? tr(L"Quel bouton de la manette fait chaque bouton de la console, pour tous les jeux. A ou → : les choisir un par un ; ← : revenir aux boutons par position (A à droite, B en bas).")
+        : selected == kSave ? tr(L"A : garde la partie telle qu'elle est dans cet emplacement, puis reprend. ← → : changer d'emplacement (10).")
+        : selected == kLoad ? tr(L"A : remet la partie gardée dans cet emplacement. Ce qui n'est pas sauvegardé depuis est perdu.")
         : tr(L"Arrête le jeu et revient à la liste des jeux. La partie non sauvegardée est perdue.");
     env->CallVoidMethod(paint, set_size, jfloat(9));
     env->CallVoidMethod(paint, set_bold, jboolean(false));
@@ -612,7 +622,13 @@ bool overlay_asked(unsigned buttons) {
   return asked;
 }
 
-int state_key() { return 0; } // shortcut: no save states on Android yet (no stack walk there, Kernel::hand_code_on_stack)
+int state_key() {
+  const int key = g_request ? g_slot * 100 + g_request : 0;
+  g_request = 0;
+  return key;
+}
+
+void state_notice(const std::string& text) { SDL_ShowAndroidToast(text.c_str(), 0, -1, 0, 0); }
 
 bool overlay_run(Look& look, const std::function<void(const Look&)>& apply, const std::function<bool(unsigned&)>& frame) {
   if (!overlay_show) return true;
@@ -658,6 +674,10 @@ bool overlay_run(Look& look, const std::function<void(const Look&)>& apply, cons
     if (now & (1u << 6)) selected = (selected + kLeave) % (kLeave + 1);
     if (now & (1u << 7)) selected = (selected + 1) % (kLeave + 1);
     if (selected == kLeave && now & 1u) leave = true;
+    else if ((selected == kSave || selected == kLoad) && now & 1u) {
+      g_request = selected == kSave ? 5 : 8;
+      break;
+    } else if ((selected == kSave || selected == kLoad) && now & (1u << 4 | 1u << 5)) g_slot = (g_slot + (now & (1u << 4) ? 0 : 8)) % 10 + 1;
     else if (selected == kPad && overlay_window && now & (1u << 4 | 1u << 0)) {
       learning = 0;
       pn_window_pad_learn(overlay_window, 0);
@@ -847,6 +867,7 @@ bool keyboard_run(const KeyboardAsk& ask, std::u16string& text, int& button, con
 namespace host {
 bool overlay_asked(unsigned) { return false; }
 int state_key() { return 0; }
+void state_notice(const std::string&) {}
 bool overlay_run(Look&, const std::function<void(const Look&)>&, const std::function<bool(unsigned&)>&) { return true; }
 } // namespace host
 #endif

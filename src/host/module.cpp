@@ -283,6 +283,11 @@ std::vector<std::pair<uintptr_t, size_t>> Module::writable() const {
     if (std::strncmp(reinterpret_cast<const char*>(section->Name), "ovdata", 8) == 0 ||
         std::strncmp(reinterpret_cast<const char*>(section->Name), "ovbss", 8) == 0)
       out.emplace_back(base + section->VirtualAddress, section->Misc.VirtualSize);
+#else
+  uintptr_t s[6] = {};
+  if (auto f = library_ ? reinterpret_cast<void (*)(uintptr_t*)>(dlsym(library_, "ctrn_ov_sections")) : nullptr) f(s);
+  for (int i = 2; i < 6; i += 2)
+    if (s[i] && s[i + 1] > s[i]) out.emplace_back(s[i], s[i + 1] - s[i]);
 #endif
   return out;
 }
@@ -301,7 +306,9 @@ std::pair<uintptr_t, uintptr_t> Module::hand_code() const {
       return {base + section->VirtualAddress, base + section->VirtualAddress + section->Misc.VirtualSize};
   return {0, 0};
 #else
-  return {0, 0}; // shortcut: no stack walk off Windows (Kernel::hand_code_on_stack), so no save states there
+  uintptr_t s[6] = {}; // a module built before (no ctrn_ov_sections): none, so no save states with it
+  if (auto f = library_ ? reinterpret_cast<void (*)(uintptr_t*)>(dlsym(library_, "ctrn_ov_sections")) : nullptr) f(s);
+  return s[0] && s[1] > s[0] ? std::pair<uintptr_t, uintptr_t>{s[0], s[1]} : std::pair<uintptr_t, uintptr_t>{0, 0};
 #endif
 }
 

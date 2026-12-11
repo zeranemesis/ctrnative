@@ -2368,8 +2368,8 @@ static_assert(sizeof(CONTEXT) <= sizeof(Thread::stop_context) && alignof(CONTEXT
 void Kernel::note_stop(Thread& self) {
 #if defined(_WIN32)
   RtlCaptureContext(reinterpret_cast<CONTEXT*>(self.stop_context));
-  self.stop_captured = true;
 #endif
+  self.stop_captured = true; // arm64: its registers are those ctrn_fiber_switch leaves (hand_code_on_stack)
 }
 
 // the thread's host stack unwound frame by frame from where it stopped (note_stop): a frame in the hand-written code is
@@ -2398,8 +2398,34 @@ bool Kernel::hand_code_on_stack(const Thread& thread) const {
     }
   }
   return true; // deeper than looked at: not known to be out of it
+#elif defined(CTRN_ARM64_FIBERS)
+  // arm64 (Android): every function that calls keeps a frame record {caller's x29, return address} that x29 points at
+  // (Android's default, the module's code as the host's), a chain to the fiber's start, whose x29 is 0 (new_fiber). The
+  // running thread from here; a stopped one from the registers ctrn_fiber_switch left on its stack (x29, x30)
+  const auto* fiber = static_cast<const Fiber*>(thread.fiber);
+  if (!fiber || !fiber->stack) return true;
+  const uintptr_t low = reinterpret_cast<uintptr_t>(fiber->stack), high = low + kFiberStack;
+  uintptr_t fp, pc;
+  if (fiber == current_fiber) {
+    fp = reinterpret_cast<uintptr_t>(__builtin_frame_address(0)), pc = 0;
+  } else {
+    const auto* regs = static_cast<const uint64_t*>(fiber->sp);
+    fp = regs[10], pc = regs[11];
+  }
+  bool skip = thread.restartable;
+  for (int frame = 0; frame < 100000; ++frame) {
+    pc &= 0x0000FFFFFFFFFFFFull; // no pointer authentication bits
+    if (pc >= hand_begin_ && pc < hand_end_ && !std::exchange(skip, false))
+      return const_cast<Thread&>(thread).hand_frame = pc - hand_begin_, true;
+    if (fp == 0) return false; // the fiber's start: every frame looked at
+    if (fp < low || fp + 16 > high || fp % 8) return true; // not a frame record: not known to be out of it
+    const auto* record = reinterpret_cast<const uint64_t*>(fp);
+    if (record[0] && record[0] <= fp) return true; // each record above the one it was called from
+    fp = record[0], pc = record[1];
+  }
+  return true; // deeper than looked at: not known to be out of it
 #else
-  return true; // shortcut: off Windows, no save states (Module::hand_code gives none there)
+  return true; // no fibers: no save states (save_states is false)
 #endif
 }
 
@@ -2708,8 +2734,13 @@ bool Kernel::load(Reader& r) {
       the_kernel->thread_main(static_cast<Thread*>(p));
       the_kernel->leave_fiber(*static_cast<Thread*>(p));
     }, t.get());
+#elif defined(CTRN_ARM64_FIBERS)
+    t->fiber = new_fiber([](void* p) {
+      the_kernel->thread_main(static_cast<Thread*>(p));
+      the_kernel->leave_fiber(*static_cast<Thread*>(p));
+    }, t.get());
 #else
-    t->fiber = nullptr; // shortcut: save states on Windows only (save_states is false elsewhere)
+    t->fiber = nullptr; // no fibers: no save states (save_states is false)
 #endif
     if (!t->fiber) return r.fail("no fiber for a thread made again"), false;
   }
