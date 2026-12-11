@@ -2492,6 +2492,20 @@ void EngineInterp::cmdlist_end() {
   saved_cmdlist_blob_.clear();
 }
 
+std::shared_ptr<EngineInterp::Restore> EngineInterp::cmdlist_take() {
+  auto r = std::make_shared<Restore>();
+  r->spans.reserve(saved_cmdlist_spans_.size());
+  for (const auto& s : saved_cmdlist_spans_) r->spans.push_back({s.phys, s.offset, s.size});
+  r->blob.swap(saved_cmdlist_blob_);
+  saved_cmdlist_spans_.clear();
+  return r;
+}
+
+void EngineInterp::cmdlist_restore(const Restore& r) {
+  for (auto it = r.spans.rbegin(); it != r.spans.rend(); ++it)
+    if (uint8_t* ptr = memory_.physical((*it)[0], (*it)[2])) std::memcpy(ptr, r.blob.data() + (*it)[1], (*it)[2]);
+}
+
 void EngineInterp::report() const {
   if (!enabled()) return;
   std::printf("[engine-interp] steps: %llu timed, %.2f ms each on average, %llu over 1.25 times the game's own%c",

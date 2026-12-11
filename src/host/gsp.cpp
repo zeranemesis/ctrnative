@@ -311,6 +311,7 @@ void Gsp::work() {
       waited += std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
     }
     execute(job);
+    if (job.put_back) engine_interp_->cmdlist_restore(*job.put_back);
     if (log) pn_unlock(engine_);
 #if defined(__ANDROID__)
     if (hint_session) { // every 7 lists (about an image): the time they took
@@ -497,9 +498,15 @@ void Gsp::run_ring() {
     case 0x01: { // ProcessCommandList(address, size)
       const uint32_t cva = d[0] & ~7u, csz = d[1] & ~3u;
       if (trace::on()) trace::submitted(m, cva, csz);
-      // a list the engine mode patches in the game's memory around its run: at once, the memory put back after
-      if (engine_interp_ && engine_interp_->cmdlist_mode()) drain(), at_once = true;
+      // a list the engine mode patches in the game's memory around its run: the worker idle first (none of its lists
+      // read while this one is patched), then run by the worker, which puts the memory back after it and before the
+      // list's interrupt, as the console's GPU reads a list while the game goes on (the game's thread did all its
+      // lists itself before: half its time in Mario Party: The Top 100 on the AYN Thor, the worker idle meanwhile).
+      // CTRN_LIST_AT_ONCE=1: on the game's thread as before.
+      static const bool lists_at_once = std::getenv("CTRN_LIST_AT_ONCE") != nullptr;
+      if (engine_interp_ && engine_interp_->cmdlist_mode()) drain(), at_once = at_once || lists_at_once;
       patched = engine_interp_ && engine_interp_->cmdlist_begin(physical(cva), csz);
+      if (patched && !at_once) job.put_back = engine_interp_->cmdlist_take();
       if (patched || !engine_interp_ || !engine_interp_->in_intermediate()) dirty_since_transfer_ = true;
       break;
     }

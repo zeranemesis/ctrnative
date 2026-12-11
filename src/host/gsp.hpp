@@ -91,6 +91,7 @@ private:
     uint32_t d[7];
     bool skip;
     bool right; // a transfer to the right eye's picture only
+    std::shared_ptr<EngineInterp::Restore> put_back; // a list the engine mode patched: its memory, put back after its run
   };
   void execute(const Job& job);  // a request's work and its interrupts (post)
   void post(Interrupt id);       // at once, or kept for the kernel's lock when on the worker
