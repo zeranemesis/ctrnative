@@ -250,10 +250,10 @@ RECOMP_OVERRIDE(0x004F8E44) {
         /* named only when copied on the stack: a matrix read from its own place is followed by that place (the mesh's name
          * is shared by its draws: its second matrix, from an object, put the glass bulbs' reflections wrong) */
         const int on_stack = src + 0x20000u - ctx->r[13] < 0x40000u;
-        /* the mesh's first matrix copied on the stack (lr 0x471CAC) is not named: r7 is not the mesh there, a few values serve
-         * tens of sends and not as many in each image (named by it, the far background of level 1-1 was put out of sight) */
-        if (on_stack && lr == 0x00471CACu) { CALL(RECOMP_ORIGINAL(0x004F8E44)); return; }
-        const uint32_t key = !on_stack ? 0u : lr == 0x00471DCCu ? ctx->r[4] : lr == 0x00471CD0u ? ctx->r[7] + 1u : 0u;
+        /* a mesh's two matrices copied on the stack (lr 0x471CAC, 0x471CD0) are named by their place in the list: r7 there is the
+         * material, shared by tens of meshes (named by it, the far background of level 1-1 was put out of sight, and those
+         * meshes moved only at the steps) */
+        const uint32_t key = !on_stack ? 0u : lr == 0x00471DCCu ? ctx->r[4] : (lr == 0x00471CACu || lr == 0x00471CD0u) ? ctx->r[0] ^ 0x80000000u : 0u;
         
         ctx->r[3] = key;
         ctx->r[12] = key ? 77u : 71u;
