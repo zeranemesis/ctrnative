@@ -281,7 +281,8 @@ void Gsp::work() {
 #endif
       static const int look_us = std::getenv("CTRN_GPU_WORKER_LOOK_US") ? std::atoi(std::getenv("CTRN_GPU_WORKER_LOOK_US")) : usual_look_us;
       for (const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(look_us);
-           pending_.load(std::memory_order_relaxed) == 0 && std::chrono::steady_clock::now() < until;)
+           pending_.load(std::memory_order_relaxed) == 0 && !image_over_.load(std::memory_order_relaxed) &&
+           std::chrono::steady_clock::now() < until;)
         std::this_thread::yield();
       std::unique_lock<std::mutex> hold(jobs_mutex_);
       jobs_wake_.wait(hold, [&] { return !jobs_.empty() || leaving_.load(); });
@@ -539,7 +540,7 @@ void Gsp::run_ring() {
     } else {
       {
         std::lock_guard<std::mutex> hold(jobs_mutex_);
-        jobs_.push_back(job), ++pending_;
+        jobs_.push_back(job), ++pending_, image_over_.store(false, std::memory_order_relaxed);
       }
       if (!trip_asked_.load()) trip_asked_ = trip_now();
       if (const int64_t given = trip_given_.exchange(0)) trip_[2] += trip_now() - given;
@@ -625,7 +626,7 @@ bool Gsp::handle(Thread& thread, uint32_t* c) {
     if (threaded_ || deferring(engine_interp_)) { // in its place among the lists: asked for here, it waited for the list the worker was running
       Job job{};
       job.id = 0x108, job.d[0] = physical(c[1]), job.d[1] = c[2];
-      { std::lock_guard<std::mutex> hold(jobs_mutex_); jobs_.push_back(job), ++pending_; }
+      { std::lock_guard<std::mutex> hold(jobs_mutex_); jobs_.push_back(job), ++pending_, image_over_.store(false, std::memory_order_relaxed); }
       jobs_wake_.notify_one();
     } else {
       Timed t{kind_seconds[1]};

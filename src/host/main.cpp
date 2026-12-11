@@ -1180,6 +1180,7 @@ int main(int argc, char** argv) {
     {
       auto lock = kernel.lock();
       if (mode != 4) gsp.drain();
+      gsp.image_over();
       gsp.apply_framebuffer_updates();
       screens = gsp.screens();
       if (engine_interp.bottom_kept()) gsp.last_bottom(screens);
