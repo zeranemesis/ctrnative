@@ -294,6 +294,14 @@ $P/py/bin/python3 -c "import sys; sys.path.insert(0, sys.argv[3]); from ctrn imp
 # each file put in place by a rename: one pushed by adb (another owner's) cannot be written over, only replaced
 mv $G/exh.bin.part $G/exh.bin; mv $G/code.bin.part $G/code.bin
 for f in game.env shaders.pnvs; do [ ! -f $D/$f ] || { cp $D/$f $G/$f.part; mv $G/$f.part $G/$f; }; done
+# the game's known pipeline recipes (android/paquet_recettes.py: librecettes.so, a tar of <title id>.pnpl.xz), when
+# none came from a PC: all compiled before its first picture, not met one stop at a time as it is played
+T=${D##*/}; T=${T%%-*}
+if [ ! -f $G/pipelines.pnpl ] && tar xf $L/librecettes.so -C $P/tmp $T.pnpl.xz 2>/dev/null; then
+  $P/py/bin/python3 -c "import lzma, sys; open(sys.argv[2], 'wb').write(lzma.open(sys.argv[1]).read())" $P/tmp/$T.pnpl.xz $G/pipelines.pnpl.part
+  mv $G/pipelines.pnpl.part $G/pipelines.pnpl; rm -f $P/tmp/$T.pnpl.xz
+  echo "[prep] its known GPU pipelines put beside it: compiled at its first start"
+fi
 [ -f $B/shared_font_stand_in.bin ] || $P/py/bin/python3 $P/tools/shared_font.py $B/shared_font_stand_in.bin
 [ "$G" = "$B" ] || [ -f $G/env.txt ] || printf 'CTRN_SHARED_FONT=%s/shared_font_stand_in.bin\nCTRN_GPU_THREAD=1\n' "$B" > $G/env.txt
 cp $M $G/lib${N}_aot.so.part && mv $G/lib${N}_aot.so.part $G/lib${N}_aot.so
