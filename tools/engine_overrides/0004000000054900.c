@@ -86,7 +86,7 @@ static int msl_job(const uint32_t *r, uint32_t *j) {
  * MSL_REJOUE=1: the replay below only. Before (bench-ref/avant-manques/0004000000054900.c.avant-redessin): the replay. */
 enum { LON_TOP = 0x005EEF24u, LON_TOP_LR = 0x005EEDDCu, LON_CURSOR = 0x00774650u,
        LON_SENTINEL = 0x006A987Cu, LON_HEADER = 0x60u, LON_IMAGES = 8, LON_CALLS = 1024, LON_SEEN = 4096,
-       LON_SCRATCH = 256, LON_WATCH = 64, LON_GAP = 0x10000 };
+       LON_SCRATCH = 256, LON_WATCH = 64, LON_GAP = 0x20000 /* the bottom screen's draw: up to 0x172D8 bytes seen (menus) */ };
 static uint32_t g_lon_first_at = 0u; /* where the added images' commands begin in the list's buffer */
 
 static inline int lon_call_arm(Context *ctx, uint32_t entry) {

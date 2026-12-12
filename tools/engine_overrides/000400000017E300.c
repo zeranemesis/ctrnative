@@ -127,8 +127,8 @@ static void msr_prepare(Context *ctx, int is_last) {
 /* ---- The redraw (Super Mario 3D Land's way): the game's own top screen draw at every image ----
  * f_00240790(scene) (the scene's frame, virtual) runs the step (0x00618F3C), then draws the top screen f_006191F4 (called
  * at 0x002407B4) and the bottom one f_006190C4 (its tail call, unless scene+0x355A) into the bound list (nngx +0x9C).
- * Here the step's own image is drawn where the console draws it; then, after the bottom screen's draw, the top screen is
- * drawn again for each image before it, past the step's own commands in the list's buffer (the game's cursor 0x0088A40C
+ * Here the step's own image is drawn where the console draws it; then, right after it (room left for the bottom
+ * screen's draw), the top screen is drawn again for each image before it, past the step's own commands in the list's buffer (the game's cursor 0x0088A40C
  * is ahead of the list's own count: the later of the two), its requests kept, then all put back as the step's own draws
  * left it (the scene's commands the draw builds outside the list copied with them: below). The camera's matrices are
  * sent into each image's list (f_00204F18 leaves them out when the list was last given that camera). At the list's run
@@ -141,16 +141,18 @@ static void msr_prepare(Context *ctx, int is_last) {
  * is at the image's time, and blends what the list holds besides (mode 10). As Pokemon Rumble World's.
  * MSR_REJOUE=1: the replay above only. Before (bench-ref/avant-manques/000400000017E300.c.avant-redessin): the replay. */
 enum { RIO_TOP = 0x006191F4u, RIO_TOP_LR = 0x002407B8u, RIO_CURSOR = 0x0088A40Cu, RIO_WAIT = 0x00111428u,
-       RIO_HEADER = 0x60u, RIO_REQS = 64, RIO_IMAGES = 8, RIO_CALLS = 1024, RIO_SEEN = 4096, RIO_SCRATCH = 256 };
+       RIO_HEADER = 0x60u, RIO_GAP = 0x18000u /* the bottom screen's draw: up to 0x12E38 bytes seen (100 m) */, RIO_REQS = 64, RIO_IMAGES = 8, RIO_CALLS = 1024, RIO_SEEN = 4096, RIO_SCRATCH = 256 };
 static uint32_t g_rio_draw = 0u;    /* a top screen's draw is under way: the matrices sent are the host's to place */
 static uint32_t g_rio_inner = 0u;   /* the override's own call of the top screen's draw */
-static uint32_t g_rio_step = 0u;    /* the step's own top screen drawn here: its images before it are drawn after the bottom */
+static uint32_t g_rio_step = 0u;    /* the step's own top screen drawn here: its images before it drawn right after it */
 static uint32_t g_rio_count = 1u;
 static uint32_t g_rio_own = 0u;     /* the step's own list run: its picture still to show */
 static uint32_t g_rio_list = 0u;
 static uint32_t g_rio_gen = 0u;
 static uint32_t g_rio_kept[RIO_IMAGES][RIO_REQS * MSR_REQ_WORDS], g_rio_kept_n[RIO_IMAGES], g_rio_pending = 0u;
 static uint32_t g_rio_moved_from[RIO_REQS];
+static uint32_t g_rio_other = 0u; /* the list of the step before, when another: run and waited for (its picture shown at this
+                                     step's top screen's draw), its buffer's second half free till the game's next draw */
 
 /* names of the matrices that have no address of their own (a copy on the stack, or a scratch place the game builds
  * many objects' matrices in, one after the other): the call that sends it, the objects the caller works on (its saved
@@ -346,6 +348,7 @@ static void rio_learned(void) {
     g_rio_known = g_rio_toggle_n > 0u;
 }
 
+static void rio_added(Context *ctx);
 /* f_006191F4(scene): the top screen's draw; the step's own one at 0x002407B4 */
 RECOMP_OVERRIDE(0x006191F4) {
     const uint32_t a0 = ctx->r[0], saved_lr = ctx->r[14];
@@ -395,6 +398,9 @@ RECOMP_OVERRIDE(0x006191F4) {
         g_rio_toggle_v1[i] = mem_read32(ctx, g_rio_toggle[i]), turned += g_rio_toggle_v1[i] != g_rio_toggle_v0[i];
     if (g_rio_known && turned * 2u < g_rio_toggle_n) g_rio_known = 0, g_rio_toggle_n = 0u;
     g_rio_step = a0, g_rio_list = list;
+    rio_added(ctx);
+    if (ctx->exit) return;
+    g_rio_step = 0u;
     RETURN_TO(saved_lr);
 }
 
@@ -463,37 +469,37 @@ static void rio_run_pending(Context *ctx) {
     ctx->r[0] = r0, ctx->r[1] = r1, ctx->r[2] = r2, ctx->r[3] = r3, ctx->r[14] = lr;
 }
 
-/* f_006190C4(scene): the bottom screen's draw, the step's last; then the top screen again for each image before the
- * step's own, past its commands, all put back after */
-RECOMP_OVERRIDE(0x006190C4) {
-    const uint32_t a0 = ctx->r[0], saved_lr = ctx->r[14];
-    CALL(RECOMP_ORIGINAL(0x006190C4));
-    const uint32_t list = g_rio_list;
-    if (!g_rio_step || g_rio_step != a0 || g_rio_inner || mem_read32(ctx, MSR_G_NNGX + 0x9Cu) != list) {
-        g_rio_step = 0u;
-        return;
-    }
-    g_rio_step = 0u;
-    const uint32_t back = ctx->r[15] | (ctx->thumb ? 1u : 0u);
-    uint32_t keep[16];
-    for (uint32_t i = 0; i < 16u; ++i) keep[i] = ctx->r[i];
+/* right after the step's own top screen's draw: the top screen again for each image before it, past its commands and
+ * room left for the bottom screen's draw (f_006190C4, which the scene leaves out some steps: hung on it, those steps
+ * had no added image, the step's own shown five times), all put back after */
+static uint32_t g_rio_first_at = 0u; /* where the added images' commands begin in the list's buffer */
+static void rio_added(Context *ctx) {
+    const uint32_t list = g_rio_list, a0 = g_rio_step;
+    if (!a0 || g_rio_inner || mem_read32(ctx, MSR_G_NNGX + 0x9Cu) != list) return;
     uint32_t header[RIO_HEADER / 4u];
     for (uint32_t w = 0; w < RIO_HEADER / 4u; ++w) header[w] = mem_read32(ctx, list + w * 4u);
     const uint32_t cursor = mem_read32(ctx, RIO_CURSOR), base = header[1], room = header[2], own_n = header[8];
     const uint8_t n11 = mem_read8(ctx, MSR_G_NNGX + 0x11u), n12 = mem_read8(ctx, MSR_G_NNGX + 0x12u),
                   n18 = mem_read8(ctx, MSR_G_NNGX + 0x18u);
     const uint32_t used = cursor - base > header[3] ? cursor - base : header[3];
-    uint32_t at = (used + 0xFFu) & ~0xFFu; /* where the next image writes its commands */
+    uint32_t at = (used + RIO_GAP + 0xFFu) & ~0xFFu; /* where the next image writes its commands */
+    g_rio_first_at = at;
     g_rio_pending = 0u;
     /* the room an image takes (its commands and the scene's copied): the step's whole list's at first, then the last
        image's; an image only drawn where that is left, the game's draw never running past the list's buffer */
-    uint32_t need = used + 0x30000u;
+    /* the scene's commands copied into the other list's buffer's second half while there is room (its first half left to
+       the game, which binds it at this frame's end), else into this one's (Londres 2012's way) */
+    const uint32_t other = g_rio_other != list ? g_rio_other : 0u;
+    const uint32_t other_base = other ? mem_read32(ctx, other + 4u) : 0u, other_room = other ? mem_read32(ctx, other + 8u) : 0u;
+    uint32_t other_at = other_room / 2u;
+    g_rio_other = list;
+    uint32_t need = used + (other ? 0x8000u : 0x30000u);
     for (uint32_t sub = 0; sub + 1u < g_rio_count && at + need <= room && cursor >= base; ++sub) {
         const uint32_t from = at;
         ctx->r[0] = sub;
         ctx->r[1] = g_rio_count;
         ctx->r[12] = 52u;
-        SVC(0x006190C4u, 0xF0u);
+        SVC(RIO_TOP, 0xF0u);
         mem_write32(ctx, list + 0xCu, at), mem_write32(ctx, list + 0x14u, at);
         mem_write32(ctx, RIO_CURSOR, base + at);
         for (uint32_t i = 0; i < g_rio_toggle_n; ++i) mem_write32(ctx, g_rio_toggle[i], g_rio_toggle_v1[i]);
@@ -526,10 +532,15 @@ RECOMP_OVERRIDE(0x006190C4) {
             for (uint32_t k = 0; k < i; ++k)
                 if ((kept[k * MSR_REQ_WORDS] & 0xFFu) == 1u && g_rio_moved_from[k] == r[1]) to = kept[k * MSR_REQ_WORDS + 1u];
             if (!to) {
-                if (at + r[2] >= room) { fits = 0; break; }
-                to = base + at;
+                if (other_base && other_at + r[2] + 0x1000u <= other_room) {
+                    to = other_base + other_at;
+                    other_at = (other_at + r[2] + 0xFFu) & ~0xFFu;
+                } else {
+                    if (at + r[2] >= room) { fits = 0; break; }
+                    to = base + at;
+                    at = (at + r[2] + 0xFFu) & ~0xFFu;
+                }
                 for (uint32_t w = 0; w < r[2] / 4u; ++w) mem_write32(ctx, to + w * 4u, mem_read32(ctx, r[1] + w * 4u));
-                at = (at + r[2] + 0xFFu) & ~0xFFu;
             }
             g_rio_moved_from[i] = r[1];
             r[1] = to;
@@ -550,11 +561,17 @@ RECOMP_OVERRIDE(0x006190C4) {
     ctx->r[0] = g_rio_count - 1u; /* the host told again: the step's own image is the one under way */
     ctx->r[1] = g_rio_count;
     ctx->r[12] = 52u;
-    SVC(0x006190C4u, 0xF0u);
+    SVC(RIO_TOP, 0xF0u);
     g_rio_own = 2u; /* the step's list to come: run by the refresh's event */
-    for (uint32_t i = 0; i < 16u; ++i) ctx->r[i] = keep[i];
-    (void)saved_lr;
-    RETURN_TO(back);
+}
+/* f_006190C4(scene): the bottom screen's draw; the added images left out if it ran into them */
+RECOMP_OVERRIDE(0x006190C4) {
+    CALL(RECOMP_ORIGINAL(0x006190C4));
+    if (g_rio_pending && g_rio_list && !g_rio_inner) {
+        const uint32_t base = mem_read32(ctx, g_rio_list + 4u);
+        const uint32_t end = mem_read32(ctx, RIO_CURSOR) - base, count = mem_read32(ctx, g_rio_list + 0xCu);
+        if (end > g_rio_first_at || count > g_rio_first_at) g_rio_pending = 0u;
+    }
 }
 
 /* nngxRunCmdlist() */
