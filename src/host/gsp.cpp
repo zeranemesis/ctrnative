@@ -264,6 +264,7 @@ void Gsp::work() {
   }
   int64_t hint_ns = 0;
   int hint_lists = 0;
+  const bool per_image = std::getenv("CTRN_MPIT_DIRECT") != nullptr;
 #endif
   for (;;) {
     Job job;
@@ -315,9 +316,18 @@ void Gsp::work() {
     if (job.put_back) engine_interp_->cmdlist_restore(*job.put_back);
     if (log) pn_unlock(engine_);
 #if defined(__ANDROID__)
-    if (hint_session) { // every 7 lists (about an image): the time they took
-      hint_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - hint_from).count();
-      if (job.id == 0x01 && ++hint_lists == 7) hint_report(hint_session, std::max<int64_t>(hint_ns, 1)), hint_ns = 0, hint_lists = 0;
+    if (hint_session) {
+      const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - hint_from).count();
+      hint_ns += elapsed;
+      const bool top = job.id == 3 && !job.skip && !job.right && job.d[3] == 0x019000F0u;
+      if (job.id == 1) ++hint_lists;
+      // Island Tour submits dozens of short lists per image. Count the work
+      // between top transfers, with a bound for offscreen-only sequences.
+      if (per_image ? (top || hint_lists >= 96) : hint_lists == 7) {
+        hint_report(hint_session, std::max<int64_t>(hint_ns, 1));
+        hint_ns = 0;
+        hint_lists = 0;
+      }
     }
 #endif
     if (log) {

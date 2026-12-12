@@ -547,6 +547,9 @@ private:
   Clock::time_point next_present_{};
   double tick_period_s_ = 1.0 / 30.0;
   double ema_sub_s_ = 0.004;
+#if defined(__ANDROID__)
+  bool island_tour_ = false;
+#endif
   uint64_t ticks_ = 0;
   uint64_t subframes_drawn_ = 0;
   uint64_t subframes_skipped_ = 0;
