@@ -416,3 +416,23 @@ RECOMP_OVERRIDE(0x0011F1F8) {
     CALL(RECOMP_ORIGINAL(0x0011F1F8));
 }
 
+
+/* nw::lyt's Layout::Draw (0x0024DF90: r0 the drawer, r1 the layout, r2 the draw info; Super Mario 3D Land's
+ * 0x002B8038), reached from 0x00268C38 once the layout's panes are calculated: its panes placed between two steps as
+ * the 3D scene is (natives 64 and 65). The panes are calculated again at each image from the step's state: without it
+ * the menus, the dialog boxes (Toad's, closing, half its size a step) and the boards' panels moved once a step. */
+RECOMP_OVERRIDE(0x0024DF90) {
+    const uint32_t a0 = ctx->r[0], a1 = ctx->r[1], a2 = ctx->r[2], a3 = ctx->r[3], lr = ctx->r[14];
+    ctx->r[0] = a1; /* the layout: its root pane at +0x10 */
+    ctx->r[1] = 0u;
+    ctx->r[12] = 64u;
+    SVC(0x0024DF90u, 0xF0u);
+    ctx->r[0] = a0, ctx->r[1] = a1, ctx->r[2] = a2, ctx->r[3] = a3, ctx->r[14] = lr;
+    CALL(RECOMP_ORIGINAL(0x0024DF90));
+    const uint32_t back = ctx->r[15] | (ctx->thumb ? 1u : 0u);
+    const uint32_t result = ctx->r[0];
+    ctx->r[12] = 65u; /* the panes as the game left them */
+    SVC(0x0024DF90u, 0xF0u);
+    ctx->r[0] = result;
+    RETURN_TO(back);
+}
