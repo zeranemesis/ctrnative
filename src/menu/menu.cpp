@@ -6,8 +6,9 @@
 // Settings: %LOCALAPPDATA%\ctrnative\menu.json (scale, layout, the ROM folders, 3dsrecomp).
 // Android (the AYN Thor): the same menu, in the app itself (ctrn_menu, called by the host's android.cpp). The games
 // are the folders of the app's own that hold a rom.3ds, the text is drawn by the system (android.graphics, through
-// JNI) as GDI draws it on Windows, and the game chosen is run by the app: no preparation there, the modules come
-// with it. shortcut: no codes page on Android (the codes are applied by tools/ctrn.py, which does not run there);
+// JNI) as GDI draws it on Windows, and the game chosen is run by the app. A game without its module is prepared on the
+// device itself, as on the PC (tools/ctrn.py, with the Python, 3dsrecomp and clang the APK carries: prepare_script).
+// shortcut: no codes page on Android (the codes are applied by tools/ctrn.py, which does not run there);
 // to add when the host applies them itself.
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -25,6 +26,11 @@
 #include <android/bitmap.h>
 #include <android/native_window.h>
 #include <jni.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <cwchar>
 #define _fseeki64 fseeko
 // host/android.cpp: the second display's window (a reference to release; null: none) and its touch (where, of it)
@@ -230,6 +236,77 @@ static fs::path library_dir() {
   for (std::string line; std::getline(maps, line);)
     if (const size_t at = line.find('/'); at != std::string::npos && line.ends_with("/libmain.so")) return fs::path(line.substr(at)).parent_path();
   return {};
+}
+// a game's module made on the device, as the PC makes it: tools/ctrn.py --build-only with the APK's Python, 3dsrecomp,
+// clang and lld (executables among its libraries, the only place an app may start one from; the rest in
+// libpreparation.so, a tar.gz unpacked once per version of the app: android/paquet_preparation.py). Then the game's
+// files beside its ROM, as android/aligner_jeux.py puts them from the PC
+// learn: why the game stopped last (apprendre.txt: an address not translated, a module it unpacked), learnt first
+static std::string prepare_script(const Game& g, const std::string& learn = {}) {
+  const char* internal = SDL_GetAndroidInternalStoragePath();
+  return "L='" + library_dir().string() + "' I='" + std::string(internal ? internal : "") + "' G='" + g.rom.parent_path().string() +
+         "' B='" + g_base.string() + "' N='" + g.name + "' A='" + learn + "'\n" R"SH(set -e -o pipefail
+umask 007 # the files readable by adb too (their group), as those it pushed
+P=$I/prep X=$I/prep/tx/usr
+S=$(stat -c '%s %Y' $L/libpreparation.so)
+if [ "$(cat $P/stamp 2>/dev/null)" != "$S" ]; then
+  echo "[prep] the tools unpacked (once per version of the app)"
+  rm -rf $P; mkdir -p $P/tmp $P/bin; tar xzf $L/libpreparation.so -C $P
+  # started through links: lld chooses what it links as by its name; Python finds its home beside it
+  mkdir -p $P/py/bin; ln -s $L/liblld.so $P/bin/ld.lld; ln -s $L/libpython.so $P/py/bin/python3
+  echo "$S" > $P/stamp
+fi
+export LD_LIBRARY_PATH=$P/py/lib:$X/lib PYTHONHOME=$P/py HOME=$P TMPDIR=$P/tmp CTRN_PN_SHADERS=$L/libpn_shaders.so
+export CTRN_CC_FLAGS="--target=aarch64-linux-android29 -resource-dir $X/lib/clang/21 --sysroot=$P/tx -O1"
+D=$I/jeux/games/$($P/py/bin/python3 -c "import sys; sys.path.insert(0, sys.argv[2]); from ctrn import game_identity; t, d = game_identity(sys.argv[1]); print(f'{t:016X}-{d[:12]}')" "$G/rom.3ds" $P/tools)
+mkdir -p $D # a game whose module came from the PC: prepared here from the start, with what it learns
+# the modules the game unpacks itself, known already (the PC's, put beside the game by android/aligner_jeux.py, or
+# saved here by the host): translated with the others from the start, not learnt one stop at a time
+for f in $G/modules/*.cro; do
+  [ -f "$f" ] && [ ! -f $D/modules/${f##*/} ] && { mkdir -p $D/modules; cp $f $D/modules/; rm -f $D/module.so; }
+done; : # (the last file's test false: no stop under set -e)
+if [ -n "$A" ]; then # as the PC's launcher does when the game stops there (tools/ctrn.py): learnt, then rebuilt
+  case "$A" in
+  "no recompiled code at "*)
+    H=$(echo ${A##* } | tr a-f A-F)
+    # a hint already: a fault only once a module was built with it (a preparation stopped before: built now)
+    if grep -q "^$H\$" $D/hints.txt 2>/dev/null; then
+      if [ $D/module.so -nt $D/hints.txt ]; then echo "[prep] $H is a hint already and still not translated: 3dsrecomp needs a fix"; exit 1; fi
+      echo "[prep] $H is a hint already, its module not built yet (a preparation stopped): rebuilding"
+    else
+      $P/py/bin/python3 -c "import struct, sys; sys.path.insert(0, sys.argv[2]); from ctrn import read_code; e, _ = read_code(sys.argv[1]); s, p = struct.unpack_from('<II', e, 0x10); a = int(sys.argv[3], 16); sys.exit(0 if s <= a < s + p * 0x1000 else 3)" "$G/rom.3ds" $P/tools $H \
+        || { echo "[prep] $H is outside the game's code (a loaded module, data): no hint for it"; exit 1; }
+      echo "[prep] $H was not translated: added to the hints, rebuilding"
+      echo $H >> $D/hints.txt
+    fi;;
+  "module "*)
+    C=${A#module }; C=${C% saved for translation}
+    if [ -f $D/modules/$C.cro ] && [ $D/module.so -nt $D/modules/$C.cro ]; then echo "[prep] module $C translated already and still without code"; exit 1; fi
+    echo "[prep] module $C: translating it with the others, rebuilding"
+    mkdir -p $D/modules; cp $G/modules/$C.cro $D/modules/;;
+  esac
+  rm -f $D/module.so # ctrn.py builds again a module that is not there (only the files that changed are compiled)
+fi
+export CTRN_LINK_FLAGS="--ld-path=$P/bin/ld.lld -nostdlib $X/lib/crtbegin_so.o $X/lib/clang/21/lib/linux/libclang_rt.builtins-aarch64-android.a /system/lib64/libc.so /system/lib64/libm.so /system/lib64/libdl.so $X/lib/crtend_so.o"
+$P/py/bin/python3 -u $P/tools/ctrn.py "$G/rom.3ds" --build-only --cache $I/jeux --3dsrecomp $L/lib3dsrecomp.so --compiler $L/libclang.so --host $P/sans-hote 2>&1 | tee $P/derniere.txt
+M=$(tail -n 1 $P/derniere.txt); D=${M%/*}
+$P/py/bin/python3 -c "import sys; sys.path.insert(0, sys.argv[3]); from ctrn import read_code; e, c = read_code(sys.argv[1]); open(sys.argv[2] + '/exh.bin.part', 'wb').write(e); open(sys.argv[2] + '/code.bin.part', 'wb').write(c)" "$G/rom.3ds" "$G" $P/tools
+# each file put in place by a rename: one pushed by adb (another owner's) cannot be written over, only replaced
+mv $G/exh.bin.part $G/exh.bin; mv $G/code.bin.part $G/code.bin
+for f in game.env shaders.pnvs; do [ ! -f $D/$f ] || { cp $D/$f $G/$f.part; mv $G/$f.part $G/$f; }; done
+# the game's known pipeline recipes (android/paquet_recettes.py: librecettes.so, a tar of <title id>.pnpl.xz), when
+# none came from a PC: all compiled before its first picture, not met one stop at a time as it is played
+T=${D##*/}; T=${T%%-*}
+if [ ! -f $G/pipelines.pnpl ] && tar xf $L/librecettes.so -C $P/tmp $T.pnpl.xz 2>/dev/null; then
+  $P/py/bin/python3 -c "import lzma, sys; open(sys.argv[2], 'wb').write(lzma.open(sys.argv[1]).read())" $P/tmp/$T.pnpl.xz $G/pipelines.pnpl.part
+  mv $G/pipelines.pnpl.part $G/pipelines.pnpl; rm -f $P/tmp/$T.pnpl.xz
+  echo "[prep] its known GPU pipelines put beside it: compiled at its first start"
+fi
+[ -f $B/shared_font_stand_in.bin ] || $P/py/bin/python3 $P/tools/shared_font.py $B/shared_font_stand_in.bin
+[ "$G" = "$B" ] || [ -f $G/env.txt ] || printf 'CTRN_SHARED_FONT=%s/shared_font_stand_in.bin\nCTRN_GPU_THREAD=1\n' "$B" > $G/env.txt
+cp $M $G/lib${N}_aot.so.part && mv $G/lib${N}_aot.so.part $G/lib${N}_aot.so
+echo "[prep] ready: $G/lib${N}_aot.so"
+)SH";
 }
 // the app's folder itself (Super Mario 3D Land, as the app was first made) and each folder in it, with a rom.3ds
 static std::vector<Game> find_games(const std::wstring&) {
@@ -691,10 +768,15 @@ struct Texts {
 };
 #endif
 
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__ANDROID__)
 // ---- a game running: tools/ctrn.py in a job (its compilers and the host die with it), its output kept ----
+// Android: a game's preparation only (prepare_script), in a process group of its own; the game runs in the app
 struct Run {
+#if defined(_WIN32)
   HANDLE process = nullptr, job = nullptr;
+#else
+  pid_t process = -1;
+#endif
   std::thread reader;
   std::mutex lock;
   std::vector<std::wstring> recent; // the output's last lines
@@ -708,7 +790,11 @@ struct Run {
   bool built = false; // a translation happened in this run
   bool finished = false, window_seen = false, cancelled = false;
   std::ofstream log; // the whole output, kept after the menu closes (the screen shows its last lines, cut)
+#if defined(_WIN32)
   DWORD code = 0;
+#else
+  unsigned long code = 0;
+#endif
   uint64_t start = 0;
 
   void line(std::string text) { // under the lock
@@ -732,6 +818,7 @@ struct Run {
     if (log.is_open()) log << text << '\n' << std::flush;
   }
 
+#if defined(_WIN32)
   // low: below normal priority, its compilers too (a preparation in the background)
   bool begin(std::wstring command, const fs::path& folder, bool low = false, const fs::path& log_path = {}) {
     if (!log_path.empty()) {
@@ -806,6 +893,56 @@ struct Run {
     }, reinterpret_cast<LPARAM>(&search));
     return search.found;
   }
+#else
+  // sh -c script, its output read as on Windows
+  bool begin(const std::string& script, const fs::path& log_path) {
+    std::error_code e;
+    fs::create_directories(log_path.parent_path(), e);
+    log.open(log_path, std::ios::binary | std::ios::trunc);
+    int ends[2];
+    if (pipe2(ends, O_CLOEXEC) != 0) return false;
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_adddup2(&actions, ends[1], 1);
+    posix_spawn_file_actions_adddup2(&actions, ends[1], 2);
+    posix_spawnattr_t attributes;
+    posix_spawnattr_init(&attributes);
+    posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETPGROUP); // its own group: cancelled whole (python, clang)
+    posix_spawnattr_setpgroup(&attributes, 0);
+    const char* argv[] = {"sh", "-c", script.c_str(), nullptr};
+    const int failed = posix_spawn(&process, "/system/bin/sh", &actions, &attributes, const_cast<char**>(argv), environ);
+    posix_spawn_file_actions_destroy(&actions);
+    posix_spawnattr_destroy(&attributes);
+    close(ends[1]);
+    if (failed) return process = -1, close(ends[0]), false;
+    start = SDL_GetTicks();
+    reader = std::thread([this, read = ends[0]] {
+      char buffer[4096];
+      for (ssize_t n; (n = ::read(read, buffer, sizeof buffer)) > 0;) {
+        std::lock_guard<std::mutex> hold(lock);
+        partial.append(buffer, size_t(n));
+        for (size_t end; (end = partial.find('\n')) != std::string::npos; partial.erase(0, end + 1)) line(partial.substr(0, end));
+      }
+      std::lock_guard<std::mutex> hold(lock);
+      if (!partial.empty()) line(partial), partial.clear();
+      close(read);
+    });
+    return true;
+  }
+  bool poll() {
+    int status = 0;
+    if (finished || process < 0 || waitpid(process, &status, WNOHANG) != process) return finished;
+    code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+    kill(-process, SIGKILL); // anything left of its group (the pipe's other writers)
+    if (reader.joinable()) reader.join();
+    return finished = true;
+  }
+  void cancel() {
+    cancelled = true;
+    if (process > 0 && !finished) kill(-process, SIGKILL);
+  }
+#endif
   // the preparation's share done (0..1, or -1: not measurable now) and seconds left (-1: unknown)
   void progress(float& share, int& left) {
     std::lock_guard<std::mutex> hold(lock);
@@ -821,6 +958,7 @@ struct Run {
       if (warm_share >= 3) left = int(elapsed / share * (1 - share)) + 1;
     }
   }
+#if defined(_WIN32)
   // the player waits for it now: back to normal priority, its compilers too
   void hurry() {
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
@@ -849,6 +987,12 @@ struct Run {
     if (process) CloseHandle(process);
     if (job) CloseHandle(job);
   }
+#else
+  ~Run() {
+    if (process > 0 && !finished) kill(-process, SIGKILL), waitpid(process, nullptr, 0);
+    if (reader.joinable()) reader.join();
+  }
+#endif
 };
 #endif
 
@@ -1073,6 +1217,11 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
   uint64_t prep_tid = 0, last_scan = 0;
   std::map<fs::path, uintmax_t> sizes; // the ROM files' sizes at the last look: a file still being copied waits
   std::set<fs::path> unreadable;       // not a game, or a second copy of one
+#else
+  std::unique_ptr<Run> run; // a game's preparation on the device, the game after
+  std::string learn;        // what that preparation learns first (apprendre.txt)
+  std::vector<std::pair<std::string, std::string>> relaunch; // and the settings the game is started again with
+  bool prepare_only = false; // preparer.txt: prepared, then the app leaves (the test starts the game itself)
 #endif
   Page page = first_page == "settings" ? Page::Settings : first_page == "layout" ? Page::Layout : Page::Home;
   int drawn = 0;
@@ -1241,7 +1390,15 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
     }
     const std::wstring command = ctrn_command(g);
 #else
-    if (!g.ready) return; // its module is not in the app
+    if (!g.ready) { // its module made here first: the preparation's screen, then the game
+      run = std::make_unique<Run>();
+      run->built = run->then_play = true;
+      running = i;
+      page = Page::Launch;
+      error.clear();
+      if (!run->begin(prepare_script(g, learn), g_base / "preparation.log")) error = tr(L"La préparation n'a pas pu démarrer."), run->finished = true;
+      return;
+    }
 #endif
     // the settings, as the host and picanative read them; a setting off sets nothing (the game as it is)
     take_chosen_layout(settings); // (a game's window may have changed it since)
@@ -1290,6 +1447,7 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
           if (code.on) on += (on.empty() ? "" : ";") + code.name;
       pass(L"CTRN_CHEATS", on.empty() ? "" : cheats_path(g.title_id, "txt").string());
       pass(L"CTRN_CHEATS_ON", on);
+      for (const auto& setting : relaunch) passed->push_back(setting); // after the menu's: they win
     }
 #endif
 #if defined(_WIN32)
@@ -1313,6 +1471,8 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
     running = -1;
     page = Page::Home;
   };
+#else
+  auto back_home = [&] { run.reset(), running = -1, page = Page::Home; };
 #endif
 
 #if defined(_WIN32)
@@ -1465,7 +1625,7 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
       const int row = int(std::find(now.begin(), now.end(), option) - now.begin());
       option_top = std::clamp(std::min(option_top, std::max(0, int(now.size()) - kOptionRows)), std::max(0, row - kOptionRows + 1), row);
     }
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__ANDROID__)
     else if (run) {
       if (!run->finished && (a == B || a == QUIT)) run->cancel();
       else if (run->finished && (a == A || a == B || a == QUIT)) back_home();
@@ -1577,6 +1737,27 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
   {
     float u, v, pu, pv;
     ctrn_lower_touch(u, v, lower_presses, pu, pv);
+  }
+#endif
+#if !defined(_WIN32)
+  { // apprendre.txt (android.cpp: the game stopped at code not translated yet): that game prepared again with it, then
+    // launched again; preparer.txt (a test, as jeu.txt is for a game): that game prepared again, then launched
+    std::string name;
+    for (const char* file : {"apprendre.txt", "preparer.txt"}) {
+      std::ifstream wanted(g_base / file);
+      if (!std::getline(wanted, name)) continue;
+      std::getline(wanted, learn);
+      for (std::string setting; std::getline(wanted, setting);) // apprendre.txt: the settings the game ran with
+        if (const auto equals = setting.find('='); equals != std::string::npos)
+          relaunch.emplace_back(setting.substr(0, equals), setting.substr(equals + 1));
+      prepare_only = std::string(file) == "preparer.txt"; // a test: the app leaves once the game is prepared
+      wanted.close();
+      std::error_code e;
+      fs::remove(g_base / file, e);
+      for (int i = 0; i < games_count; ++i)
+        if (games[i].name == name) games[i].ready = false, selected = i, launch(i);
+      break;
+    }
   }
 #endif
   while (!quit) {
@@ -1761,6 +1942,12 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
         if (!preview_run->begin(L"python -u \"" + (root / "tools" / "mods.py").wstring() + L"\" apercu " + id, root))
           preview_run.reset(), previews[id] = {};
       }
+    }
+#else
+    if (run && run->poll() && run->then_play && !run->cancelled && run->code == 0 && !quit) {
+      games[running].ready = true;
+      if (prepare_only) quit = true; // (no game chosen: the app leaves)
+      else launch(running); // prepared: the game itself now
     }
 #endif
     if (SDL_GetWindowFlags(window) & SDL_WINDOW_HIDDEN) continue;
@@ -2050,6 +2237,8 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
         fill(BOTTOM, 316, 32 + 180.f * mod_top / mods.size(), 2, 180.f * kModRows / mods.size(), 0x8A96A3);
       }
     }
+#endif
+#if defined(_WIN32) || defined(__ANDROID__)
     else if (running >= 0) {
       const Game& g = games[running];
       game_card(g, 30);
@@ -2065,9 +2254,15 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
       wchar_t t[200];
       if (!error.empty()) chip(176, 0xD32F2F, error);
       else if (run->finished) {
+#if defined(_WIN32)
         swprintf(t, 200, tr(L"Le jeu s'est arrêté (code %lu) : voir la sortie ci-dessous."), run->code);
         chip(176, 0xD32F2F, t);
         text(TOP, 26, 200, L"%LOCALAPPDATA%\\ctrnative\\" + run_log_name(g.title_id), {10, kMuted, false, true}, 348);
+#else
+        swprintf(t, 200, tr(L"La préparation a échoué (code %lu) : voir la sortie ci-dessous."), run->code);
+        chip(176, 0xD32F2F, t);
+        text(TOP, 26, 200, (g_base / "preparation.log").wstring(), {10, kMuted, false, true}, 348);
+#endif
       } else if (built && phase != Run::PLAYING) {
         // the preparation (a first launch, or a module out of date): its step, a bar, the time left
         static const wchar_t* steps[] = {L"Lecture du code du jeu", L"Traduction du code du jeu en C (1/3)", L"Compilation du jeu (2/3)",

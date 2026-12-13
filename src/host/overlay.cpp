@@ -491,9 +491,10 @@ namespace {
 
 // after the look's rows, as on Windows: the amiibo on the console's reader, the gamepad's buttons, then the way back
 // to the list of games
-// and the save states: save in the slot, load it (both rows show the same slot)
-constexpr int kAmiibo = kCount, kPad = kCount + 1, kSave = kCount + 2, kLoad = kCount + 3, kLeave = kCount + 4;
+// the motion sensors' calibration, and the save states: save in the slot, load it (both rows show the same slot)
+constexpr int kAmiibo = kCount, kPad = kCount + 1, kMotion = kCount + 2, kSave = kCount + 3, kLoad = kCount + 4, kLeave = kCount + 5;
 int g_slot = 1, g_request = 0; // the slot of the rows; 5 save, 8 load asked by the menu, for state_key
+int motion_tried = 0; // the last calibration asked: pn_window_motion's answer, 0 none yet
 // the console's controls, in pn_window_pad_learn's order
 const wchar_t* const kPadNames[14] = {L"A", L"B", L"X", L"Y", L"L", L"R", L"ZL", L"ZR", L"START", L"SELECT",
                                       L"↑", L"↓", L"←", L"→"};
@@ -569,12 +570,15 @@ void paint(const Look& look, int selected, int learning, std::vector<uint8_t>& o
         say(std::wstring(on ? L"‹  " : L"") + tr(L"Emplacement") + L" " + std::to_wstring(g_slot) + (on ? L"  ›" : L""), 10, on, on ? 0xFFFFFF : 0xAAB4BE, 240, y + 9, true);
         continue;
       }
-      const int v = i == kAmiibo ? !look.amiibo.empty() : i == kPad ? pn_window_pad_mapping(overlay_window, 0) : get(look, i);
+      const int v = i == kAmiibo ? !look.amiibo.empty() : i == kPad ? pn_window_pad_mapping(overlay_window, 0)
+                    : i == kMotion ? pn_window_motion(overlay_window, 0) : get(look, i);
       const std::wstring value = i == kPad ? (v ? tr(L"Personnalisée") : tr(L"Par position"))
+                                 : i == kMotion ? (v > 0 ? tr(L"Calibrés") : v == 0 ? tr(L"Non calibrés") : tr(L"Aucun"))
                                  : i != kAmiibo ? tr(kRows[i].values[v])
                                  : v ? std::filesystem::path(look.amiibo).stem().wstring().substr(0, 24) : tr(L"Aucun");
-      say(i == kAmiibo ? L"amiibo" : i == kPad ? tr(L"Boutons de la manette") : tr(kRows[i].label), 10, on, 0xE6EAEE, 8, y + 9, false);
-      say((on ? L"‹  " : L"") + value + (on ? L"  ›" : L""), 10, on, v ? (on ? 0xFFFFFF : 0x6EB4F5) : 0xAAB4BE, 240, y + 9, true);
+      say(i == kAmiibo ? L"amiibo" : i == kPad ? tr(L"Boutons de la manette") : i == kMotion ? tr(L"Capteurs de mouvement")
+          : tr(kRows[i].label), 10, on, 0xE6EAEE, 8, y + 9, false);
+      say((on ? L"‹  " : L"") + value + (on ? L"  ›" : L""), 10, on, v > 0 ? (on ? 0xFFFFFF : 0x6EB4F5) : 0xAAB4BE, 240, y + 9, true);
     }
     // what the row does: wrapped at spaces to the screen's width
     const std::wstring about_w =
@@ -583,6 +587,9 @@ void paint(const Look& look, int selected, int learning, std::vector<uint8_t>& o
         : selected == kPad ? tr(L"Quel bouton de la manette fait chaque bouton de la console, pour tous les jeux. A ou → : les choisir un par un ; ← : revenir aux boutons par position (A à droite, B en bas).")
         : selected == kSave ? tr(L"A : garde la partie telle qu'elle est dans cet emplacement, puis reprend. ← → : changer d'emplacement (10).")
         : selected == kLoad ? tr(L"A : remet la partie gardée dans cet emplacement. Ce qui n'est pas sauvegardé depuis est perdu.")
+        : selected == kMotion && motion_tried == -2 ? tr(L"Pas pris : la console bougeait ou n'avait pas l'écran vers le haut. Pose-la à plat sur une table, sans la toucher, puis A.")
+        : selected == kMotion && motion_tried == 1 ? tr(L"Calibrés : cette position compte maintenant comme à plat, pour tous les jeux. ← : oublier le calibrage.")
+        : selected == kMotion ? tr(L"Le gyroscope de l'appareil sert de celui de la console. Pose l'appareil à plat sur une table, écran vers le haut, sans le toucher, puis A ou → ; ← : oublier le calibrage.")
         : tr(L"Arrête le jeu et revient à la liste des jeux. La partie non sauvegardée est perdue.");
     env->CallVoidMethod(paint, set_size, jfloat(9));
     env->CallVoidMethod(paint, set_bold, jboolean(false));
@@ -685,6 +692,9 @@ bool overlay_run(Look& look, const std::function<void(const Look&)>& apply, cons
       continue;
     } else if (selected == kPad && overlay_window && now & (1u << 5)) pn_window_pad_mapping(overlay_window, 1);
     else if (selected == kPad) {}
+    else if (selected == kMotion && overlay_window && now & (1u << 4 | 1u << 0)) motion_tried = pn_window_motion(overlay_window, 1);
+    else if (selected == kMotion && overlay_window && now & (1u << 5)) motion_tried = 0, pn_window_motion(overlay_window, 2);
+    else if (selected == kMotion) {}
     else if (selected < kLeave && now & (1u << 5)) change(-1);
     else if (selected < kLeave && now & (1u << 4 | 1u << 0)) change(1);
     if (leave || now & (1u << 1 | 1u << 3)) break;

@@ -64,6 +64,9 @@ public:
   // what the window shows (with the kernel's lock)
   std::array<pn_screen, 2> screens() const;
   void apply_framebuffer_updates();
+  // an image is shown: the worker sleeps at once instead of looking for the next request (the next image's is
+  // milliseconds away: 2.5 ms of a core looked away 120 times a second on the AYN Thor, the battery's)
+  void image_over() { image_over_.store(true, std::memory_order_relaxed); }
   void drain(); // with the kernel's lock: every request waiting is done and its interrupts are out
   // with the kernel's lock: a request of the queue (id, its 7 words) run now, none of its interrupts given to the game: an
   // image added between two steps, which the console never drew (native 80). id 0x100: the memory at d[0] (d[1] bytes)
@@ -95,6 +98,7 @@ private:
     uint32_t d[7];
     bool skip;
     bool right; // a transfer to the right eye's picture only
+    std::shared_ptr<EngineInterp::Restore> put_back; // a list the engine mode patched: its memory, put back after its run
   };
   void execute(const Job& job);  // a request's work and its interrupts (post)
   void post(Interrupt id);       // at once, or kept for the kernel's lock when on the worker
@@ -109,6 +113,7 @@ private:
   bool working_ = false;
   std::atomic<bool> leaving_{false}, has_ended_{false};
   std::atomic<int> pending_{0}; // jobs_'s size, read without its lock
+  std::atomic<bool> image_over_{false}; // an image was just shown: no request follows for milliseconds (image_over)
 
   Kernel& kernel_;
   pn_engine* engine_;

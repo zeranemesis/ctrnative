@@ -16,6 +16,9 @@
 namespace host {
 
 EngineInterp::EngineInterp(Memory& memory) : memory_(memory) {
+#if defined(__ANDROID__)
+  island_tour_ = std::getenv("CTRN_MPIT_DIRECT") != nullptr;
+#endif
   if (const char* thz = std::getenv("CTRN_ENGINE_TICK_HZ")) {
     const double v = std::atof(thz);
     if (v >= 15.0 && v <= 120.0) native_tick_hz_ = v;
@@ -557,7 +560,18 @@ uint32_t EngineInterp::plan_tick(bool single) {
           image_cap_ < std::max(1u, (full * 2 + 2) / 3))
         image_cap_ = std::max(1u, (full * 2 + 2) / 3), single_steps_ = static_cast<uint32_t>(native_tick_hz_ + 0.5); // back up by one level
     }
-    if (tick_alphas_.size() > image_cap_) tick_alphas_.erase(tick_alphas_.begin(), tick_alphas_.end() - image_cap_);
+    if (tick_alphas_.size() > image_cap_) {
+#if defined(__ANDROID__)
+      if (island_tour_ && image_cap_ > 1) {
+        // Space the surviving poses across the step instead of keeping
+        // only its tail (e.g. 1/2, 1 instead of 3/4, 1 at two images).
+        tick_alphas_.resize(image_cap_);
+        for (uint32_t k = 0; k < image_cap_; ++k)
+          tick_alphas_[k] = static_cast<float>(k + 1) / image_cap_;
+      } else
+#endif
+        tick_alphas_.erase(tick_alphas_.begin(), tick_alphas_.end() - image_cap_);
+    }
   }
   if (tick_alphas_.empty()) tick_alphas_.push_back(1.0f);
   else if (tick_alphas_.back() >= 0.98f) tick_alphas_.back() = 1.0f;
@@ -818,7 +832,15 @@ void EngineInterp::subframe_present(int mode) {
   }
   shown_tick_ = mode > 0 && mode != 3 ? image_tick_ : prev_image_tick_;
   ++subframes_drawn_;
-  if (mode == 2 && !palettes_only_) pure_replay_ = true; // a list drawn again for each image is no replay
+  // Island Tour presents a freshly drawn list via mode 7 (mapped to 2).
+  // Its vertices and textures can change between images of a single step.
+  if (mode == 2 && !palettes_only_) {
+#if defined(__ANDROID__)
+    pure_replay_ = !island_tour_;
+#else
+    pure_replay_ = true;
+#endif
+  }
   // the step's last image when no refresh of the display falls on it: drawn, never shown
   const bool hidden = is_last_ && hidden_last_;
   if (mode > 0 && mode != 3) {
@@ -1322,6 +1344,15 @@ bool EngineInterp::write_mtx34_cmd(uint32_t dst, uint32_t src, uint32_t header, 
   if (but_matrices_) placed_at_.insert(memory_.to_physical(dst));
   float cur[3][4];
   memory_.read(src, cur, sizeof cur);
+#if defined(__ANDROID__)
+  // Island Tour EUR: the material routine at 0x207038 sends a texture
+  // transform. A change of atlas row (e.g. 7/8 -> 0) is discrete. Blending
+  // across rows made the spectators and the characters' faces jump.
+  if (island_tour_ && lr == 0x002075F4u) {
+    write_pica_mtx34_cmd(memory_, dst, header, cur);
+    return true;
+  }
+#endif
   const bool heap = key || is_heap_addr(src, sp);
   if (key) src = key; // followed by the name given, not by where its copy lies
   const uint64_t at = heap ? mtx34_key(src) : 0;
@@ -2534,6 +2565,20 @@ void EngineInterp::cmdlist_end() {
   }
   saved_cmdlist_spans_.clear();
   saved_cmdlist_blob_.clear();
+}
+
+std::shared_ptr<EngineInterp::Restore> EngineInterp::cmdlist_take() {
+  auto r = std::make_shared<Restore>();
+  r->spans.reserve(saved_cmdlist_spans_.size());
+  for (const auto& s : saved_cmdlist_spans_) r->spans.push_back({s.phys, s.offset, s.size});
+  r->blob.swap(saved_cmdlist_blob_);
+  saved_cmdlist_spans_.clear();
+  return r;
+}
+
+void EngineInterp::cmdlist_restore(const Restore& r) {
+  for (auto it = r.spans.rbegin(); it != r.spans.rend(); ++it)
+    if (uint8_t* ptr = memory_.physical((*it)[0], (*it)[2])) std::memcpy(ptr, r.blob.data() + (*it)[1], (*it)[2]);
 }
 
 void EngineInterp::report() const {

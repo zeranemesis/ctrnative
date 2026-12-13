@@ -3,6 +3,7 @@
 #include "memory.hpp"
 
 #include <array>
+#include <memory>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -180,6 +181,13 @@ public:
   // Called by Gsp::run_ring() right before/after pn_command_list() with the physical address.
   bool cmdlist_begin(uint32_t phys_addr, uint32_t size);
   void cmdlist_end();
+  // the memory a patched list needs put back, taken to be put back after its run elsewhere (the GPU worker)
+  struct Restore {
+    std::vector<std::array<uint32_t, 3>> spans; // physical address, offset in blob, size
+    std::vector<uint8_t> blob;
+  };
+  std::shared_ptr<Restore> cmdlist_take();
+  void cmdlist_restore(const Restore& r);
 
   // Called right before procDraw_() for sub-frame `sub` of `count`.
   // Temporarily patches active Camera matrices in guest RAM when !is_last so lights, billboards, and culling
@@ -543,6 +551,9 @@ private:
   Clock::time_point next_present_{};
   double tick_period_s_ = 1.0 / 30.0;
   double ema_sub_s_ = 0.004;
+#if defined(__ANDROID__)
+  bool island_tour_ = false;
+#endif
   uint64_t ticks_ = 0;
   uint64_t subframes_drawn_ = 0;
   uint64_t subframes_skipped_ = 0;

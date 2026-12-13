@@ -838,20 +838,27 @@ bool GfxNatives::call(Thread& thread, uint32_t which) {
     break;
   case kEngineTickStart:
     if (engine_interp_) {
+      uint32_t mode = r[0];
+#if defined(__ANDROID__)
+      // Island Tour already draws each subframe. Use its keyed matrix calls alone,
+      // without blending command lists a second time or delaying display by a step.
+      static const bool direct_draw = std::getenv("CTRN_MPIT_DIRECT") != nullptr;
+      if (direct_draw && mode == 9u) mode = 2u;
+#endif
       // Only explicit r0 == 1 enables cmdlist_mode; legacy overrides (SM3DL/MK7/NSMB2) leave r0 untouched.
-      if (r[0] == 2u) engine_interp_->set_camera_at_send(true), engine_interp_->set_exact(true), engine_interp_->drawn_by_game();
+      if (mode == 2u) engine_interp_->set_camera_at_send(true), engine_interp_->set_exact(true), engine_interp_->drawn_by_game();
       // 8: as 2, the bone palettes the game copies whole into its list (no matrix call of its own) blended by the host
       // in each list run (Mario Sports Superstars)
-      if (r[0] == 8u) engine_interp_->set_camera_at_send(true), engine_interp_->set_exact(true), engine_interp_->drawn_by_game_palettes();
+      if (mode == 8u) engine_interp_->set_camera_at_send(true), engine_interp_->set_exact(true), engine_interp_->drawn_by_game_palettes();
       // 10: as 9, for a game whose step's picture is shown when it has waited for its list, a step after its draw as the
       // console: no hold; each image's list apart, run after all the step's draws (Pokemon Rumble World)
-      if (r[0] == 9u || r[0] == 10u) engine_interp_->set_camera_at_send(true), engine_interp_->set_exact(true), engine_interp_->drawn_by_game_but_matrices();
-      engine_interp_->set_hold_step(r[0] == 8u || r[0] == 9u);
-      engine_interp_->set_placed_by_step(r[0] == 10u);
+      if (mode == 9u || mode == 10u) engine_interp_->set_camera_at_send(true), engine_interp_->set_exact(true), engine_interp_->drawn_by_game_but_matrices();
+      engine_interp_->set_hold_step(mode == 8u || mode == 9u);
+      engine_interp_->set_placed_by_step(mode == 10u);
       // 3: a replayed command list (as 1) with one image per refresh of the display (New Super Mario Bros. 2
       // showed 180 images a second on a 144 Hz display)
-      if (r[0] == 3u) engine_interp_->set_exact(true);
-      thread.ctx.r[0] = engine_interp_->tick_start(r[0] == 1u || r[0] == 3u);
+      if (mode == 3u) engine_interp_->set_exact(true);
+      thread.ctx.r[0] = engine_interp_->tick_start(mode == 1u || mode == 3u);
       done = true;
     }
     break;
