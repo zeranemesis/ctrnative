@@ -690,6 +690,20 @@ int main(int argc, char** argv) {
   std::fflush(stdout);
 #if defined(_WIN32)
   timeBeginPeriod(1); // waits to the millisecond: audio frames are 4.9 ms
+  {
+    // Windows 11 lets a process with no window in view (minimised, covered, CTRN_HEADLESS) wait to 15.6 ms
+    // whatever it asked: the audio frames came three at a time, the game between them none. DKCR 3D's sound
+    // thread then saw three frames at once, started a voice whose buffers were still queued and froze. Kept
+    // to the millisecond in view or not
+#if !defined(PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION)
+#define PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION 0x4
+#endif
+    PROCESS_POWER_THROTTLING_STATE state{};
+    state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    state.ControlMask = PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+    state.StateMask = 0; // not ignored
+    SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state, sizeof state);
+  }
 #endif
   // CTRN_FIXED_STEP=1: the game's time is virtual, moved frame by frame and audio block by audio block: a run
   // replays the same (same inputs, same pictures), to compare two builds picture by picture

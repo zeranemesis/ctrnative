@@ -883,7 +883,11 @@ void Kernel::share_cores(Thread& self) {
   if (!core1_limit || !core_busy(1 - self.core)) return;
   const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now() - start_).count();
   const int64_t limit = std::min<uint32_t>(core1_limit, 100), cap = limit * 1000000; // its share of 100 ms
-  core1_share_ns_ = std::min(cap, core1_share_ns_ + (now_ns - core1_share_at_) * limit / 100);
+  // real time: a whole slice here was, on the console, that long of the system core's time too (both cores run at
+  // once), though the host ran it faster. Grown by real time alone, a core-1 worker DKCR 3D's main thread hands its
+  // jobs to and spins for (0x1156EC, 0x21AC40) got a slice after 13 ms of spinning: 11 game images a second
+  const int64_t spent = !virtual_ && self.core != 1 ? int64_t(cycles_ns(self.grant)) : 0;
+  core1_share_ns_ = std::min(cap, core1_share_ns_ + std::max(now_ns - core1_share_at_, spent) * limit / 100);
   core1_share_at_ = now_ns;
   if (self.core == 1) {
     core1_share_ns_ -= int64_t(cycles_ns(self.grant));
