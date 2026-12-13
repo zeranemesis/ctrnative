@@ -561,6 +561,19 @@ void Gsp::run_ring() {
 }
 
 
+void Gsp::cpu_flushed(uint32_t address, uint32_t size) {
+  if (threaded_ || deferring(engine_interp_)) {
+    Job job{};
+    job.id = 0x108, job.d[0] = physical(address), job.d[1] = size;
+    { std::lock_guard<std::mutex> hold(jobs_mutex_); jobs_.push_back(job), ++pending_, image_over_.store(false, std::memory_order_relaxed); }
+    jobs_wake_.notify_one();
+  } else {
+    Timed t{kind_seconds[1]};
+    pn_cpu_flushed(engine_, physical(address), size);
+  }
+}
+
+
 void Gsp::vblank() {
   TimedEngine timed{*this};
   Timed refresh{kind_seconds[4]};

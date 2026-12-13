@@ -511,7 +511,11 @@ int main(int argc, char** argv) {
       // CTRN_UNCACHED=1: no surfaces kept on the GPU, every one read back (4 times slower; captures
       // work either way, each copies its screen back from the GPU first)
       &memory,
-      (std::getenv("CTRN_UNCACHED") ? 0 : PN_CACHE_SURFACES) | (std::getenv("CTRN_FIXED_STEP") ? 0 : PN_ASYNC_PIPELINES),
+      // CTRN_TRUST_FLUSHES=1 (a game's game.env): decoded textures kept until the game flushes its cache over them (GSP's
+      // FlushDataCache, the kernel's Store/FlushProcessDataCache), as the console's GPU sees only what was flushed;
+      // otherwise forgotten at each command list and hashed again (Animal Crossing: Welcome amiibo, 0.25 ms an image)
+      (std::getenv("CTRN_UNCACHED") ? 0 : PN_CACHE_SURFACES) | (std::getenv("CTRN_FIXED_STEP") ? 0 : PN_ASYNC_PIPELINES) |
+          (std::getenv("CTRN_TRUST_FLUSHES") && !std::getenv("CTRN_UNCACHED") ? PN_TRUST_CPU_WRITES : 0),
       message, sizeof message);
   if (!engine) {
     std::fprintf(stderr, "picanative: %s\n", message);
@@ -667,6 +671,7 @@ int main(int argc, char** argv) {
   services.language = console_language(rom.regions); // the player's language, as a console of the game's region has it
   services.region = console_region(rom.regions);
   host::Gsp gsp(kernel, engine);
+  if (std::getenv("CTRN_TRUST_FLUSHES")) kernel.on_cache_flushed = [&gsp](uint32_t address, uint32_t size) { gsp.cpu_flushed(address, size); };
   host::EngineInterp engine_interp(memory);
   gfx_natives.set_engine_interp(&engine_interp);
   gsp.set_engine_interp(&engine_interp);

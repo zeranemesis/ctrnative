@@ -52,6 +52,8 @@ public:
   // the screens refresh: the pictures set for them are taken, a ring held for
   // it runs, the vertical blank interrupts go out (with the kernel's lock)
   void vblank();
+  // the game's own cache flush (the kernel's): as its FlushDataCache, in its place among the lists
+  void cpu_flushed(uint32_t address, uint32_t size);
   // seconds spent in the GPU's requests and refreshes (picanative's work, with the kernel's lock)
   double engine_seconds = 0;
   // the longest of them and how many took over 8 ms, since the host last read them: what holds a picture back

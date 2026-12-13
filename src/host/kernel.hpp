@@ -170,6 +170,8 @@ public:
   std::function<bool(uint32_t address)> on_missing_code;
   // the instruction cache invalidated over [address, address + size) (svc 0x93, 0x94): code written may run now
   std::function<void(uint32_t address, uint32_t size)> on_code_written;
+  // the game's Store/FlushProcessDataCache (address, size): what its CPU wrote, for the GPU to see
+  std::function<void(uint32_t address, uint32_t size)> on_cache_flushed;
   bool game_code(uint32_t address) const { return address >= code_.text && address < code_.end; }
   // what the game asked of the 3DS system: svcs by number and return address,
   // service requests by service and command (what is left to make native)

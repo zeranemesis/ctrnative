@@ -2216,6 +2216,8 @@ void Kernel::svc(Thread& self, uint32_t number) {
     return;
   }
   case 0x52: case 0x53: case 0x54: // Invalidate, Store, FlushProcessDataCache: no caches between the code and memory here
+    // Store and Flush (process, address, size): what the CPU wrote handed to the GPU, as GSP's FlushDataCache
+    if (number != 0x52 && on_cache_flushed && r[2]) on_cache_flushed(r[1], r[2]);
     r[0] = kOk;
     break;
   case 0x2E: // SendSyncRequest1: a stub of the console's kernel, Luma leaves it (old Luma's GetCFWInfo, which CTGP-7's

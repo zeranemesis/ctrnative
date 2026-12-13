@@ -1009,6 +1009,14 @@ def natives_source(found, cursor=None):
     return "\n".join(out)
 
 
+# a game's own host settings, in its game.env and the launch's environment (checked on that game only):
+# CTRN_TRUST_FLUSHES: textures kept until the game flushes its cache over them (Animal Crossing: Welcome amiibo, 78
+# captures from the train to the town the same as without, 2 images a second more walking)
+GAME_ENV = {
+    0x0004000000198F00: {"CTRN_TRUST_FLUSHES": "1"},  # Animal Crossing: New Leaf - Welcome amiibo (EUR)
+}
+
+
 # Verified native engine-level decoupled high-FPS overrides (30/60 Hz logic + live Original/60/120/144 FPS rendering).
 # Stored under tools/engine_overrides/<TITLE_ID>.c and installed automatically into <game>/natives/.
 ENGINE_PROFILES = {
@@ -1352,6 +1360,7 @@ def main():
         env_lines.append(f"CTRN_COMMAND_CURSOR={cursor:08X}\n")
     if engine_profile is not None:
         env_lines.append(f"CTRN_ENGINE_TICK_HZ={engine_profile[1]}\n")
+    env_lines += [f"{k}={v}\n" for k, v in GAME_ENV.get(title_id, {}).items()]
     (game / "game.env").write_text("".join(env_lines), newline="\n")
     # only the natives checked on this game (a game works first): CTRN_ALL_NATIVES=1 takes them all, to check them
     checked = CHECKED_NATIVES.get(title_id, set())
@@ -1462,6 +1471,8 @@ def main():
     env = dict(os.environ)
     if engine_profile is not None:
         env.setdefault("CTRN_ENGINE_TICK_HZ", str(engine_profile[1]))
+    for k, v in GAME_ENV.get(title_id, {}).items():
+        env.setdefault(k, v)
     fps_choice = args.fps or env.get("CTRN_FPS")
     if fps_choice is not None:
         fps_norm = str(fps_choice).strip().lower()
