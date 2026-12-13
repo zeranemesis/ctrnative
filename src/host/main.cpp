@@ -1375,7 +1375,12 @@ int main(int argc, char** argv) {
       }
     }
     if (engine_shots && look && shot_every) {
-      const uint64_t cur_f = engine_frame_counter.load(std::memory_order_relaxed);
+      // the step's own image named by its step's frame, as the images before it: shown after the frame count moved on
+      // (Animal Crossing: Welcome amiibo's, after its refresh wait), it sorted before them, a step behind
+      static uint64_t step_f = 0;
+      const uint64_t now_f = engine_frame_counter.load(std::memory_order_relaxed);
+      const uint64_t cur_f = is_last && step_f ? step_f : now_f;
+      step_f = is_last ? 0 : now_f;
       // CTRN_SHOT_BURST=n: the images of n frames in a row from each shot frame (bench-ref\saccades.py)
       static const uint64_t burst = std::getenv("CTRN_SHOT_BURST") ? std::strtoull(std::getenv("CTRN_SHOT_BURST"), nullptr, 10) : 0;
       if (cur_f >= shot_start && cur_f > 0 &&
@@ -1386,7 +1391,6 @@ int main(int argc, char** argv) {
         pn_window_shot(look, screens.data(), (shot_dir + name).c_str());
       }
     }
-    (void)is_last;
   });
   auto rate_since = std::chrono::steady_clock::now();
   double idle_at = 0, engine_at = 0;

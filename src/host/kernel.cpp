@@ -1942,6 +1942,17 @@ void Kernel::svc(Thread& self, uint32_t number) {
     // did not reach a budget exit: the refresh was not counted during it, a step in three one refresh short
     static const bool tick_yield = std::getenv("CTRN_NO_TICK_YIELD") == nullptr; // CTRN_NO_TICK_YIELD=1: not, for diagnosis
     if (tick_yield && fibers_ && !virtual_ && (poked_ || Clock::now() >= check_at_)) give_way(self, lock);
+    // fixed step: the same once the loop's time (its calls' cost) reaches the host's turn: the slice's instructions so far
+    // charged, the refresh comes and its thread runs. Without it Gates to Infinity's 17 ms spin saw no refresh, its
+    // present thought itself late one step in two: 40 steps a second instead of the console's 30
+    if (tick_yield && virtual_ && !still_for(self)) {
+      const int32_t left = std::clamp<int32_t>(c.budget, 0, self.grant);
+      if (vt_ns_ + cycles_ns(self.grant - left) >= target_ns_) {
+        self.grant -= left; // spend_slice charges what ran
+        spend_slice(self, lock);
+        c.budget = self.grant;
+      }
+    }
     break;
   }
   case 0x2D: { // ConnectToPort(_, name) -> handle

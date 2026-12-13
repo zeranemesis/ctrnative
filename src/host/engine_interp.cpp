@@ -561,6 +561,10 @@ uint32_t EngineInterp::plan_tick(bool single) {
   }
   if (tick_alphas_.empty()) tick_alphas_.push_back(1.0f);
   else if (tick_alphas_.back() >= 0.98f) tick_alphas_.back() = 1.0f;
+  else if (single_steps_ == 0) // no refresh at the step's end: the last one an image between the two steps as the others, the
+    // step's own drawn after it, not shown (shown at 0.83 of the step, Gates to Infinity's walk was a pixel ahead there
+    // and still at the next step's first; while the images are capped, as before)
+    tick_alphas_.push_back(1.0f), hidden_last_ = true;
   return static_cast<uint32_t>(tick_alphas_.size());
 }
 
@@ -1837,6 +1841,9 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
   };
   static thread_local std::vector<MovedM34> moved_m34;
   moved_m34.clear();
+  // the earlier ones found again as they were (a matrix that did not move): no other's to take (below)
+  static thread_local std::vector<uint64_t> kept_m34;
+  kept_m34.clear();
 
   auto is_affine_row3 = [](const float r[4]) {
     return std::fabs(r[0]) < 1e-4f && std::fabs(r[1]) < 1e-4f && std::fabs(r[2]) < 1e-4f &&
@@ -2174,6 +2181,7 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
             const Mtx34* prev = !is_last_ ? prev_cl_mtx34_.find(key) : nullptr;
             if (prev && std::memcmp(prev->m, cur, sizeof cur) == 0) {
               // Static matrix: copy already-decomposed Mtx34 directly into curr_cl_mtx34_ (0 decompose!)
+              kept_m34.push_back(key);
               ++cmdlist_hits_;
               ++hits_in_pass;
               if (record_curr) curr_cl_mtx34_.emplace_or_assign(key, *prev);
@@ -2422,6 +2430,14 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
     auto earlier = [&](uint64_t base, int ord) -> const Mtx34* {
       return ord < 0 ? nullptr : prev_cl_mtx34_.find(base ^ (uint64_t(static_cast<uint32_t>(ord)) * kOrd));
     };
+    std::sort(kept_m34.begin(), kept_m34.end());
+    // one of another order: not one still there as it was (an object appearing next to one that stayed: Gates to
+    // Infinity's dungeon, a new one drawn sliding from the next square, a dark streak)
+    auto earlier_free = [&](uint64_t base, int ord) -> const Mtx34* {
+      return ord < 0 || std::binary_search(kept_m34.begin(), kept_m34.end(), base ^ (uint64_t(static_cast<uint32_t>(ord)) * kOrd))
+                 ? nullptr
+                 : earlier(base, ord);
+    };
     auto apart = [](const float a[3][4], const float b[3][4], const float* less = nullptr) {
       const float dx = a[0][3] - b[0][3] - (less ? less[0] : 0.0f), dy = a[1][3] - b[1][3] - (less ? less[1] : 0.0f),
                   dz = a[2][3] - b[2][3] - (less ? less[2] : 0.0f);
@@ -2467,7 +2483,7 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
           float best = INFINITY;
           int best_ord = 0;
           for (int k = -8; k <= 8; ++k)
-            if (const Mtx34* other = earlier(base, static_cast<int>(m.ord) + k))
+            if (const Mtx34* other = earlier_free(base, static_cast<int>(m.ord) + k))
               if (const float d = apart(m.cur, other->m); d < best) prev = other, best = d, best_ord = static_cast<int>(m.ord) + k;
           if (prev && best > 0.25f * room(base, best_ord, *prev)) prev = nullptr;
           for (size_t o = n > from + 16 ? n - 16 : from; prev && o < to && o <= n + 16; ++o) // another that moved (of the places around) is nearer to it: theirs
