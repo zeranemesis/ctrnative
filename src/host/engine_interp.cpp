@@ -325,6 +325,14 @@ uint32_t EngineInterp::tick_start(bool cmdlist_mode) {
     active_baked_patches_.clear();
   }
   const auto now = Clock::now();
+  // the game's own word on its step's length (native 81: 1 to 3 refreshes), taken at once, in fixed step too: Fire
+  // Emblem Awakening's menus step 30 times a second, its map 60; measured, the change came 24 steps late, never in
+  // fixed step, and on Android not at all to a slower rate than the one it started with
+  if (told_q_ >= 1 && told_q_ <= 3 && static_cast<int>(60.0 / native_tick_hz_ + 0.5) != static_cast<int>(told_q_)) {
+    native_tick_hz_ = 60.0 / told_q_;
+    image_cap_ = 0, single_steps_ = 0, same_q_ = 0;
+    set_target_hz(target_hz());
+  }
   if (ticks_ > 0 && !fixed_step_) {
     const double dt = std::chrono::duration<double>(now - tick_time_).count();
     if (dt > 0.008 && dt < 0.050) tick_period_s_ = std::clamp(tick_period_s_ * 0.85 + dt * 0.15, 0.0120, 0.0360);
@@ -337,7 +345,7 @@ uint32_t EngineInterp::tick_start(bool cmdlist_mode) {
     // end (its last image done a refresh before): one the host was too slow for is no other rate.
     // CTRN_ENGINE_TICK_FIXED=1: the rate it was started with, always.
     static const bool tick_fixed = std::getenv("CTRN_ENGINE_TICK_FIXED") != nullptr;
-    if (exact_ && !tick_fixed && dt < 0.25) {
+    if (exact_ && !tick_fixed && !told_q_ && dt < 0.25) {
       const int64_t period_ns = refresh_period_ns_.load(std::memory_order_relaxed);
       const double refresh_s = period_ns > 0 ? static_cast<double>(period_ns) * 1e-9 : 1.0 / 59.834;
       const int q = static_cast<int>(dt / refresh_s + 0.5), now_q = static_cast<int>(60.0 / native_tick_hz_ + 0.5);

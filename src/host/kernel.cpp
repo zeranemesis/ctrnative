@@ -1026,8 +1026,9 @@ void Kernel::advance_to(uint64_t ns, std::unique_lock<std::mutex>& lock) {
   for (uint64_t seen = ~0ull; !(reached = reached_.wait_for(lock, std::chrono::seconds(20), host_turn)) && vt_ns_ != seen;)
     seen = vt_ns_;
   if (!reached) {
-    std::fprintf(stderr, "[kernel] fixed step: game time still for 20 s, thread %u at %08x lr %08x still running\n",
-                 running_ ? running_->id : 0u, running_pc(), running_ ? running_->ctx.r[14] : 0u);
+    std::fprintf(stderr, "[kernel] fixed step: game time still for 20 s, thread %u at %08x lr %08x still running%s\n",
+                 running_ ? running_->id : 0u, running_pc(), running_ ? running_->ctx.r[14] : 0u,
+                 time_still_ ? " (its time held for an image drawn between two steps)" : "");
     stop("fixed step stalled");
   }
   // until the next advance_to: the host's signals (refresh, GSP, HID, audio) all land before a game thread runs.

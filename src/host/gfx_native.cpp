@@ -830,6 +830,9 @@ bool GfxNatives::call(Thread& thread, uint32_t which) {
   case kEngineBottomKept:
     if (engine_interp_) engine_interp_->set_bottom_kept(), done = true;
     break;
+  case kEngineStepRefreshes:
+    if (engine_interp_) engine_interp_->set_step_refreshes(r[0]), done = true;
+    break;
   case kEngineStepWait:
     if (engine_interp_) engine_interp_->step_waiting(r[0], r[1]), done = true;
     break;

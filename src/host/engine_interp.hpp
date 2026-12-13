@@ -112,6 +112,8 @@ public:
   // still had its list to start, and the game, waiting for the next one, lost a whole refresh all the same.
   // the game's override draws the bottom screen at a step's last image only (native 75): the host shows the last
   // bottom picture made, not the one of the buffers the game swaps to
+  // the game's step, as many refreshes long (native 81): its rate from the next step on, not measured
+  void set_step_refreshes(uint32_t q) { told_q_ = q; }
   void set_bottom_kept() { bottom_kept_.store(true, std::memory_order_relaxed); }
   bool bottom_kept() const { return enabled() && bottom_kept_.load(std::memory_order_relaxed); }
   // the game's override puts each image back in the buffers the game will swap to a step later (native 54, r0 = 7):
@@ -315,6 +317,7 @@ private:
   bool step_told_ = false; // this game's override calls step_waiting()
   std::atomic<bool> bottom_kept_{false}, top_made_{false};
   float told_ms_ = 0;
+  uint32_t told_q_ = 0;
   uint32_t told_counted_ = 0, told_needed_ = 0; // the game's own count of refreshes since its last step, and a step's
   std::atomic<int64_t> told_ns_{0};
   std::atomic<int64_t> refresh_due_ns_{0}, refresh_period_ns_{0};

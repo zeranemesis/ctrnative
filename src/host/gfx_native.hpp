@@ -88,6 +88,7 @@ public:
     kEngineRows3Keyed = 77, // kEngineRows3 for a matrix sent from a copy on the stack: r3 the name it is followed by
     kEngineRows3DataKeyed = 78, // the same for kGfxRows3Data (no header)
     kEngineAhead = 79, // r0 0: does the game draw an image while the one before's list runs (CTRN_ENGINE_AHEAD)? 1: it goes to wait for that list
+    kEngineStepRefreshes = 81, // r0: how many refreshes the game's step lasts (1 to 3), told by the game (EngineInterp::set_step_refreshes)
     kEngineQuietJob = 80, // r0: 8 words, a request of the GPU's queue (id, its 7 words), run now without its interrupts (Gsp::run_quiet)
   };
 
