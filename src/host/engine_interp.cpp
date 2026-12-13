@@ -1949,7 +1949,9 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
       const uint32_t samples = std::min(nverts, 32u);
       for (uint32_t s = 0; s < samples; ++s) {
         const uint8_t* p = cur + uint64_t{s} * nverts / samples * stride;
-        for (uint32_t b = 0; b < size; ++b) h = (h ^ p[b]) * 0x100000001B3ull;
+        uint32_t b = 0; // by words (a quarter of the multiplies): only ever compared with itself a step later
+        for (uint32_t w; b + 4u <= size; b += 4u) std::memcpy(&w, p + b, 4), h = (h ^ w) * 0x100000001B3ull;
+        for (; b < size; ++b) h = (h ^ p[b]) * 0x100000001B3ull;
       }
       const bool moved = prev->phys != phys || (prev->hash && prev->hash != h);
       if (g_moved_dbg_on && record_curr) ++g_moved_dbg[6u << 8 | (prev->phys != phys ? 2u : moved ? 1u : 0u)][0];
