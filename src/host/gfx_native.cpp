@@ -853,6 +853,8 @@ bool GfxNatives::call(Thread& thread, uint32_t which) {
       // 10: as 9, for a game whose step's picture is shown when it has waited for its list, a step after its draw as the
       // console: no hold; each image's list apart, run after all the step's draws (Pokemon Rumble World)
       if (mode == 9u || mode == 10u) engine_interp_->set_camera_at_send(true), engine_interp_->set_exact(true), engine_interp_->drawn_by_game_but_matrices();
+      // 11: as 2, the list pass blending only the colours, panel blocks and vertex arrays (Yo-kai Watch's fades)
+      if (mode == 11u) engine_interp_->set_camera_at_send(true), engine_interp_->set_exact(true), engine_interp_->drawn_by_game_vectors();
       engine_interp_->set_hold_step(mode == 8u || mode == 9u);
       engine_interp_->set_placed_by_step(mode == 10u);
       // 3: a replayed command list (as 1) with one image per refresh of the display (New Super Mario Bros. 2

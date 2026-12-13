@@ -2165,10 +2165,10 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
         const bool is_f24 = !cur_f32;
         const uint32_t wpr = is_f24 ? 3u : 4u;
         const uint32_t nvec4 = (nwords % wpr == 0u) ? (nwords / wpr) : 0u;
-        const bool mtx_ours = !palettes_only_ || (but_matrices_ && !placed_at_.count(cur_phys + static_cast<uint32_t>(i * 4u)));
+        const bool mtx_ours = !palettes_only_ || (but_matrices_ && !vectors_only_ && !placed_at_.count(cur_phys + static_cast<uint32_t>(i * 4u)));
         const bool is_m34 = mtx_ours && (nvec4 == 3u);
         const bool is_m44 = mtx_ours && (nvec4 == 4u);
-        const bool is_pal = (nvec4 >= 6u && nvec4 <= 96u && (nvec4 % 3u) == 0u);
+        const bool is_pal = !vectors_only_ && (nvec4 >= 6u && nvec4 <= 96u && (nvec4 % 3u) == 0u);
         const bool is_vec = (!palettes_only_ || but_matrices_) && (vec_mask & 1) && (nvec4 == 1u || nvec4 == 2u);
         const bool is_blk = (!palettes_only_ || but_matrices_) && (vec_mask & 4) && !is_f24 && nvec4 >= 5u && nvec4 <= 32u && !is_pal;
         if (g_moved_dbg_on && build_cache && !(is_m34 || is_m44 || is_pal || is_vec || is_blk)) ++g_moved_dbg[4u << 8 | (nwords & 0xFFu)][1];

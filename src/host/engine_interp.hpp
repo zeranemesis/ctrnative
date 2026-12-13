@@ -66,9 +66,13 @@ public:
   void set_exact(bool on) { exact_ = on; }
   // a step whose images the game draws itself: the lists are not paired by rank any more (left on by a replayed step
   // before it, the pairing placed the matrices of the images drawn a second time, one step late)
-  void drawn_by_game() { cmdlist_mode_ = false, palettes_only_ = false, but_matrices_ = false; }
+  void drawn_by_game() { cmdlist_mode_ = false, palettes_only_ = false, but_matrices_ = false, vectors_only_ = false; }
   // the game draws each image and the lists run go through the list pass for their bone palettes only (native 51, 8)
-  void drawn_by_game_palettes() { cmdlist_mode_ = true, palettes_only_ = true, but_matrices_ = false, pure_replay_ = false; }
+  void drawn_by_game_palettes() { cmdlist_mode_ = true, palettes_only_ = true, but_matrices_ = false, vectors_only_ = false, pure_replay_ = false; }
+  // the game draws each image, every matrix and palette placed by the natives, and the list pass blends only what the
+  // game writes once a step that no native sees: the 1-2 vec4 uniforms (fades), the panel blocks and the vertex arrays
+  // (native 51, 11: Level-5's Yo-kai Watch, its fades a colour sent once a step)
+  void drawn_by_game_vectors() { drawn_by_game_palettes(), but_matrices_ = true, vectors_only_ = true; }
   // the same, the list pass blending all but the 3x4 and 4x4 matrices (native 51, 9): the vertex arrays, vectors and
   // panel blocks the game writes once a step (Mario Party The Top 100's ropes), and the matrices the game copies into
   // its list itself (a one-bone palette, its size a 3x4's); the ones the natives write are theirs to place
@@ -361,6 +365,7 @@ private:
   bool cmdlist_mode_ = false;
   bool palettes_only_ = false; // the list pass blends the bone palettes only, the rest placed by the game's draw
   bool but_matrices_ = false;  // with palettes_only_: the list pass blends all but the matrices the natives placed
+  bool vectors_only_ = false;  // with but_matrices_: no matrix nor palette blended by the list pass (native 51, 11)
   std::atomic<bool> hold_step_{false}; // set_hold_step (read by the pacer's thread)
   std::unordered_set<uint32_t> placed_at_; // but_matrices_: where in the list (physical) the natives put this image's matrices
   bool placed_by_step_ = false;            // set_placed_by_step: placed_at_ holds the whole step's
