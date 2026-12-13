@@ -214,6 +214,20 @@ void EngineInterp::interp_mtx34(const Mtx34& a, const Mtx34& b, float alpha, flo
       return;
     }
   }
+  // a 2D picture on whole pixels (no turn, its size and x, y whole numbers at both steps): on its way, on whole pixels
+  // still (Mini-Land's hint text, 128 x 32, rising a pixel every third step: at 106.4 its letters showed grey)
+  const auto on_pixels = [](const float (*m)[4]) {
+    for (int i = 0; i < 3; ++i)
+      for (int k = 0; k < 4; ++k)
+        if ((k < 3 && k != i && m[i][k] != 0.0f) || ((i < 2 || k < 3) && m[i][k] != std::floor(m[i][k]))) return false;
+    return true;
+  };
+  if (on_pixels(a.m) && on_pixels(b.m) && a.m[0][0] == b.m[0][0] && a.m[1][1] == b.m[1][1] && a.m[2][2] == b.m[2][2]) {
+    std::memcpy(out, b.m, sizeof a.m);
+    for (int i = 0; i < 3; ++i) out[i][3] = a.m[i][3] + (b.m[i][3] - a.m[i][3]) * alpha;
+    out[0][3] = std::round(out[0][3]), out[1][3] = std::round(out[1][3]); // its depth as it goes
+    return;
+  }
   if (a.rigid && b.rigid && a.mirrored == b.mirrored) {
     float dotq = std::fabs(a.q.x * b.q.x + a.q.y * b.q.y + a.q.z * b.q.z + a.q.w * b.q.w);
     if (dotq < 0.50f) { // > 120 deg jump = camera cut or actor respawn -> snap cleanly
