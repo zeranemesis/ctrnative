@@ -2083,7 +2083,10 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
           else vr[r - 0x200u] = (vr[r - 0x200u] & ~bits) | ((k ? ws[i + 1u + k] : first) & bits);
         }
       }
-      if (reg == 0x2C0u) {
+      // a command writing 0x2C0 on to 0x2C1.. (consecutive): the index, then the data (Donkey Kong Country Returns 3D's
+      // [index, 0x804F02C0, a vec4] for each row of its matrices): the data as a write of 0x2C1
+      const bool lead = reg == 0x2C0u && consec && extra >= 3u && extra <= 8u;
+      if (reg == 0x2C0u && !lead) {
         cur_f32 = (first >> 31) != 0;
         cur_reg = first & 0xFFu;
       } else if (reg == 0x22Eu || reg == 0x22Fu) {
@@ -2102,8 +2105,11 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
           }
         }
         if (jumped) break;
-      } else if (reg >= 0x2C1u && reg <= 0x2C8u && (!consec || (reg + extra <= 0x2C8u))) {
-        const uint32_t nwords = extra + 1u;
+      } else if (lead || (reg >= 0x2C1u && reg <= 0x2C8u && (!consec || (reg + extra <= 0x2C8u)))) {
+        if (lead) cur_f32 = (first >> 31) != 0, cur_reg = first & 0xFFu;
+        const uint32_t nwords = lead ? extra : extra + 1u;
+        const uint32_t dfirst = lead ? ws[i + 2u] : first; // the data's first word; word k after it at ws[dbase + k]
+        const uint32_t dbase = lead ? i + 2u : i + 1u;
         const bool is_f24 = !cur_f32;
         const uint32_t wpr = is_f24 ? 3u : 4u;
         const uint32_t nvec4 = (nwords % wpr == 0u) ? (nwords / wpr) : 0u;
@@ -2123,15 +2129,15 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
             base_key = (base_key ^ (address & 0x0FFFFFFFu)) * 0x9E3779B97F4A7C15ull;
           const uint32_t ord = cl_seq_.next_seq(base_key);
           const uint64_t key = base_key ^ (uint64_t{ord} * 0x9E3779B97F4A7C15ull);
-          const uint32_t phys_w0 = cur_phys + static_cast<uint32_t>(i * 4u);
-          const uint32_t phys_rest = cur_phys + static_cast<uint32_t>((i + 2u) * 4u);
+          const uint32_t phys_w0 = cur_phys + static_cast<uint32_t>((lead ? dbase : dbase - 1u) * 4u);
+          const uint32_t phys_rest = cur_phys + static_cast<uint32_t>((dbase + 1u) * 4u);
 
           auto decode_rows = [&](float* out_rows) {
             if (is_f24) {
               for (uint32_t r = 0; r < nvec4; ++r) {
-                const uint32_t s0 = (r == 0u) ? first : ws[i + 1u + r * 3u];
-                const uint32_t s1 = ws[i + 1u + r * 3u + 1u];
-                const uint32_t s2 = ws[i + 1u + r * 3u + 2u];
+                const uint32_t s0 = (r == 0u) ? dfirst : ws[dbase + r * 3u];
+                const uint32_t s1 = ws[dbase + r * 3u + 1u];
+                const uint32_t s2 = ws[dbase + r * 3u + 2u];
                 out_rows[r * 4u + 0u] = decode_f24(s2 & 0xFFFFFFu);
                 out_rows[r * 4u + 1u] = decode_f24(((s1 & 0xFFFFu) << 8) | (s2 >> 24));
                 out_rows[r * 4u + 2u] = decode_f24(((s0 & 0xFFu) << 16) | (s1 >> 16));
@@ -2142,7 +2148,7 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
             for (uint32_t r = 0; r < nvec4; ++r) {
               for (uint32_t c = 0; c < 4u; ++c) {
                 const uint32_t widx = r * 4u + (3u - c);
-                const uint32_t w = (widx == 0u) ? first : ws[i + 1u + widx];
+                const uint32_t w = (widx == 0u) ? dfirst : ws[dbase + widx];
                 std::memcpy(&out_rows[r * 4u + c], &w, 4);
               }
             }

@@ -886,7 +886,11 @@ void Kernel::share_cores(Thread& self) {
   // real time: a whole slice here was, on the console, that long of the system core's time too (both cores run at
   // once), though the host ran it faster. Grown by real time alone, a core-1 worker DKCR 3D's main thread hands its
   // jobs to and spins for (0x1156EC, 0x21AC40) got a slice after 13 ms of spinning: 11 game images a second
-  const int64_t spent = !virtual_ && self.core != 1 ? int64_t(cycles_ns(self.grant)) : 0;
+  // In fixed step the game's time grows it, not the images drawn between two steps (set_time_still): the console
+  // has none, its core-1 threads run no more for them. CTRN_CORE1_DRAWS=1 (Donkey Kong Country Returns 3D, whose draw
+  // hands work to its core-1 worker and spins for it): that draw's slices count, or the worker never ran
+  static const bool core1_draws = std::getenv("CTRN_CORE1_DRAWS") != nullptr;
+  const int64_t spent = (!virtual_ || (core1_draws && still_for(self))) && self.core != 1 ? int64_t(cycles_ns(self.grant)) : 0;
   core1_share_ns_ = std::min(cap, core1_share_ns_ + std::max(now_ns - core1_share_at_, spent) * limit / 100);
   core1_share_at_ = now_ns;
   if (self.core == 1) {
