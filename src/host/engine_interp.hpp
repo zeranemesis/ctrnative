@@ -360,6 +360,7 @@ private:
   bool noted() const { return is_last_ || exact_; }
   std::vector<float> tick_alphas_;
   bool hidden_last_ = false, prev_hidden_ = false;
+  int shown_sub_ = -1; // the step's last image shown, -1 at the step's start
   double display_phase_ = 0.0; // where the display's next refresh falls in the next step (of a step); 0: not yet
   uint32_t plan_tick(bool single);
   bool cmdlist_mode_ = false;

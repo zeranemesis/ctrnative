@@ -842,7 +842,10 @@ void EngineInterp::subframe_present(int mode) {
 #endif
   }
   // the step's last image when no refresh of the display falls on it: drawn, never shown
-  const bool hidden = is_last_ && hidden_last_;
+  // shown all the same when the images just before it were given up (skipped to the last, or not drawn: London 2012's match,
+  // 2 images of 5 fit): hidden, the screen kept the step's second image for three refreshes
+  const bool hidden = is_last_ && hidden_last_ && shown_sub_ + 2 >= static_cast<int>(cur_count_);
+  shown_sub_ = is_last_ ? -1 : static_cast<int>(cur_sub_idx_);
   if (mode > 0 && mode != 3) {
     if (on_present_ && !hidden) on_present_(alpha_, is_last_, mode);
   } else {
