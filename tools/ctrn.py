@@ -1014,6 +1014,10 @@ def natives_source(found, cursor=None):
 # captures from the train to the town the same as without, 2 images a second more walking)
 GAME_ENV = {
     0x0004000000198F00: {"CTRN_TRUST_FLUSHES": "1"},  # Animal Crossing: New Leaf - Welcome amiibo (EUR)
+    # the GPU's work on a thread of its own: the game's next image prepared meanwhile (PC, real time: 131-133 -> 143.7;
+    # Rio's 110 m 134.9 -> 143.9)
+    0x00040000001BFB00: {"CTRN_GPU_THREAD": "1"},  # Metroid: Samus Returns (EUR)
+    0x000400000017E300: {"CTRN_GPU_THREAD": "1"},  # Mario & Sonic at the Rio 2016 Olympic Games (EUR)
 }
 
 
