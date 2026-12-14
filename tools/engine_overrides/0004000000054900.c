@@ -344,20 +344,28 @@ static void lon_added(Context *ctx) {
     /* the scene's commands copied into the other list's buffer's second half while there is room (the step before's
        list, run and waited for: free till the next step's draw gets there), else into this one's */
     const uint32_t other = g_lon_other != list ? g_lon_other : 0u;
-    const uint32_t other_base = other ? mem_read32(ctx, other + 4u) : 0u, other_room = other ? mem_read32(ctx, other + 8u) : 0u;
+    uint32_t other_base = other ? mem_read32(ctx, other + 4u) : 0u; const uint32_t other_room = other ? mem_read32(ctx, other + 8u) : 0u;
     uint32_t other_at = other_room / 2u; /* its first half left to the game, which binds it at this frame's end */
     g_lon_other = list;
     /* the room an image takes (its commands and the scene's copied): the step's whole list's at first, then the last
        image's; an image only drawn where that is left, the game's draw never running past the list's buffer */
     uint32_t need = used + (other ? 0x8000u : 0x30000u);
-    for (uint32_t sub = 0; sub + 1u < g_lon_count && at + need <= room && cursor >= base; ++sub) {
+    /* where an image writes: this list's buffer, then, once full, the other list's second half (a match of tennis:
+       160 KiB a step and as much an image, one added image only in the 512 KiB, 33 images a second) */
+    uint32_t wbase = base, wroom = room;
+    for (uint32_t sub = 0; sub + 1u < g_lon_count && cursor >= base; ++sub) {
+        if (at + need > wroom) {
+            if (wbase != base || !other_base || other_at + need > other_room) break;
+            wbase = other_base, wroom = other_room, at = (other_at + 0xFFu) & ~0xFFu, other_base = 0u;
+            mem_write32(ctx, list + 4u, wbase), mem_write32(ctx, list + 8u, wroom);
+        }
         const uint32_t from = at;
         ctx->r[0] = sub;
         ctx->r[1] = g_lon_count;
         ctx->r[12] = 52u;
         SVC(LON_TOP, 0xF0u);
         mem_write32(ctx, list + 0xCu, at), mem_write32(ctx, list + 0x14u, at);
-        mem_write32(ctx, LON_CURSOR, base + at);
+        mem_write32(ctx, LON_CURSOR, wbase + at);
         for (uint32_t i = 0; i < g_lon_toggle_n; ++i) mem_write32(ctx, g_lon_toggle[i], g_lon_toggle_v1[i]);
         ++g_lon_gen;
         g_lon_inner = 1u, g_lon_draw = 1u;
@@ -367,7 +375,7 @@ static void lon_added(Context *ctx) {
         if (!ok) return;
         if (g_lon_learn && sub == 0u) lon_snap(ctx, 2), lon_learned(), g_lon_learn = 0u;
         const uint32_t n = mem_read32(ctx, list + 0x20u), arr = mem_read32(ctx, list + 0x18u);
-        const uint32_t end = mem_read32(ctx, LON_CURSOR) - base;
+        const uint32_t end = mem_read32(ctx, LON_CURSOR) - wbase;
         const uint32_t mine = n > own_n ? n - own_n : 0u;
         uint32_t *kept = g_lon_kept[g_lon_pending];
         for (uint32_t i = 0; i < mine && mine <= MSL_REQS; ++i)
@@ -375,14 +383,14 @@ static void lon_added(Context *ctx) {
                 kept[i * MSL_REQ_WORDS + w] = mem_read32(ctx, arr + ((own_n + i) * MSL_REQ_WORDS + w) * 4u);
         mem_write32(ctx, list + 0x20u, own_n);
         mem_write8(ctx, MSL_G_NNGX + 0x11u, n11), mem_write8(ctx, MSL_G_NNGX + 0x12u, n12), mem_write8(ctx, MSL_G_NNGX + 0x18u, n18);
-        if (!mine || mine > MSL_REQS || mem_read32(ctx, list + 0x2Cu) != 0x300u || end >= room || !lon_jobs(ctx, kept, mine))
+        if (!mine || mine > MSL_REQS || mem_read32(ctx, list + 0x2Cu) != 0x300u || end >= wroom || !lon_jobs(ctx, kept, mine))
             break; /* not a list laid out as this game's: the images before the last left out */
         at = (end + 0xFFu) & ~0xFFu;
         /* the commands the draw built outside the list's buffer: copied past the image's own, as they are now */
         int fits = 1;
         for (uint32_t i = 0; i < mine && fits; ++i) {
             uint32_t *r = kept + i * MSL_REQ_WORDS;
-            if ((r[0] & 0xFFu) != 1u || (r[1] >= base && r[1] < base + room)) continue;
+            if ((r[0] & 0xFFu) != 1u || (r[1] >= wbase && r[1] < wbase + wroom)) continue;
             uint32_t to = 0u;
             for (uint32_t k = 0; k < i; ++k)
                 if ((kept[k * MSL_REQ_WORDS] & 0xFFu) == 1u && g_lon_moved_from[k] == r[1]) to = kept[k * MSL_REQ_WORDS + 1u];
@@ -391,8 +399,8 @@ static void lon_added(Context *ctx) {
                     to = other_base + other_at;
                     other_at = (other_at + r[2] + 0xFFu) & ~0xFFu;
                 } else {
-                    if (at + r[2] >= room) { fits = 0; break; }
-                    to = base + at;
+                    if (at + r[2] >= wroom) { fits = 0; break; }
+                    to = wbase + at;
                     at = (at + r[2] + 0xFFu) & ~0xFFu;
                 }
                 for (uint32_t w = 0; w < r[2] / 4u; ++w) mem_write32(ctx, to + w * 4u, mem_read32(ctx, r[1] + w * 4u));
