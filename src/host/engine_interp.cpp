@@ -921,7 +921,11 @@ uint64_t EngineInterp::subframe_pace(bool& skip_to_last, bool by_first_refresh) 
   }
   static const bool no_projection = std::getenv("CTRN_TEST_NO_PROJECTION") != nullptr; // a test's switch
   (void)ends_s, (void)by_s, (void)no_projection; // kept for the log: giving images up on this estimate dropped ones that fitted
-  const bool too_many = left >= 2 && elapsed_s + left * ema_sub_s_ > tick_period_s_ + 0.0025;
+  // Given up when the next image and the step's own would not end in time, not when all those left would not: the
+  // ones that fit are made first (Animal Crossing walking, an image 6 ms instead of 4 for a moment: 7 ms into the step
+  // with 5 left, all those between were given up where 3 fitted; 170 steps of 2 images in 263 s). CTRN_TOO_MANY_ALL=1: all.
+  static const bool all_left = std::getenv("CTRN_TOO_MANY_ALL") != nullptr;
+  const bool too_many = left >= 2 && elapsed_s + (all_left ? left : 2u) * ema_sub_s_ > tick_period_s_ + 0.0025;
   // CTRN_BUDGET_REFRESH_US=n: the images left given up when they would end later than n microseconds after the
   // refresh that ends the step (negative: before it). For a game whose update comes before its images and whose
   // images are long (each waits for the GPU): it starts counting late and the guard above lets them through. Set
