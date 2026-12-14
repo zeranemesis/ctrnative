@@ -252,6 +252,11 @@ static void lon_learned(void) {
 }
 
 static void lon_added(Context *ctx);
+/* the added images' commands, each drawn in the same place of the list's buffer and kept here till its run (a match:
+   0x2B200 bytes an image, two fitted in the buffers, five wanted) */
+enum { LON_SAVE = 0x40000 };
+static uint8_t g_lon_save[LON_IMAGES][LON_SAVE];
+static uint32_t g_lon_save_at[LON_IMAGES], g_lon_save_n[LON_IMAGES];
 /* f_005EEF24(scene): the top screen's draw; the step's own one at 0x005EEDD8 */
 RECOMP_OVERRIDE(0x005EEF24) {
     const uint32_t a0 = ctx->r[0], saved_lr = ctx->r[14];
@@ -409,8 +414,15 @@ static void lon_added(Context *ctx) {
             r[1] = to;
         }
         if (!fits) break;
+        const uint32_t len = at - from;
+        g_lon_save_n[g_lon_pending] = 0u;
+        if (len <= LON_SAVE) { /* kept here, the place drawn in again by the next image */
+            memcpy(g_lon_save[g_lon_pending], FASTMEM(ctx) + wbase + from, len);
+            g_lon_save_at[g_lon_pending] = wbase + from, g_lon_save_n[g_lon_pending] = len;
+            at = from;
+        }
         g_lon_kept_n[g_lon_pending++] = mine;
-        need = at - from + 0x4000u;
+        need = len + 0x4000u;
     }
     for (uint32_t w = 0; w < LON_HEADER / 4u; ++w) mem_write32(ctx, list + w * 4u, header[w]);
     mem_write32(ctx, LON_CURSOR, cursor);
@@ -462,6 +474,7 @@ static void lon_run_pending(Context *ctx, uint32_t list) {
         SVC(0x006A9880u, 0xF0u);
         ctx->r[12] = 75u; /* the bottom screen: the last picture made */
         SVC(0x006A9880u, 0xF0u);
+        if (g_lon_save_n[k]) memcpy(FASTMEM(ctx) + g_lon_save_at[k], g_lon_save[k], g_lon_save_n[k]);
         const uint32_t nj = lon_jobs(ctx, g_lon_kept[k], g_lon_kept_n[k]);
         for (uint32_t j = 0; j < nj; ++j) {
             for (uint32_t w = 0; w < 8u; ++w) mem_write32(ctx, scratch + w * 4u, g_lon_jobs[j][w]);
