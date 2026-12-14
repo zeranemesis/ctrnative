@@ -1317,7 +1317,7 @@ void Kernel::set_time_still(const Thread* drawing, Thread& self) {
     if (!still_for(self)) vt_ns_ += cycles_ns(self.grant - left);
     self.grant = left; // the slice ends where it did: what is left of it is charged from here
   }
-  time_still_ = drawing;
+  time_still_ = drawing, still_sleeps_ = 0;
 }
 
 void Kernel::end_thread(Thread& thread) {
@@ -1629,7 +1629,10 @@ void Kernel::svc(Thread& self, uint32_t number) {
     // an image added between two steps (set_time_still): the console never slept it. Pokémon Y's title (DllTitle
     // 0x6B6680) sleeps 0.5 ms each image drawn for its loading thread: time and that thread's work moved on. Only the
     // drawing thread: a more urgent one sleeping out its period (the sound thread) would go round again at once
-    if (time_still_ == &self) break;
+    // In real time, 64 at most an image: past that the thread waits for another one's work (Fire Emblem: Awakening's
+    // 0x221174 sleeps in a loop for its prio 49 thread at the title; never slept, the game stopped there for good, 1 run
+    // in 3), slept. Not in fixed step: there time stays still for it, a sleep would never end (DKCR 3D stalled)
+    if (time_still_ == &self && (virtual_ || ++still_sleeps_ <= 64)) break;
     if (ns <= 0) {
       // real time: a yield is where a thread woken meanwhile (its deadline passed, the host signaled) takes the core,
       // as on the console. Without this look, a thread yielding in a loop with nobody else ready (Paper Mario: Sticker

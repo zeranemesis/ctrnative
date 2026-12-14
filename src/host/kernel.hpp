@@ -340,6 +340,7 @@ private:
   bool holding_ = false; // fixed step: the running thread spent its slice up to the host's target and waits for it
   bool host_turn_ = false; // fixed step: the host's target reached, the host at its turn; no game thread gets the core
   const Thread* time_still_ = nullptr; // set_time_still
+  uint32_t still_sleeps_ = 0; // the sleeps not slept in this image added between two steps (SleepThread)
   std::condition_variable reached_;
   Clock::time_point idle_since_{};
   Clock::time_point keeper_until_ = Clock::time_point::max(); // when the real-time timekeeper wakes by itself
