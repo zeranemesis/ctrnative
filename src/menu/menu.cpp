@@ -38,6 +38,7 @@ ANativeWindow* ctrn_lower_window();
 bool ctrn_lower_touch(float& u, float& v, unsigned& presses, float& press_u, float& press_v); // presses: counted
 #endif
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <memory>
@@ -1315,6 +1316,73 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
   }
   if (kVersion && fs::is_regular_file(here / "maj.ps1") && !_wgetenv(L"CTRN_NO_UPDATE")) maj(L"-Version " + widen(kVersion));
 #endif
+#if defined(__ANDROID__)
+  // issue #10: a ROM taken from Android's file picker (any folder, a memory card, a cloud drive: the app's own folder
+  // is out of reach of file managers) and copied into a folder of the app's own, named after its title id
+  struct Adding {
+    std::mutex lock;
+    bool picked = false;
+    std::string uri;
+    std::atomic<int> state{0}; // 0 nothing, 1 copying, 2 added, 3 failed
+    std::atomic<uint64_t> done{0}, size{0};
+    std::wstring why; // (under the lock) a failure's reason
+  };
+  static Adding adding;
+  auto add_game = [&] {
+    if (adding.state == 1) return;
+    SDL_ShowOpenFileDialog([](void* user, const char* const* list, int) {
+      auto* a = static_cast<Adding*>(user);
+      std::lock_guard<std::mutex> hold(a->lock);
+      if (list && list[0]) a->picked = true, a->uri = list[0];
+    }, &adding, window, nullptr, 0, nullptr, false); // no filter: .3ds and .cci have no MIME type Android knows
+  };
+  auto copy_game = [](Adding* a, std::string uri) {
+    const auto fail = [a](const wchar_t* why) {
+      std::lock_guard<std::mutex> hold(a->lock);
+      a->why = why, a->state = 3;
+    };
+    SDL_IOStream* in = SDL_IOFromFile(uri.c_str(), "rb");
+    if (!in) return fail(tr(L"le fichier n'a pas pu être ouvert"));
+    a->size = std::max<Sint64>(SDL_GetIOSize(in), 0);
+    const fs::path part = g_base / "ajout-en-cours";
+    std::error_code e;
+    fs::remove_all(part, e);
+    fs::create_directories(part, e);
+    std::vector<char> chunk(8 << 20);
+    {
+      std::ofstream out(part / "rom.3ds", std::ios::binary);
+      size_t n = 0;
+      bool first = true;
+      while ((n = SDL_ReadIO(in, chunk.data(), chunk.size())) > 0) {
+        if (first && (n < 0x104 || std::memcmp(chunk.data() + 0x100, "NCSD", 4))) { // a .3ds/.cci begins so
+          SDL_CloseIO(in), out.close(), fs::remove_all(part, e);
+          return fail(tr(L"ce n'est pas une ROM 3DS (.3ds, .cci)"));
+        }
+        first = false;
+        out.write(chunk.data(), static_cast<std::streamsize>(n));
+        if (!out) {
+          SDL_CloseIO(in), out.close(), fs::remove_all(part, e);
+          return fail(tr(L"plus de place sur l'appareil"));
+        }
+        a->done += n;
+      }
+    }
+    SDL_CloseIO(in);
+    Game g;
+    if (!load_game(part / "rom.3ds", g)) return fs::remove_all(part, e), fail(tr(L"ce n'est pas une ROM 3DS (.3ds, .cci)"));
+    char name[24];
+    std::snprintf(name, sizeof name, "t%016llx", static_cast<unsigned long long>(g.title_id));
+    const fs::path to = g_base / name;
+    if (fs::exists(to / "rom.3ds", e)) { // the game there already: its ROM replaced, its saves and files kept
+      fs::rename(part / "rom.3ds", to / "rom.3ds", e);
+      fs::remove_all(part, e);
+    } else {
+      fs::rename(part, to, e);
+    }
+    if (e) return fail(tr(L"la copie n'a pas pu être mise en place"));
+    a->state = 2;
+  };
+#endif
 
   auto keep_visible = [&] {
     const int row = selected / kColumns;
@@ -1558,7 +1626,8 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
 #if defined(_WIN32)
       if (games_count == 0) { if (a == Y) page = Page::Settings; if (a == A) choose_roms(); return; }
 #else
-      if (games_count == 0) { if (a == Y) page = Page::Settings; return; }
+      if (a == MODS) add_game();
+      if (games_count == 0) { if (a == Y) page = Page::Settings; if (a == A) add_game(); return; }
 #endif
       if (a == LEFT_ && selected > 0) --selected;
       if (a == RIGHT_ && selected + 1 < games_count) ++selected;
@@ -1632,6 +1701,11 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
     } else if (a == A || a == B || a == QUIT) back_home(); // python could not start
 #endif
   };
+  // a finger dragged over a list scrolls it, a row at a time (issue #8: no controller, no way down the lists);
+  // a setting's value changes when the finger lifts without having moved, not under a drag that began on it
+  float drag_y = 0;
+  bool pressed = false, dragged = false;
+  Action lifted = NONE;
   auto touch = [&](float x, float y) { // console pixels of the bottom screen
     if (SDL_GetTicks() < deaf_until) return;
 #if defined(_WIN32)
@@ -1645,8 +1719,9 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
     if (page == Page::Home) {
       if (inside(x, y, 236, 3, 78, 20)) return act(Y);
       if (inside(x, y, 152, 3, 78, 20)) return act(X);
-#if defined(_WIN32)
-      if (inside(x, y, 70, 3, 76, 20)) return act(MODS);
+      if (inside(x, y, 70, 3, 76, 20)) return act(MODS); // Windows: the mods; Android: a game added
+#if defined(__ANDROID__)
+      if (games_count == 0) return act(A);
 #endif
       for (int i = top_row * kColumns; i < std::min(games_count, (top_row + kRows) * kColumns); ++i) {
         const float cx = 10 + i % kColumns * 60.f, cy = 32 + (i / kColumns - top_row) * 60.f;
@@ -1668,7 +1743,7 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
       const int i = option_top + int((y - 32) / 26);
       if (y >= 32 && y < 32 + kOptionRows * 26 && i < int(rows.size())) {
         option = rows[i];
-        if (x >= 180) act(x < 245 ? LEFT_ : RIGHT_);
+        if (x >= 180) lifted = x < 245 ? LEFT_ : RIGHT_;
       }
     } else if (page == Page::Cheats) {
       if (inside(x, y, 236, 3, 78, 20)) return act(B);
@@ -1683,7 +1758,21 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
       if (y >= 32 && y < 32 + kModRows * 30 && i < int(mods.size())) i == mod ? act(A) : void(mod = i);
     }
     else act(run && !run->finished ? B : A);
+#else
+    else if (run && run->finished) act(A); // the preparation's end: back to the games
 #endif
+  };
+  auto press = [&](float y) { pressed = true, dragged = false, drag_y = y, lifted = NONE; };
+  auto slide = [&](float y) {
+    const float step = page == Page::Home ? 60.f : page == Page::Settings ? 26.f : page == Page::Cheats || page == Page::Mods ? 30.f : 0.f;
+    if (!pressed || !step) return;
+    if (std::abs(y - drag_y) >= step / 2) dragged = true, lifted = NONE;
+    for (; y - drag_y <= -step; drag_y -= step) act(DOWN); // the finger up: the list goes on below
+    for (; y - drag_y >= step; drag_y += step) act(UP);
+  };
+  auto lift = [&] {
+    if (pressed && !dragged && lifted != NONE) act(lifted);
+    pressed = false, lifted = NONE;
   };
 
   // the layout page: the two screens drawn in the bottom screen's room (10, 34, 300 x 172) at `view` (scale, then
@@ -1776,12 +1865,16 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
         lower_presses = presses;
         const auto [px, py] = at(pu, pv);
         touch(px, py);
+        press(py);
         if (page == Page::Layout && down) grab(px, py);
       } else if (down && held >= 0) {
         drag(x, y);
       } else if (!down && lower_down && held >= 0) {
         held = -1, save_settings(settings);
+      } else if (down) {
+        slide(y);
       }
+      if (!down && lower_down) lift();
       lower_down = down;
     }
 #endif
@@ -1824,14 +1917,20 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
       if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && e.button.button == SDL_BUTTON_LEFT) {
         SDL_ConvertEventToRenderCoordinates(g_renderer, &e);
         touch((e.button.x - g_x[BOTTOM]) / g_k, (e.button.y - g_y[BOTTOM]) / g_k);
+        press((e.button.y - g_y[BOTTOM]) / g_k);
         if (page == Page::Layout) grab((e.button.x - g_x[BOTTOM]) / g_k, (e.button.y - g_y[BOTTOM]) / g_k);
       }
       if (e.type == SDL_EVENT_MOUSE_MOTION && held >= 0) {
         SDL_ConvertEventToRenderCoordinates(g_renderer, &e);
         drag((e.motion.x - g_x[BOTTOM]) / g_k, (e.motion.y - g_y[BOTTOM]) / g_k);
       }
+      if (e.type == SDL_EVENT_MOUSE_MOTION && held < 0 && (e.motion.state & SDL_BUTTON_LMASK)) {
+        SDL_ConvertEventToRenderCoordinates(g_renderer, &e);
+        slide((e.motion.y - g_y[BOTTOM]) / g_k);
+      }
+      if (e.type == SDL_EVENT_MOUSE_BUTTON_UP && e.button.button == SDL_BUTTON_LEFT) lift();
       if (e.type == SDL_EVENT_MOUSE_BUTTON_UP && held >= 0) held = -1, save_settings(settings);
-      if (e.type == SDL_EVENT_MOUSE_WHEEL && (page == Page::Home || page == Page::Cheats || page == Page::Mods)) act(e.wheel.y > 0 ? UP : e.wheel.y < 0 ? DOWN : NONE);
+      if (e.type == SDL_EVENT_MOUSE_WHEEL && (page == Page::Home || page == Page::Settings || page == Page::Cheats || page == Page::Mods)) act(e.wheel.y > 0 ? UP : e.wheel.y < 0 ? DOWN : NONE);
     } while (!quit && SDL_PollEvent(&e));
 
 #if defined(_WIN32)
@@ -1870,6 +1969,26 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
         if (!picked.folder.empty() && page == Page::Welcome) end_welcome();
       }
     }
+#if defined(__ANDROID__)
+    {
+      std::lock_guard<std::mutex> hold(adding.lock);
+      if (adding.picked && adding.state != 1) {
+        adding.picked = false, adding.done = 0, adding.size = 0, adding.state = 1;
+        std::thread(copy_game, &adding, adding.uri).detach(); // (one at a time: state 1 until it ends)
+      }
+    }
+    if (adding.state == 2) { // the games read again, the one added chosen
+      adding.state = 0;
+      for (Game& g : games) if (g.texture) SDL_DestroyTexture(g.texture);
+      games = find_games(settings.roms);
+      for (Game& g : games)
+        if (!g.icon.empty()) {
+          g.texture = SDL_CreateTexture(g_renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC, 48, 48);
+          SDL_UpdateTexture(g.texture, nullptr, g.icon.data(), 48 * 4);
+        }
+      games_count = int(games.size()), selected = top_row = 0;
+    }
+#endif
     {
       std::lock_guard<std::mutex> hold(picked_amiibo.lock);
       if (picked_amiibo.done && !picked_amiibo.folder.empty()) settings.amiibo = picked_amiibo.folder, save_settings(settings);
@@ -1982,10 +2101,15 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
     if (page == Page::Home) {
       if (games.empty()) {
         text(TOP, 200, 80, tr(L"Aucun jeu trouvé"), {20, kInk, true, false, false, CENTER});
+#if defined(__ANDROID__)
+        text(TOP, 30, 115, tr(L"Touchez « Ajouter » (ou A) et choisissez une ROM 3DS déchiffrée (.3ds, .cci) : "
+                              L"elle est copiée dans l'application."), {12, kMuted, false, false, true}, 340);
+#else
         wchar_t where[2048];
         swprintf(where, 2048, tr(L"Les ROM .3ds déchiffrées sont cherchées dans : %ls (réglage « roms » de %ls)."), settings.roms.c_str(),
                  settings_path().wstring().c_str());
         text(TOP, 30, 115, where, {12, kMuted, false, false, true}, 340);
+#endif
 #if defined(_WIN32)
         text(TOP, 200, 190, tr(L"A : choisir le dossier des ROM"), {13, kAccent, true, false, false, CENTER});
 #endif
@@ -2019,7 +2143,18 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
         frame(BOTTOM, 70, 3, 76, 20, 1, 0xAEB8C4);
         text(BOTTOM, 108, 5, tr(L"Mods"), {12, kInk, false, false, false, CENTER});
 #else
-      bottom_bars(heading, tr(L"Réglages"), tr(L"A : jouer     X : codes     Y : réglages     Retour : quitter"));
+      bottom_bars(heading, tr(L"Réglages"), tr(L"A : jouer     X : codes     L : ajouter     Y : réglages"));
+      if (adding.state == 1) {
+        wchar_t t[120];
+        swprintf(t, 120, tr(L"Copie du jeu dans l'application : %d %%"), adding.size ? int(adding.done * 100 / adding.size) : 0);
+        chip(196, 0xEF8A17, t);
+      } else if (adding.state == 3) {
+        std::lock_guard<std::mutex> hold(adding.lock);
+        chip(196, 0xD32F2F, tr(L"Jeu non ajouté : ") + adding.why);
+      }
+      fill(BOTTOM, 70, 3, 76, 20, 0xFFFFFF);
+      frame(BOTTOM, 70, 3, 76, 20, 1, 0xAEB8C4);
+      text(BOTTOM, 108, 5, tr(L"Ajouter"), {12, kInk, false, false, false, CENTER});
       if (games_count) {
 #endif
         fill(BOTTOM, 152, 3, 78, 20, 0xFFFFFF);
