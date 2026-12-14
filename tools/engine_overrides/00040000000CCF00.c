@@ -68,7 +68,9 @@ RECOMP_OVERRIDE(0x0029DFCC) {
     if (!g_bypass) g_bypass = getenv("DKCR_NOREDRAW") ? 2u : 1u;
     ctx->r[12] = 50u;
     SVC(0x0029DFCCu, 0xF0u);
-    g_engine = ctx->r[12] && g_bypass != 2u && ctx->r[0];
+    /* the scenes at 60 steps a second (a level): drawn as the game does. Its core-1 worker draws each image again, and
+       on one host thread with the game's own work a step with added images took 33 ms: the game ran at half speed */
+    g_engine = ctx->r[12] && g_bypass != 2u && ctx->r[0] && mem_read8(ctx, DKCR_FRAME);
     if (!g_engine) {
         ctx->r[0] = a0, ctx->r[1] = a1, ctx->r[14] = lr;
         CALL(RECOMP_ORIGINAL(0x0029DFCC));
