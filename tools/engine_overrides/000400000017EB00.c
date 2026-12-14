@@ -94,6 +94,11 @@ RECOMP_OVERRIDE(0x00120F50) {
          * tick at 0x7E3FC0): put back after each image but the step's last, so that the
          * step's own present sees the whole step */
         uint32_t keep[18];
+        /* Present's refresh counts since the last present (the literal at 0x00120450, +4 and +8): it waits till the
+           game's own number of refreshes since then, and zeroes them. Zeroed by an added image, the step's own waited
+           two whole refreshes after the images: 60 ms steps, the game at 20 steps a second and less. Kept counting */
+        const uint32_t counts = mem_read32(ctx, 0x00120450u);
+        const uint32_t count4 = counts ? mem_read32(ctx, counts + 4u) : 0u, count8 = counts ? mem_read32(ctx, counts + 8u) : 0u;
         if (!is_last && g_gfx) {
             for (uint32_t w = 0; w < 12u; ++w) keep[w] = mem_read32(ctx, g_gfx + 0x980u + 4u * w);
             keep[12] = mem_read32(ctx, 0x7E3FC0u), keep[13] = mem_read32(ctx, 0x7E3FC4u);
@@ -108,6 +113,10 @@ RECOMP_OVERRIDE(0x00120F50) {
             for (uint32_t w = 0; w < 12u; ++w) mem_write32(ctx, g_gfx + 0x980u + 4u * w, keep[w]);
             mem_write32(ctx, 0x7E3FC0u, keep[12]), mem_write32(ctx, 0x7E3FC4u, keep[13]);
             mem_write32(ctx, sys + 0x26178u, keep[14]), mem_write32(ctx, sys + 0x2617Cu, keep[15]);
+        }
+        if (!is_last && counts) {
+            mem_write32(ctx, counts + 4u, count4 + mem_read32(ctx, counts + 4u));
+            mem_write32(ctx, counts + 8u, count8 + mem_read32(ctx, counts + 8u));
         }
         ctx->r[12] = 53u;
         SVC(0x00120F50u, 0xF0u);
