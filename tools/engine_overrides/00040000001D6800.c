@@ -1,4 +1,6 @@
 #include "overrides.h"
+#include <math.h>
+#include <string.h>
 
 /*
  * Yo-kai Watch 3 (EUR, 00040000001D6800) - the game draws every image itself (Super Mario 3D Land's way).
@@ -29,6 +31,7 @@ enum {
 static uint32_t g_ykw_skip_present, g_ykw_skip_run;
 uint32_t g_ykw_draw; /* the override's own draw is under way */
 uint32_t g_ykw_image = 1u; /* the images drawn, counted */
+static uint32_t g_ykw_step; /* the steps drawn, counted */
 
 /* a nested call of the game's code (`first`: an original to run in place of the function at `entry`) */
 static int ykw_run(Context *ctx, uint32_t entry, Code first) {
@@ -97,6 +100,7 @@ RECOMP_OVERRIDE(0x0010B7FC) {
         SVC(0x0010B7FCu, 0xF0u);
         const uint32_t is_last = ctx->r[1];
 
+        if (sub == 0u) ++g_ykw_step;
         g_ykw_draw = 1u, ++g_ykw_image;
         ctx->r[0] = app, ctx->r[1] = mask;
         const int ok = ykw_run(ctx, 0x0010B7FCu, RECOMP_ORIGINAL(0x0010B7FC));
@@ -165,6 +169,57 @@ static uint32_t ykw_name(Context *ctx, uint32_t src) {
     return 0xFFFFFFFFu;
 }
 
+/* The scene's matrices (0x001671D4: slot 3 at lr 0x00167258, slot 5 at 0x001672B4) come from one address, ~12
+ * contents an image (an object each, the mini-games' rings), in an order and a number that change each step: more than
+ * ykw_name follows. Each content gets the name of the nearest one of the step before at that address (a matrix moves
+ * little in a step), a new one past that distance or when all were taken; the same content keeps its name within the
+ * step. shortcut: 8 addresses of 48 contents a step; enough for the scene's two. */
+enum { YKW_TRK = 8, YKW_TRK_N = 48 };
+static struct {
+    uint32_t at, step, np, nc, fresh;
+    uint32_t psum[YKW_TRK_N], pname[YKW_TRK_N], csum[YKW_TRK_N], cname[YKW_TRK_N];
+    float pm[YKW_TRK_N][12], cm[YKW_TRK_N][12];
+} g_ykw_trk[YKW_TRK];
+
+static uint32_t ykw_track_name(Context *ctx, uint32_t src) {
+    uint32_t t = 0;
+    while (t < YKW_TRK && g_ykw_trk[t].at && g_ykw_trk[t].at != src) ++t;
+    if (t == YKW_TRK) return 0xFFFFFFFFu;
+    __typeof__(g_ykw_trk[0]) *k = &g_ykw_trk[t];
+    if (!k->at) k->at = src, k->step = g_ykw_step;
+    if (k->step != g_ykw_step) { /* a new step: this one's become the ones to match */
+        k->np = k->step + 1u == g_ykw_step ? k->nc : 0u; /* a step skipped: nothing to match */
+        memcpy(k->psum, k->csum, sizeof k->psum), memcpy(k->pname, k->cname, sizeof k->pname), memcpy(k->pm, k->cm, sizeof k->pm);
+        k->nc = 0, k->step = g_ykw_step;
+    }
+    float m[12];
+    uint32_t sum = 0;
+    for (uint32_t w = 0; w < 12u; ++w) {
+        const uint32_t v = mem_read32(ctx, src + w * 4u);
+        sum = sum * 31u + v, memcpy(&m[w], &v, 4);
+    }
+    for (uint32_t i = 0; i < k->nc; ++i) if (k->csum[i] == sum) return k->cname[i];
+    if (k->nc == YKW_TRK_N) return 0xFFFFFFFFu;
+    float best = 0.0f;
+    uint32_t pick = YKW_TRK_N;
+    for (uint32_t j = 0; j < k->np; ++j) {
+        int taken = 0;
+        for (uint32_t i = 0; i < k->nc && !taken; ++i) taken = k->cname[i] == k->pname[j];
+        if (taken) continue;
+        float d = 0.0f, size = 1.0f;
+        for (uint32_t w = 0; w < 12u; ++w) d += fabsf(m[w] - k->pm[j][w]), size += fabsf(k->pm[j][w]);
+        if (d <= 0.2f * size && (pick == YKW_TRK_N || d < best)) best = d, pick = j;
+    }
+    uint32_t name;
+    if (pick < YKW_TRK_N) name = k->pname[pick];
+    else {
+        name = (src * 0x9E3779B1u) ^ (++k->fresh * 0x85EBCA77u) ^ 0x7A3C5E11u;
+        if (!name || name == 0xFFFFFFFFu) name = 1u;
+    }
+    k->csum[k->nc] = sum, k->cname[k->nc] = name, memcpy(k->cm[k->nc], m, sizeof m), ++k->nc;
+    return name;
+}
+
 /* A matrix copied on the stack has no address of its own (the same place serves every object): it is named by the
  * call that sends it (its return address), its rank among that call's this image and its place in the block, the
  * same each step as the game draws in the same order (native 78's key). */
@@ -191,6 +246,7 @@ RECOMP_OVERRIDE(0x00175A90) {
         for (uint32_t m = 0; m < count / 3u; ++m) {
             const uint32_t to = copy + m * 48u, from = src + m * 48u;
             const uint32_t name = from >= 0x0FF00000u && from < 0x10000000u ? ykw_stack_name(lr, m, !m)
+                                : lr == 0x00167258u || lr == 0x001672B4u ? ykw_track_name(ctx, from)
                                                                            : ykw_name(ctx, from);
             if (name == 0xFFFFFFFFu) {
                 for (uint32_t w = 0; w < 12u; ++w) mem_write32(ctx, to + w * 4u, mem_read32(ctx, from + w * 4u));
