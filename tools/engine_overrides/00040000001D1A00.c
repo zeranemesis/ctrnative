@@ -14,25 +14,21 @@ static int ctrn_bottom_every(void) {
 }
 
 /*
- * Luigi's Mansion (EUR, 00040000001D1A00) - engine mode: the step's command list replayed
+ * Luigi's Mansion (EUR, 00040000001D1A00) - the game draws every image itself (Super Mario 3D Land's way), as Ocarina
+ * of Time 3D and Majora's Mask 3D
  *
- * Grezzo gzw engine, as Majora's Mask 3D's (0004000000125600.c, this file's model) and Ocarina of Time 3D's:
- *   - the game's loop f_00105C60 runs a step (30 a second), the whole frame recorded into the command list
- *     pair->cl[pair->cur] (pair = app + 0xAC, app = [0x004BF284]), then calls
- *   - f_002D9F74(app, mask 0x402, wait 1) SwapAndWaitVSync, which in the game: app->vt[0x14] (3D slider),
- *     app->vt[0x0C]/[0x10] (flip and bind the top/bottom display buffers), f_00113EC0(pair) (split the current list,
- *     wait for and clear the other one, bind the current one again), f_002D7EE8(app), nngxSwapBuffers f_0011A1B0(mask),
- *     the wait for the refresh (f_0011A3E4) and its counters (app + 0xCC..0xD4, 4 bytes past Majora's), f_00113F9C(pair)
- *     (runs the current list, flips the pair, binds the other), app->vt[0x18].
- *   nngx (found by their first words in Mario Party: Island Tour's): state 0x00507318, nngxRunCmdlist 0x00123254,
- *   nngxWaitCmdlistDone 0x0011A348, nngxBindCmdlist 0x002D5E98, nngxActiveDisplay 0x002D6448,
- *   nngxBindDisplaybuffer 0x002D631C.
- * Here the current list is run K times at once (one image per refresh of the display), each image with its moving
- * matrices placed at its time by the host (cmdlist mode) and shown through the host's queue, then the rest of the
- * function as the game's. A first step: the game redrawing its images itself (Super Mario 3D Land's way) is to come,
- * for the three gzw games together.
+ * Grezzo's gzw: a step (30 a second, the loop f_00105C60) makes the cameras, gives the 2D to the scene (f_00116168),
+ * draws the scene, both screens, in one call (f_00115E6C), then calls SwapAndWaitVSync f_002D9F74.
+ * Here f_00115E6C is called once per image shown: each but the last is run, waited for and shown at once, the list
+ * emptied, the 2D given again; the last is the one the swap shows, after which it does what the game's own does. Each
+ * matrix and value sent is put where it is at the image's time while the game reads it.
+ * The marks of what is made once a step (models, lights) are taken off for the images after the first, and the actors
+ * to draw are forgotten after the last one only.
+ * nngx (found by their first words in Mario Party: Island Tour's): state 0x00507318, nngxRunCmdlist 0x00123254,
+ * nngxWaitCmdlistDone 0x0011A348, nngxBindCmdlist 0x002D5E98, nngxActiveDisplay 0x002D6448,
+ * nngxBindDisplaybuffer 0x002D631C.
+ * A step with nothing to place (engine mode off, no list bound) is the game's own image, once.
  */
-
 static inline int lm_call_arm_inner(Context *ctx, uint32_t entry) {
     uint32_t gone = 0; /* a slice ended in this call: the frames below it are the run loop's */
     const uint32_t sentinel = 0x002D9F78u;
@@ -83,259 +79,117 @@ static inline int lm_bind(Context *ctx, uint32_t display, uint32_t obj) {
     return lm_call_arm(ctx, 0x002D631Cu);          /* nngxBindDisplaybuffer */
 }
 
-/* svcGetSystemTick: 268,111,856 a second */
-static inline uint64_t lm_ticks(Context *ctx) {
-    const uint32_t r0 = ctx->r[0], r1 = ctx->r[1];
-    ctx->host->svc(ctx, 0x28u); /* no wait: never an exit */
-    const uint64_t t = (uint64_t)ctx->r[1] << 32 | ctx->r[0];
-    ctx->r[0] = r0, ctx->r[1] = r1;
-    return t;
-}
-enum { LM_MS = 268112 };
-/* what an image other than the step's last costs, and the step's last (the bottom screen and the screen effect's
- * copies are in it alone): rising at once, falling slowly */
-static uint64_t g_lm_image = 6u * LM_MS, g_lm_last = 6u * LM_MS;
-static inline void lm_note(uint64_t *ema, uint64_t took) {
-    *ema = took > *ema ? took : (*ema * 15u + took) / 16u;
-}
-
 static inline int lm_call_vt(Context *ctx, uint32_t app, uint32_t slot) {
     const uint32_t fn = mem_read32(ctx, mem_read32(ctx, app) + slot);
     ctx->r[0] = app;
     return lm_call_arm(ctx, fn);
 }
 
-/* SwapAndWaitVSync(r0 = app, r1 = display mask (0x402), r2 = wait for the refresh (1)) */
-RECOMP_OVERRIDE(0x002D9F74) {
-    const uint32_t app = ctx->r[0];
-    const uint32_t mask = ctx->r[1];
-    const uint32_t wait_vsync = ctx->r[2];
-    const uint32_t saved_lr = ctx->r[14];
+/* ---- the step's images drawn by the game ---- */
+enum { LM_SENTINEL = 0x002D9F78u, LM_RENDER = 0x00115E6Cu, LM_G_APP = 0x004BF284u, LM_G_NNGX = 0x00507318u,
+       LM_CURSOR = 0x004BF73Cu, LM_PRE = 256u };
+static uint32_t g_gzw_draw, g_gzw_sub, g_gzw_count, g_gzw_last; /* between a step's first image and its swap */
+static struct {
+    uint32_t pre[LM_PRE], pre_n; /* what it wrote into the list before */
+    uint8_t list_on;              /* nngx's +0x18 */
+} g_gzw_at;
 
-    ctx->r[12] = 50u; /* engine mode on? (marks it used by the game) */
-    SVC(0x002D9F74u, 0xF0u);
-    const uint32_t enabled = ctx->r[12] ? ctx->r[0] : 0u;
-
-    if (!enabled || !mem_read8(ctx, app + 0x04u) || mask != 0x00000402u || !wait_vsync) {
-        ctx->r[0] = app;
-        ctx->r[1] = mask;
-        ctx->r[2] = wait_vsync;
-        ctx->r[14] = saved_lr;
-        CALL(RECOMP_ORIGINAL(0x002D9F74));
-        return;
+static void gzw_host(Context *ctx, uint32_t native, uint32_t r0, uint32_t r1) {
+    ctx->r[0] = r0, ctx->r[1] = r1, ctx->r[12] = native;
+    ctx->host->svc(ctx, 0xF0u);
+}
+/* 0x00115E6C: the first image begins, or a further one */
+static void gzw_begin(Context *ctx) {
+    const uint32_t app = mem_read32(ctx, LM_G_APP);
+    if (!g_gzw_draw) {
+        const uint32_t cl = mem_read32(ctx, LM_G_NNGX + 0x9Cu);
+        gzw_host(ctx, 50u, 0u, 0u); /* engine mode on? (marks it used by the game) */
+        if (!(ctx->r[12] && ctx->r[0]) || !mem_read8(ctx, app + 4u) || !cl) return;
+        /* the words since the list's last request (+0x14): what it asked before is done by the first image */
+        const uint32_t from = mem_read32(ctx, cl + 4u) + mem_read32(ctx, cl + 0x14u);
+        g_gzw_at.pre_n = (mem_read32(ctx, LM_CURSOR) - from) / 4u;
+        if (g_gzw_at.pre_n > LM_PRE) return; /* never seen: the game's own image, once */
+        gzw_host(ctx, 51u, 12u, 0u); /* the game draws every image, one per refresh of the display */
+        g_gzw_count = ctx->r[0] ? ctx->r[0] : 1u;
+        gzw_host(ctx, 75u, 0u, 0u); /* the host shows the last bottom picture made */
+        g_gzw_draw = 1u, g_gzw_sub = 0u;
+        for (uint32_t w = 0; w < g_gzw_at.pre_n; ++w) g_gzw_at.pre[w] = mem_read32(ctx, from + w * 4u);
+        g_gzw_at.list_on = mem_read8(ctx, LM_G_NNGX + 0x18u);
     }
+    gzw_host(ctx, 52u, g_gzw_sub, g_gzw_count);
+    g_gzw_last = ctx->r[1];
+}
 
-    const uint32_t pair = app + 0xACu;
-    const uint32_t g_nngx = 0x00507318u; /* literal of nngxRunCmdlist (0x001232B0), also nngxSwapBuffers' state */
+/* the swap of a drawn image, its list closed and bound: run, waited for and shown. 1: the next one is to be drawn, 0: it was the step's last, -1: the thread stopped */
+static int gzw_image(Context *ctx, uint32_t cl, uint32_t cl_id, uint32_t swap, uint32_t mask) {
+    mem_write8(ctx, LM_G_NNGX + 0x11u, 0u);
+    mem_write8(ctx, LM_G_NNGX + 0x12u, 0u);
+    if (!lm_call_arm(ctx, 0x00123254u) || !lm_call_arm(ctx, 0x0011A348u)) return -1; /* nngxStartCmdlist, its end waited for */
+    gzw_host(ctx, 53u, 0u, 0u);
+    const uint32_t swap0 = mem_read32(ctx, swap + 0x14Cu), swap1 = mem_read32(ctx, swap + 0x150u);
+    ctx->r[0] = mask;
+    if (!lm_call_arm(ctx, 0x0011A1B0u)) return -1; /* nngxSwapbuffers */
+    if (!g_gzw_last) mem_write32(ctx, swap + 0x14Cu, swap0), mem_write32(ctx, swap + 0x150u, swap1);
+    gzw_host(ctx, 54u, 5u, 0u); /* into the host's queue */
+    if (g_gzw_last) {
+        g_gzw_draw = 0u;
+        return 0;
+    }
+    gzw_host(ctx, 63u, 0u, 0u); /* the time left before the next image, or straight to the last one when late */
+    const uint32_t late = ctx->r[2];
+    if (!late && (ctx->r[0] || ctx->r[1])) {
+        ctx->host->svc(ctx, 0x0Au); /* svcSleepThread */
+        if (ctx->exit) return -1;
+    }
+    g_gzw_sub = late && g_gzw_sub + 1u < g_gzw_count - 1u ? g_gzw_count - 1u : g_gzw_sub + 1u;
+    /* the list emptied, the part written before the images put back */
+    mem_write8(ctx, LM_G_NNGX + 0x18u, g_gzw_at.list_on);
+    ctx->r[0] = cl_id;
+    if (!lm_call_arm(ctx, 0x002D5E98u) || !lm_call_arm(ctx, 0x002D1330u)) return -1;
+    const uint32_t from = mem_read32(ctx, cl + 4u);
+    for (uint32_t w = 0; w < g_gzw_at.pre_n; ++w) mem_write32(ctx, from + w * 4u, g_gzw_at.pre[w]);
+    mem_write32(ctx, LM_CURSOR, from + g_gzw_at.pre_n * 4u);
+    return 1;
+}
 
+/* the image the game has just drawn, shown; as gzw_image() */
+static int lm_show(Context *ctx, uint32_t app, uint32_t mask) {
+    const uint32_t pair = app + 0xACu, g_nngx = LM_G_NNGX;
     /* 1. split the current list, wait for and clear the other one, bind the current one again; the frees due */
     ctx->r[0] = pair;
-    if (!lm_call_arm(ctx, 0x00113EC0u)) return;
+    if (!lm_call_arm(ctx, 0x00113EC0u)) return -1;
     ctx->r[0] = app;
-    if (!lm_call_arm(ctx, 0x002D7EE8u)) return;
+    if (g_gzw_last && !lm_call_arm(ctx, 0x002D7EE8u)) return -1;
 
     /* 2. the display buffers the current list transfers into (not flipped yet), as app->vt[0x0C]/[0x10] bind them */
     {
         const uint32_t right = (mem_read8(ctx, app + 0xC5u) && (int8_t)mem_read8(ctx, app + 0xC6u) <= 0) ? 0x50u : 0x24u;
-        if (!lm_bind(ctx, 0x400u, app + 0x24u)) return;
-        if (!lm_bind(ctx, 0x410u, app + right)) return;
-        if (!lm_bind(ctx, 0x401u, app + 0x7Cu)) return;
+        if (!lm_bind(ctx, 0x400u, app + 0x24u)) return -1;
+        if (!lm_bind(ctx, 0x410u, app + right)) return -1;
+        if (!lm_bind(ctx, 0x401u, app + 0x7Cu)) return -1;
     }
 
     const uint32_t cur_cl_idx = mem_read32(ctx, pair);
     const uint32_t cur_cl = mem_read32(ctx, g_nngx + 0x9Cu);
-    const uint32_t saved_20 = cur_cl ? mem_read32(ctx, cur_cl + 0x20u) : 0u;
-    const uint32_t saved_24 = cur_cl ? mem_read32(ctx, cur_cl + 0x24u) : 0u;
-    const uint32_t saved_28 = cur_cl ? mem_read32(ctx, cur_cl + 0x28u) : 0u;
-    const uint32_t saved_30 = cur_cl ? mem_read32(ctx, cur_cl + 0x30u) : 0u;
-    const uint32_t saved_34 = cur_cl ? mem_read32(ctx, cur_cl + 0x34u) : 0u;
-    const uint8_t  saved_18 = mem_read8(ctx, g_nngx + 0x18u);
-    const int has_reqs = cur_cl && (int32_t)saved_28 < (int32_t)saved_20 && (int32_t)saved_24 < (int32_t)saved_20;
+    return gzw_image(ctx, cur_cl, mem_read32(ctx, pair + 4u + cur_cl_idx * 4u), g_nngx, mask);
+}
 
-    /* The bottom screen at the step's last image only (60 pictures a second at most; the game makes 30), the one at the
-     * step's own time: its requests, first in this game's list, are those up to its own transfer (320 out) from the
-     * transfer before it if any, left out at the other images. The host shows the last bottom picture made (native
-     * 75). Not at the first image as Ocarina of Time's (its bottom screen comes after the top's): the top screen's
-     * command buffers would be counted from another place at the first image than at the last, and the host, which
-     * finds each matrix of an image by that place in the previous step's last image, placed none. Nothing is left out
-     * when the list is not laid out that way. */
-    enum { LM_REQS = 64, LM_REQ_WORDS = 7 };
-    uint32_t reqs[LM_REQS * LM_REQ_WORDS];
-    const uint32_t req_arr = cur_cl ? mem_read32(ctx, cur_cl + 0x18u) : 0u;
-    uint32_t bot_from = 0u, bot_to = 0u, fx_from = 0u, fx_to = 0u, noop_at = 0u, hud_from = 0u;
-    if (has_reqs && req_arr && saved_20 <= LM_REQS && !saved_24 && !saved_28) {
-        uint32_t from = 0u;
-        for (uint32_t i = 0; i < saved_20 * LM_REQ_WORDS; ++i) reqs[i] = mem_read32(ctx, req_arr + i * 4u);
-        for (uint32_t i = 0; i < saved_20; ++i) {
-            const uint32_t *r = reqs + i * LM_REQ_WORDS;
-            if ((r[0] & 0xFFu) != 3u) continue;
-            if ((r[4] >> 16) == 0x0140u) {
-                bot_from = from, bot_to = i + 1u;
-                break;
-            }
-            from = i + 1u;
-        }
-        /* the screen effect's (bosses' lairs, the Moon, fairy fountains, the intro): the top screen's picture copied to
-         * VRAM (512 x 400 in and out) up to the last transfer to VRAM before the top screen's own */
-        for (uint32_t i = bot_to; i < saved_20; ++i) {
-            const uint32_t *r = reqs + i * LM_REQ_WORDS;
-            if ((r[0] & 0xFFu) != 3u) continue;
-            if (r[2] < 0x1F000000u || r[2] >= 0x1F600000u) break; /* the top screen's own */
-            if (fx_to) fx_to = i + 1u;
-            else if (r[3] == 0x01900200u && r[4] == 0x01900200u) fx_from = i, fx_to = i + 1u;
-        }
-        /* A command buffer left out is run as one doing nothing, not taken out of the list: the host finds each
-         * matrix of an image by its command buffer's place in the image's list, and with the bottom screen's nine
-         * taken out (first in the list) every one of the top screen's was looked for at another place than the one
-         * the step's last image (bottom screen in) had it at; the HUD's, all on the same texture, were matched with
-         * others: the action button's name and icons drawn in pieces at the wrong place between the step's images.
-         * The one doing nothing: the first 8 bytes of a buffer of the bottom screen's that no other request runs, a
-         * write to no register (0x001, no byte of it), put there for the images between and the game's bytes put
-         * back for the last. Without such a buffer, nothing is left out. */
-        for (uint32_t i = bot_from; i < bot_to && !noop_at; ++i) {
-            const uint32_t *r = reqs + i * LM_REQ_WORDS;
-            if ((r[0] & 0xFFu) != 1u || r[2] < 8u || (r[1] & 7u)) continue;
-            int shared = 0;
-            for (uint32_t k = 0; k < saved_20 && !shared; ++k)
-                shared = (k < bot_from || k >= bot_to) && (reqs[k * LM_REQ_WORDS] & 0xFFu) == 1u && reqs[k * LM_REQ_WORDS + 1u] == r[1];
-            if (!shared) noop_at = r[1];
-        }
-        if (!noop_at) bot_from = bot_to = fx_from = fx_to = 0u;
-        /* The HUD's command buffers: the top screen's last layer, from the last run of the layers' setup buffer (the
-         * first one the top screen runs twice with flags 6: 0x1432E610, 0x5C0 bytes) to the top screen's transfer.
-         * Their matrices are paired with the previous step's by place, texture and order: the action button's, on the
-         * same texture as other HUD parts that come and go, were paired with another part's and drawn sliding through
-         * the texture between the step's images ("Ranger" seen as pieces of other words). Run at those images after
-         * one more buffer doing nothing, they are at other places than at the step's last image: nothing paired,
-         * the HUD as the step left it, as the console shows it for the whole step. */
-        for (uint32_t i = bot_to, top_end = saved_20; i < top_end && noop_at && !hud_from; ++i) {
-            const uint32_t *r = reqs + i * LM_REQ_WORDS;
-            if ((r[0] & 0xFFu) == 3u && (r[2] < 0x1F000000u || r[2] >= 0x1F600000u)) break;
-            if ((r[0] & 0xFFu) != 1u || r[3] != 6u) continue;
-            uint32_t last = i;
-            for (uint32_t k = i + 1u; k < saved_20; ++k) {
-                const uint32_t *q = reqs + k * LM_REQ_WORDS;
-                if ((q[0] & 0xFFu) == 3u && (q[2] < 0x1F000000u || q[2] >= 0x1F600000u)) break;
-                if ((q[0] & 0xFFu) == 1u && q[1] == r[1]) last = k;
-            }
-            if (last != i) hud_from = last;
-        }
+/* SwapAndWaitVSync(r0 = app, r1 = display mask (0x402), r2 = wait for the refresh (1)) */
+RECOMP_OVERRIDE(0x002D9F74) {
+    if (!g_gzw_draw) { /* a step with nothing to place: the game's own image, once */
+        CALL(RECOMP_ORIGINAL(0x002D9F74));
+        return;
     }
-    const uint32_t noop_was[2] = {noop_at ? mem_read32(ctx, noop_at) : 0u, noop_at ? mem_read32(ctx, noop_at + 4u) : 0u};
-    /* LM_FX_SKIP=1: the effect's copies left out of the images between, as before (to compare) */
-    static int fx_skip = -1;
-    if (fx_skip < 0) fx_skip = getenv("LM_FX_SKIP") != 0;
-    /* the bottom screen drawn at every image: its requests kept, the HUD left unpaired by its setup buffer run once
-     * more (the places after it shifted by one, as by the buffer doing nothing, which is the bottom screen's) */
-    const int bot_every = ctrn_bottom_every();
-    if (bot_to) { /* drawn at every image too: the last bottom made is this image's */
-        ctx->r[12] = 75u;
-        SVC(0x002D9F74u, 0xF0u);
-    }
+    const uint32_t app = ctx->r[0];
+    const uint32_t mask = ctx->r[1];
+    const uint32_t saved_lr = ctx->r[14];
 
-    if (has_reqs) {
-        ctx->r[0] = 3u; /* a replayed list, one image per refresh of the display */
-        ctx->r[12] = 51u;
-        SVC(0x002D9F74u, 0xF0u);
-        const uint32_t sub_count = ctx->r[0] ? ctx->r[0] : 1u;
-        const uint64_t step_from = lm_ticks(ctx);
+    const uint32_t pair = app + 0xACu;
+    const uint32_t g_nngx = 0x00507318u; /* literal of nngxRunCmdlist (0x001232B0), also nngxSwapBuffers' state */
 
-        for (uint32_t sub = 0; sub < sub_count; ++sub) {
-            ctx->r[0] = sub;
-            ctx->r[1] = sub_count;
-            ctx->r[12] = 52u;
-            SVC(0x002D9F74u, 0xF0u);
-            const uint32_t is_last = ctx->r[1];
-            const uint64_t image_from = lm_ticks(ctx);
-
-            if (bot_to) { /* the list without the bottom screen's requests (nor the effect's), whole at the step's last image */
-                if (!bot_every) {
-                    mem_write32(ctx, noop_at, is_last ? noop_was[0] : 0u);
-                    mem_write32(ctx, noop_at + 4u, is_last ? noop_was[1] : 0x00000001u);
-                }
-                uint32_t n = 0u;
-                for (uint32_t i = 0; i < saved_20; ++i) {
-                    const uint32_t *r = reqs + i * LM_REQ_WORDS;
-                    if (!is_last && hud_from && i == hud_from) {
-                        for (uint32_t w = 0; w < LM_REQ_WORDS; ++w)
-                            mem_write32(ctx, req_arr + (n * LM_REQ_WORDS + w) * 4u, bot_every ? r[w] : w == 0u ? 1u : w == 1u ? noop_at : w == 2u ? 8u : 0u);
-                        ++n;
-                    }
-                    /* the screen effect's copies at every image: left out, the images between had no effect at all
-                     * (the Giants' chamber, the Moon, the lairs dark and sharp 4 images in 5, the step's own hazy) */
-                    const int out = !is_last && !bot_every && ((i >= bot_from && i < bot_to) || (fx_skip && i >= fx_from && i < fx_to));
-                    if (out && (r[0] & 0xFFu) != 1u) continue;
-                    for (uint32_t w = 0; w < LM_REQ_WORDS; ++w)
-                        mem_write32(ctx, req_arr + (n * LM_REQ_WORDS + w) * 4u, out && w == 1u ? noop_at : out && w == 2u ? 8u : r[w]);
-                    ++n;
-                }
-                mem_write32(ctx, cur_cl + 0x20u, n);
-            } else
-                mem_write32(ctx, cur_cl + 0x20u, saved_20);
-            mem_write32(ctx, cur_cl + 0x24u, saved_24);
-            mem_write32(ctx, cur_cl + 0x28u, saved_28);
-            mem_write32(ctx, cur_cl + 0x30u, saved_30);
-            mem_write32(ctx, cur_cl + 0x34u, saved_34);
-            mem_write8(ctx, g_nngx + 0x18u, saved_18);
-            mem_write8(ctx, g_nngx + 0x11u, 0u);
-            mem_write8(ctx, g_nngx + 0x12u, 0u);
-
-            int ok = lm_call_arm(ctx, 0x00123254u);     /* nngxRunCmdlist */
-            if (ok) ok = lm_call_arm(ctx, 0x0011A348u); /* nngxWaitCmdlistDone */
-
-            ctx->r[12] = 53u; /* subframe_end */
-            SVC(0x002D9F74u, 0xF0u);
-            if (!ok) return;
-
-            /* the pictures made shown (nngxSwapbuffers), its buffer index kept but at the step's last image */
-            const uint32_t swap0 = !is_last ? mem_read32(ctx, g_nngx + 0x14Cu) : 0u;
-            const uint32_t swap1 = !is_last ? mem_read32(ctx, g_nngx + 0x150u) : 0u;
-            ctx->r[0] = mask;
-            if (!lm_call_arm(ctx, 0x0011A1B0u)) return;
-            if (!is_last) {
-                mem_write32(ctx, g_nngx + 0x14Cu, swap0);
-                mem_write32(ctx, g_nngx + 0x150u, swap1);
-            }
-
-            ctx->r[0] = 2u; /* into the host's queue, shown from there at the display's own pace */
-            ctx->r[12] = 54u;
-            SVC(0x002D9F74u, 0xF0u);
-            const uint64_t now = lm_ticks(ctx);
-            lm_note(is_last ? &g_lm_last : &g_lm_image, now - image_from);
-
-            if (!is_last) {
-                ctx->r[12] = 63u; /* the time left before the next image, or straight to the last one when late */
-                SVC(0x002D9F74u, 0xF0u);
-                const uint32_t sleep_lo = ctx->r[0], sleep_hi = ctx->r[1];
-                /* the host counts every image at the cost of the others: the step's last one, dearer (8 to 9 ms in
-                 * the bosses' lairs for 5), ended past the refresh that ends the step, and the step took two more
-                 * (42 ms, 4 steps a second). An image between given up when, with it, the last would end past 32 ms
-                 * into the step (the refresh comes at 33.4). */
-                const uint64_t sleep_ticks = ((uint64_t)sleep_hi << 32 | sleep_lo) * 268111856u / 1000000000u;
-                const int late = sub + 1u < sub_count - 1u &&
-                                 now + sleep_ticks + g_lm_image + g_lm_last > step_from + 32u * LM_MS;
-                if ((ctx->r[2] || late) && sub + 1u < sub_count - 1u) {
-                    sub = sub_count - 2u;
-                } else if (sleep_lo || sleep_hi) {
-                    ctx->r[0] = sleep_lo;
-                    ctx->r[1] = sleep_hi;
-                    SVC(0x002D9F74u, 0x0Au); /* svcSleepThread: the other threads run meanwhile */
-                }
-            }
-        }
-        if (bot_to) { /* the list as the game left it */
-            mem_write32(ctx, noop_at, noop_was[0]);
-            mem_write32(ctx, noop_at + 4u, noop_was[1]);
-            for (uint32_t i = 0; i < saved_20 * LM_REQ_WORDS; ++i) mem_write32(ctx, req_arr + i * 4u, reqs[i]);
-            mem_write32(ctx, cur_cl + 0x20u, saved_20);
-        }
-    } else {
-        /* nothing in the list: run once and swap */
-        if (!lm_call_arm(ctx, 0x00123254u)) return;
-        if (!lm_call_arm(ctx, 0x0011A348u)) return;
-        ctx->r[0] = mask;
-        if (!lm_call_arm(ctx, 0x0011A1B0u)) return;
-    }
+    /* the step's last image run and shown */
+    const uint32_t cur_cl_idx = mem_read32(ctx, pair);
+    if (lm_show(ctx, app, mask) < 0) return;
 
     /* 3. the game's 3D slider, then its display buffers flipped and bound for the next step (app->vt[0x14], [0x0C], [0x10]) */
     if (!lm_call_vt(ctx, app, 0x14u)) return;
@@ -388,4 +242,234 @@ RECOMP_OVERRIDE(0x002D9F74) {
     if (!lm_call_vt(ctx, app, 0x18u)) return;
 
     RETURN_TO(saved_lr);
+}
+
+/* native 68 (matrices: register, vec4s, where, name) or 82 (values: where, words, kind, name), ended by 69 */
+static void gzw_place(Context *ctx, uint32_t native, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t name) {
+    const uint32_t a0 = ctx->r[0], a1 = ctx->r[1], a2 = ctx->r[2], a3 = ctx->r[3], a12 = ctx->r[12], lr = ctx->r[14];
+    ctx->r[0] = r0, ctx->r[1] = r1, ctx->r[2] = r2, ctx->r[3] = name, ctx->r[12] = native;
+    ctx->host->svc(ctx, 0xF0u);
+    ctx->r[0] = a0, ctx->r[1] = a1, ctx->r[2] = a2, ctx->r[3] = a3, ctx->r[12] = a12, ctx->r[14] = lr;
+}
+
+static uint32_t g_gzw_dones, g_lm_2d;
+/* f_00116168(the 2D of the two screens): put in the scene's lists, emptied as it is drawn: again for each image */
+RECOMP_OVERRIDE(0x00116168) {
+    g_lm_2d = ctx->r[0];
+    CALL(RECOMP_ORIGINAL(0x00116168));
+}
+
+/* f_00115E6C(scene): draws the step's picture, both screens. Here the step's images but the last, each shown as soon as
+ * drawn; the last is the game's own call, shown by the swap: between the two the game works on (a file read and waited
+ * for, its time held by an image added: the wait never ended) */
+RECOMP_OVERRIDE(0x00115E6C) {
+    const uint32_t scene = ctx->r[0], back = ctx->r[14];
+    if (back == LM_SENTINEL) { CALL(RECOMP_ORIGINAL(0x00115E6C)); return; }
+    gzw_begin(ctx);
+    if (g_gzw_draw) g_gzw_dones = 0u;
+    while (g_gzw_draw && !g_gzw_last) {
+        ctx->r[0] = scene;
+        if (!lm_call_arm(ctx, LM_RENDER) || lm_show(ctx, mem_read32(ctx, LM_G_APP), 0x402u) < 0) return;
+        /* what the loop takes back after the scene (0x0010E418..0x0010E430): the shadows' count, else the last image of
+         * the step was without its 19th; the other is as short */
+        ctx->r[0] = scene + 0x18F0u;
+        if (!lm_call_arm(ctx, 0x00115E50u)) return;
+        ctx->r[0] = scene + 0x2850u;
+        if (!lm_call_arm(ctx, 0x00117DCCu)) return;
+        gzw_begin(ctx);
+        ctx->r[0] = g_lm_2d;
+        if (!lm_call_arm(ctx, 0x00116168u)) return;
+    }
+    ctx->r[0] = scene, ctx->r[14] = back;
+    CALL(RECOMP_ORIGINAL(0x00115E6C));
+}
+
+/* f_00303978(layer): what it was given to draw in the step, forgotten once drawn: after the step's last image */
+RECOMP_OVERRIDE(0x00303978) {
+    if (g_gzw_draw && !g_gzw_last) RETURN_TO(ctx->r[14]);
+    CALL(RECOMP_ORIGINAL(0x00303978));
+}
+
+/* the game's function with `n` things placed around it, then as it was; the cameras are put back by the frame, so
+ * nothing else is placed around one of these (a matrix that stayed still leaves nothing to put back: an end too many
+ * would take the one around it) */
+enum { GZW_SENTINEL = LM_SENTINEL };
+#define GZW_BEGIN(address) \
+    const uint32_t back = ctx->r[14]; \
+    if (!g_gzw_draw || back == GZW_SENTINEL) { CALL(RECOMP_ORIGINAL(address)); return; }
+#define GZW_END(address, n) do { \
+    const int done = lm_call_arm(ctx, (address)); \
+    for (uint32_t k = (n); k; --k) gzw_place(ctx, 69u, 0u, 0u, 0u, 0u); \
+    if (!done) return; \
+    RETURN_TO(back); \
+} while (0)
+
+/* What the game works out for a model at its first drawing in a step, and keeps for the step (the second eye, a second
+ * pass): its bones and its lights by the view. Worked out again at each image's first drawing, from where the game was
+ * before the step's first one. */
+typedef struct { uint32_t at, image; uint8_t was[7]; } GzwDone;
+static GzwDone g_gzw_done[1024]; /* the step's models and lights; shortcut: one past the table keeps the first image's */
+/* what is known of something worked out once a step: *how 2 at the step's first time, 1 at another image's first, else 0 */
+static GzwDone *gzw_done(uint32_t at, int first, int *how) {
+    GzwDone *d = NULL;
+    *how = 0;
+    for (uint32_t i = 0; i < g_gzw_dones && !d; ++i) if (g_gzw_done[i].at == at) d = g_gzw_done + i;
+    if (d) *how = d->image != g_gzw_sub;
+    else if (first && g_gzw_dones < sizeof g_gzw_done / sizeof *g_gzw_done) d = g_gzw_done + g_gzw_dones++, d->at = at, *how = 2;
+    if (d) d->image = g_gzw_sub;
+    return d;
+}
+
+/* f_002FC1A8, f_002FD7D0(model): once a step (model + 0x1B4) */
+static void gzw_model(Context *ctx, uint32_t done) {
+    int how;
+    if (g_gzw_draw && gzw_done(done, !mem_read8(ctx, done), &how) && how == 1) mem_write8(ctx, done, 0u);
+}
+RECOMP_OVERRIDE(0x002FC1A8) {
+    gzw_model(ctx, ctx->r[0] + 0x1B4u);
+    CALL(RECOMP_ORIGINAL(0x002FC1A8));
+}
+RECOMP_OVERRIDE(0x002FD7D0) {
+    gzw_model(ctx, ctx->r[0] + 0x1B4u);
+    CALL(RECOMP_ORIGINAL(0x002FD7D0));
+}
+
+/* f_00267338(lights, view): four lights, 0x118 bytes each, by the view; what changed
+ * since the last drawing is noted (+ 0x6D, + 0x4F9, + 0x4FA, each light's + 0x115) */
+static void gzw_lights(Context *ctx, int once) {
+    static const uint16_t at[7] = {0x6D, 0x4F9, 0x4FA, 0x185, 0x29D, 0x3B5, 0x4CD};
+    const uint32_t lights = ctx->r[0];
+    int how;
+    if (!g_gzw_draw) return;
+    GzwDone *d = gzw_done(lights, !once || !mem_read8(ctx, lights + 0x6Fu), &how);
+    for (uint32_t i = 0; d && i < 7u; ++i) {
+        if (how == 2) d->was[i] = mem_read8(ctx, lights + at[i]);
+        if (how == 1) mem_write8(ctx, lights + at[i], d->was[i]);
+    }
+    if (d && how == 1 && once) mem_write8(ctx, lights + 0x6Fu, 0u);
+}
+RECOMP_OVERRIDE(0x00267338) {
+    gzw_lights(ctx, 0);
+    CALL(RECOMP_ORIGINAL(0x00267338));
+}
+
+/* f_0011DD68: the bottom screen: in the step's last image alone when it costs a drawing for nothing */
+RECOMP_OVERRIDE(0x0011DD68) {
+    if (g_gzw_draw && !g_gzw_last && !ctrn_bottom_every()) RETURN_TO(ctx->r[14]);
+    CALL(RECOMP_ORIGINAL(0x0011DD68));
+}
+
+/* where a view (3x4) looks from, turned round: what the models are drawn from is this, kept apart (+ 0x174) */
+static void lm_from(Context *ctx, uint32_t view, float out[3]) {
+    float m[12];
+    for (uint32_t i = 0; i < 12u; ++i) { const uint32_t w = mem_read32(ctx, view + i * 4u); memcpy(&m[i], &w, 4); }
+    for (uint32_t i = 0; i < 3u; ++i) out[i] = m[i] * m[3] + m[4u + i] * m[7] + m[8u + i] * m[11];
+}
+
+/* f_002C73E4(gzw, a pass's camera, eye): its projection, its view, where it is (both ways). The point it looks from
+ * follows the view placed: placed as a value of its own, it stayed behind on the first step of a move, and the whole
+ * scene jumped */
+RECOMP_OVERRIDE(0x002C73E4) {
+    GZW_BEGIN(0x002C73E4);
+    const uint32_t camera = ctx->r[1], right = ctx->r[2] != 0x400u && ctx->r[2] != 0x401u;
+    const uint32_t view = camera + (right ? 0xB4u : 0x84u);
+    float now[3], placed[3];
+    uint32_t from[3];
+    lm_from(ctx, view, now);
+    gzw_place(ctx, 68u, 0u, 4u, camera + (right ? 0x44u : 4u), 0u);
+    gzw_place(ctx, 68u, 4u, 3u, view, 0u);
+    gzw_place(ctx, 68u, 7u, 3u, camera + (right ? 0x114u : 0xE4u), 0u);
+    if (right) gzw_place(ctx, 68u, 10u, 3u, camera + 0x144u, 0u);
+    lm_from(ctx, view, placed);
+    for (uint32_t i = 0; i < 3u; ++i) {
+        float v;
+        from[i] = mem_read32(ctx, camera + 0x174u + i * 4u);
+        memcpy(&v, &from[i], 4);
+        if (placed[i] == now[i]) continue;
+        v += placed[i] - now[i];
+        uint32_t w;
+        memcpy(&w, &v, 4);
+        mem_write32(ctx, camera + 0x174u + i * 4u, w);
+    }
+    const int done = lm_call_arm(ctx, 0x002C73E4u);
+    for (uint32_t i = 0; i < 3u; ++i) mem_write32(ctx, camera + 0x174u + i * 4u, from[i]);
+    for (uint32_t k = right ? 4u : 3u; k; --k) gzw_place(ctx, 69u, 0u, 0u, 0u, 0u);
+    if (done) RETURN_TO(back);
+}
+
+/* f_002FD9F0(camera, ...): its place (+ 0x18 of what + 0x18 points to) and its opening (+ 0) */
+RECOMP_OVERRIDE(0x002FD9F0) {
+    GZW_BEGIN(0x002FD9F0);
+    const uint32_t camera = ctx->r[0], node = mem_read32(ctx, camera + 0x18u);
+    gzw_place(ctx, 82u, camera, 6u, 2u, 0u);
+    if (node) gzw_place(ctx, 68u, 0u, 3u, node + 0x18u, 0u);
+    GZW_END(0x002FD9F0u, node ? 2u : 1u);
+}
+
+/* f_002FAC14(model, shapes, which, ...): a shape's bones, from the pose's in the world (+ 0x1C) */
+RECOMP_OVERRIDE(0x002FAC14) {
+    GZW_BEGIN(0x002FAC14);
+    const uint32_t pose = mem_read32(ctx, ctx->r[0] + 0xCu), at = mem_read32(ctx, pose + 0x1Cu);
+    const uint32_t bones = mem_read32(ctx, mem_read32(ctx, mem_read32(ctx, pose + 0xCu)) + 8u);
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < bones; i += 32u, ++n) /* native 68: 32 bones at most */
+        gzw_place(ctx, 68u, i, (bones - i < 32u ? bones - i : 32u) * 3u, at + i * 0x30u, 0u);
+    GZW_END(0x002FAC14u, n);
+}
+
+/* f_002F7930(shape, its place, ...): a shape of the game's own (the effects) */
+RECOMP_OVERRIDE(0x002F7930) {
+    GZW_BEGIN(0x002F7930);
+    gzw_place(ctx, 68u, 0u, 3u, ctx->r[1], ctx->r[0]);
+    GZW_END(0x002F7930u, 1u);
+}
+
+/* f_00266230(the batch, a 2D quad): the quad copied in the batch the 2D goes through: its place (+ 0x30) and its colours
+ * (+ 0), under the quad's own address and what it shows (+ 0x10: a letter changed is no letter moved) */
+RECOMP_OVERRIDE(0x00266230) {
+    GZW_BEGIN(0x00266230);
+    const uint32_t quad = ctx->r[1];
+    uint32_t shows = quad;
+    for (uint32_t i = 0; i < 8u; ++i) shows = shows * 31u + mem_read32(ctx, quad + 0x10u + i * 4u);
+    gzw_place(ctx, 82u, quad + 0x30u, 4u, 0x102u, shows);
+    gzw_place(ctx, 82u, quad, 4u, 0x101u, shows ^ 1u);
+    GZW_END(0x00266230u, 2u);
+}
+
+/* f_002FC5A8, f_002FC6C4, f_002FC7E4(the batch, a pane): a pane's quads, under the matrix its vt[0x10] gives */
+static int lm_pane(Context *ctx, uint32_t entry) {
+    const uint32_t batch = ctx->r[0], pane = ctx->r[1];
+    ctx->r[0] = pane;
+    if (!lm_call_arm(ctx, mem_read32(ctx, mem_read32(ctx, pane) + 0x10u))) return 0;
+    gzw_place(ctx, 68u, 0u, 3u, ctx->r[0], 0u);
+    ctx->r[0] = batch, ctx->r[1] = pane;
+    const int done = lm_call_arm(ctx, entry);
+    gzw_place(ctx, 69u, 0u, 0u, 0u, 0u);
+    return done;
+}
+#define LM_PANE(address) \
+    const uint32_t back = ctx->r[14]; \
+    if (!g_gzw_draw || back == GZW_SENTINEL) { CALL(RECOMP_ORIGINAL(address)); return; } \
+    if (lm_pane(ctx, (address))) RETURN_TO(back)
+RECOMP_OVERRIDE(0x002FC5A8) { LM_PANE(0x002FC5A8); }
+RECOMP_OVERRIDE(0x002FC6C4) { LM_PANE(0x002FC6C4); }
+RECOMP_OVERRIDE(0x002FC7E4) { LM_PANE(0x002FC7E4); }
+
+/* f_002C70BC(gzw, register, vec4s, where): a uniform sent; a copy on the stack is named by who sends it */
+RECOMP_OVERRIDE(0x002C70BC) {
+    GZW_BEGIN(0x002C70BC);
+    if (back == 0x002C71ECu || back == 0x002C723Cu || back == 0x002C7264u) { /* the 2D's batch, placed as it was filled */
+        CALL(RECOMP_ORIGINAL(0x002C70BC));
+        return;
+    }
+    const uint32_t reg = ctx->r[1], n = ctx->r[2], at = ctx->r[3], named = at < 0x08000000u || at - ctx->r[13] < 0x2000u;
+    gzw_place(ctx, 82u, at, n * 4u, named ? 0x102u : 2u, back ^ reg << 1 ^ ctx->r[4] ^ (back == 0x0011E228u ? ctx->r[5] : 0u)); /* r5: a pass */
+    GZW_END(0x002C70BCu, 1u);
+}
+/* f_00267250(gzw, which, a texture's matrix) */
+RECOMP_OVERRIDE(0x00267250) {
+    GZW_BEGIN(0x00267250);
+    const uint32_t which = ctx->r[1], at = ctx->r[2], named = at < 0x08000000u || at - ctx->r[13] < 0x2000u;
+    gzw_place(ctx, 82u, at, 12u, named ? 0x100u : 0u, back ^ which << 1 ^ ctx->r[4]);
+    GZW_END(0x00267250u, 1u);
 }
