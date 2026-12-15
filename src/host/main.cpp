@@ -502,7 +502,7 @@ int main(int argc, char** argv) {
   const auto motion_of = [](const pn_input& in, host::Services::Input& to) {
     if (in.tilt_vertical) to.accel[1] = 0.0f, to.accel[2] = -1.0f;
     if (in.accel_on) std::copy(in.accel, in.accel + 3, to.accel);
-    to.gyro[in.tilt_vertical ? 2 : 1] = 90.0f * in.tilt_yaw;
+    to.gyro[in.tilt_vertical ? 2 : 1] = -90.0f * in.tilt_yaw; // to the right: clockwise
     if (in.gyro_on)
       for (int i = 0; i < 3; ++i) to.gyro[i] += in.gyro[i];
   };
