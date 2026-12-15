@@ -219,6 +219,7 @@ public:
   // A piece of command list the game's step wrote (its effects), about to be drawn: each draw's values (its emitter's
   // time, place, colours) on their way between the two steps until the image's end, followed by the draw's vertex buffer.
   void effect_list(uint32_t address, uint32_t bytes);
+  static std::vector<int> same_particles(const std::vector<uint32_t>& before, const std::vector<uint32_t>& now, uint32_t per);
   // Record PICA VSH float uniforms baked into command buffers during GameState::Update/Draw (before RenderFrame).
   void vsh_record_baked(uint32_t cmd_dst, uint32_t reg_idx, uint32_t vec4_count, uint32_t src_va, uint32_t sp, uint32_t lr);
 
@@ -585,7 +586,7 @@ private:
   // Generic VSH float uniform matrix/palette state (Grezzo OoT3D / MM3D)
   std::unordered_map<uint64_t, Mtx34> prev_vsh_mtx34_, curr_vsh_mtx34_;
   std::unordered_map<uint64_t, Mtx44> prev_vsh_mtx44_, curr_vsh_mtx44_;
-  struct Values { std::vector<uint32_t> words; std::vector<float> moved; }; // moved: by how much each went the step before
+  struct Values { std::vector<uint32_t> words; std::vector<float> moved; std::vector<int> of; }; // moved: by how much each went the step before; of: same_particles()
   std::unordered_map<uint64_t, Values> prev_values_, curr_values_; // by address and count (values_begin)
   std::unordered_map<uint64_t, Values> prev_effects_, curr_effects_; // by vertex buffer (effect_list)
   std::unordered_set<uint32_t> effect_lists_; // those placed in this image already

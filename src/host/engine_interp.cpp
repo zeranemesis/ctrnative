@@ -1,6 +1,7 @@
 #include "engine_interp.hpp"
 #include "profiler.hpp"
 
+#include <bit>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -1675,47 +1676,118 @@ void EngineInterp::values_begin(uint32_t address, uint32_t count, uint32_t kind,
   saved_vsh_.push_back(std::move(saved));
 }
 
+// a list's particles (per words each) -> which of the step before's each one is, -1: none (just born). By what they
+// hold, not by their rank: new ones come in at the head and push the others along (A Link Between Worlds' snow, three a
+// step, each flake was blended with the one three places before). Each value counts by how far it is of its spread
+std::vector<int> EngineInterp::same_particles(const std::vector<uint32_t>& before, const std::vector<uint32_t>& now, uint32_t per) {
+  const int nb = static_cast<int>(before.size() / per), nn = static_cast<int>(now.size() / per);
+  std::vector<int> of(nn, -1);
+  if (nb < 4 || nn < 4) { // too few to tell apart: by rank
+    for (int k = 0; nb == nn && k < nn; ++k) of[k] = k;
+    return of;
+  }
+  const auto value = [per](const std::vector<uint32_t>& v, int k, uint32_t w) { return std::bit_cast<float>(v[k * per + w]); };
+  std::vector<float> scale(per);
+  for (uint32_t w = 0; w < per; ++w) {
+    float lo = INFINITY, hi = -INFINITY;
+    bool known = true; // some words are never written: whatever the memory held
+    for (const auto* v : {&before, &now})
+      for (int k = 0; k < static_cast<int>(v->size() / per); ++k) {
+        const float f = value(*v, k, w);
+        known = known && std::fabs(f) < 1e6f, lo = std::min(lo, f), hi = std::max(hi, f);
+      }
+    scale[w] = known && hi > lo ? 1.0f / (hi - lo) : 0.0f;
+  }
+  constexpr int reach = 32; // shortcut: up to 32 born or gone before it in a step, more are left at the step's place
+  constexpr float none = 1e9f;
+  std::vector<float> cost(size_t(nn) * (2 * reach + 1), none);
+  for (int k = 0; k < nn; ++k)
+    for (int b = std::max(0, k - reach); b <= std::min(nb - 1, k + reach); ++b) {
+      float c = 0.0f;
+      for (uint32_t w = 0; w < per; ++w) if (scale[w] > 0.0f) c += std::fabs(value(now, k, w) - value(before, b, w)) * scale[w];
+      cost[size_t(k) * (2 * reach + 1) + (b - k + reach)] = c;
+    }
+  int usual = 2 * reach + 1; // the second time, by how many places most of them moved counts too
+  for (int pass = 0; pass < 2; ++pass) {
+    const auto at = [&](int k, int b) {
+      return cost[size_t(k) * (2 * reach + 1) + (b - k + reach)] - (b - k + reach == usual ? 0.2f : 0.0f);
+    };
+    std::vector<int> back(nb, -1);
+    std::fill(of.begin(), of.end(), -1);
+    for (int k = 0; k < nn; ++k)
+      for (int b = std::max(0, k - reach); b <= std::min(nb - 1, k + reach); ++b) {
+        if (of[k] < 0 || at(k, b) < at(k, of[k])) of[k] = b;
+        if (back[b] < 0 || at(k, b) < at(back[b], b)) back[b] = k;
+      }
+    int moved[2 * reach + 1] = {};
+    for (int k = 0; k < nn; ++k) {
+      if (of[k] >= 0 && (back[of[k]] != k || at(k, of[k]) > 1.0f)) of[k] = -1;
+      if (of[k] >= 0) ++moved[of[k] - k + reach];
+    }
+    usual = static_cast<int>(std::max_element(moved, moved + 2 * reach + 1) - moved);
+  }
+  return of;
+}
+
 void EngineInterp::effect_list(uint32_t address, uint32_t bytes) {
   if (!active() || !in_frame_ || bytes < 8u || bytes > 0x40000u || address < 0x00100000u || address >= 0x30000000u) return;
   if (!effect_lists_.insert(address).second) return; // drawn twice in an image: placed already
   const uint32_t n = bytes / 4u;
   std::vector<uint32_t> ws(n);
   memory_.read(address, ws.data(), n * 4u);
-  std::vector<uint32_t> at, now; // the float32 uniforms sent since the last draw: where in the list, and their words
+  struct Sent { std::vector<uint32_t> at, now; }; // float32 uniforms: where in the list, and their words
+  std::vector<Sent> sent; // since the last draw, one an upload
+  std::map<std::pair<uint64_t, uint32_t>, Sent> all; // by what draws them (its vertices, its indices) and words each
   uint32_t vr[0x30] = {};
   bool f32 = false, moved_any = false;
-  std::vector<uint32_t> out = ws;
   for (uint32_t i = 0; i + 2u <= n;) {
     const uint32_t hdr = ws[i + 1u], reg = hdr & 0xFFFFu, extra = hdr >> 20 & 0xFFu;
     if (reg >= 0x300u || i + 2u + extra > n) break;
     for (uint32_t k = 0; k <= extra; ++k) {
       const uint32_t r = hdr >> 31 ? reg + k : reg, where = k ? i + 1u + k : i, v = ws[where];
-      if (r == 0x2C0u) f32 = v >> 31;
-      else if (reg == 0x2C1u && f32) at.push_back(where), now.push_back(v);
+      if (r == 0x2C0u) {
+        f32 = v >> 31;
+        if (f32) sent.emplace_back();
+      } else if (r >= 0x2C1u && r <= 0x2C8u && f32 && !sent.empty()) sent.back().at.push_back(where), sent.back().now.push_back(v);
       else if (r >= 0x200u && r < 0x22Eu && (hdr >> 16 & 0xFu)) vr[r - 0x200u] = v;
       else if (r == 0x22Eu || r == 0x22Fu) {
-        uint64_t key = (uint64_t{vr[0x00]} << 32 | vr[0x03]) * 0x9E3779B97F4A7C15ull ^ vr[r == 0x22Fu ? 0x27 : 0x2A];
-        key ^= (uint64_t{vsh_seq_[key]++} + 1u) * 0xD6E8FEB86659FD93ull;
-        const auto it = prev_effects_.find(key);
-        const Values* before = it != prev_effects_.end() && it->second.words.size() == now.size() ? &it->second : nullptr;
-        Values& kept = curr_effects_[key];
-        if (kept.words.empty() || noted()) kept.words = now, kept.moved.assign(now.size(), 0.0f);
-        for (size_t w = 0; before && w < now.size(); ++w) {
-          float a, b;
-          std::memcpy(&a, &before->words[w], 4), std::memcpy(&b, &now[w], 4);
-          if (before->words[w] == now[w] || !(std::isnormal(a) || a == 0.0f) || !(std::isnormal(b) || b == 0.0f)) continue;
-          const float d = b - a;
-          kept.moved[w] = d;
-          if (jumps(d, before->moved[w])) continue;
-          const float p = b - d * (1.0f - alpha_);
-          std::memcpy(&out[at[w]], &p, 4);
-          moved_any = true;
+        const uint64_t drawn = (uint64_t{vr[0x00]} << 32 | vr[0x03]) * 0x9E3779B97F4A7C15ull ^ vr[r == 0x22Fu ? 0x27 : 0x2A];
+        for (Sent& one : sent) {
+          if (one.now.empty()) continue;
+          Sent& to = all[{drawn, static_cast<uint32_t>(one.now.size())}];
+          to.at.insert(to.at.end(), one.at.begin(), one.at.end());
+          to.now.insert(to.now.end(), one.now.begin(), one.now.end());
         }
-        at.clear(), now.clear();
+        sent.clear();
       }
     }
     i += 2u + extra;
     i += i & 1u;
+  }
+  std::vector<uint32_t> out = ws;
+  for (const auto& [by, those] : all) {
+    const uint32_t per = by.second;
+    uint64_t key = by.first ^ uint64_t{per} * 0xC2B2AE3D27D4EB4Full;
+    key ^= (uint64_t{vsh_seq_[key]++} + 1u) * 0xD6E8FEB86659FD93ull;
+    const auto it = prev_effects_.find(key);
+    const Values* before = it != prev_effects_.end() ? &it->second : nullptr;
+    Values& kept = curr_effects_[key];
+    if (kept.words != those.now) { // once a step: its images draw the same list
+      kept.words = those.now, kept.moved.assign(those.now.size(), 0.0f);
+      kept.of = before ? same_particles(before->words, those.now, per) : std::vector<int>(those.now.size() / per, -1);
+    }
+    for (size_t w = 0; before && w < those.now.size(); ++w) {
+      const int from = kept.of[w / per];
+      if (from < 0) continue;
+      const size_t was = size_t(from) * per + w % per;
+      const float a = std::bit_cast<float>(before->words[was]), b = std::bit_cast<float>(those.now[w]);
+      if (before->words[was] == those.now[w] || !(std::isnormal(a) || a == 0.0f) || !(std::isnormal(b) || b == 0.0f)) continue;
+      const float d = b - a;
+      kept.moved[w] = d;
+      if (jumps(d, before->moved[was])) continue;
+      out[those.at[w]] = std::bit_cast<uint32_t>(b - d * (1.0f - alpha_));
+      moved_any = true;
+    }
   }
   if (placed() && moved_any) patch_ram(address, out.data(), n * 4u), ++cpu_ptcl_hits_;
 }
