@@ -6,7 +6,7 @@
 
 /*
  * Mario & Sonic at the Rio 2016 Olympic Games (EUR, 000400000017E300) - the game draws every image itself (Super Mario 3D
- * Land's way: the redraw below); the replay of the step's command list described here where that is not taken.
+ * Land's way: the redraw below).
  *
  * SEGA's engine, the same family as the London 2012 one (0004000000054900.c), on nngx's state 0x008C81B8 (+0x11 running,
  * +0x12, +0x18, +0x9C the bound list, +0xA0 the list run; +0x154/+0x158 the refresh counts of the top/bottom screen).
@@ -14,13 +14,8 @@
  * 0x402 through 0x007186EC) clears its bit of the flags 0x008A8B90 (f_006201B0) and, when both are clear, tail-calls
  * nngxRunCmdlist (0x00718614, the bound list); the lists alternate (two objects) and carry the display transfers
  * (request kind 3). nngxWaitCmdlistDone 0x00111428.
- * Here, at that run only (lr 0x0026B2B4), the list is run K times, one image per refresh of the display, each with
- * its moving matrices placed at its time by the host and the top screen's picture its transfer made shown by the host
- * (native 54, r0 7); the step's last image is the game's own list.
- *
- * shortcut: the finished list is replayed, not redrawn (the game's draw function is not called K times); the bottom-screen
- * requests, the commands after the last top transfer and the right-eye block are skipped in the intermediate images, the
- * last image runs everything. Upgrade to a real redraw if a title needs per-image matrices the list cannot carry.
+ * A step with no redraw (a start, a loading: the scene's draw not called) runs its own list once, its picture shown at
+ * its end (native 54, r0 7).
  */
 
 enum { MSR_G_NNGX = 0x008C81B8u, MSR_SENTINEL = 0x00718610u };
@@ -61,69 +56,7 @@ static inline int msr_call_arm_inner(Context *ctx, uint32_t entry) {
  * mode off. An added image's work costs the game's time nothing (set_time_still) */
 static inline int msr_call_arm(Context *ctx, uint32_t entry) { return msr_call_arm_inner(ctx, entry); }
 
-/* The list is run by the refresh's event on nngx's own interrupt thread, which also finishes every request of the list
- * (f_0012507C, from the handlers of the transfers, the fills and the 3D commands): waiting for the list there would never
- * return. So the first image is started here and the next ones are started by the end of the one before (below). */
-static uint32_t g_msr_active = 0u, g_msr_sub = 0u, g_msr_count = 0u, g_msr_list = 0u;
-static uint32_t g_msr_s20, g_msr_s24, g_msr_s28, g_msr_s30, g_msr_s34;
-static uint8_t g_msr_s18;
-
-/* The list's requests (28 bytes each: the kind (1 commands, 2 a fill, 3 a transfer to a screen), for a transfer its picture
- * address, size in and size out) are 0..n of the array at list+0x18. As the Mario Party Top 100 override leaves them out, at
- * every image but the step's last: the bottom screen's transfer (width 0x140) and its commands after the last top transfer
- * (its fills kept), the right eye's block (from the first top transfer to the second, to another picture) while the 3D slider
- * is at 0. */
-enum { MSR_REQS = 64, MSR_REQ_WORDS = 7 };
-static uint32_t g_msr_reqs[MSR_REQS * MSR_REQ_WORDS], g_msr_arr;
-static uint8_t g_msr_skip[MSR_REQS];
-
-/* 0: the list is not one of a picture (no top transfer) */
-static int msr_scan(Context *ctx) {
-    const uint32_t n = g_msr_s20;
-    int32_t top[2] = {-1, -1}, last_top = -1;
-    uint32_t tops = 0u;
-    memset(g_msr_skip, 0, sizeof g_msr_skip);
-    for (uint32_t i = 0; i < n; ++i) {
-        const uint32_t *r = g_msr_reqs + i * MSR_REQ_WORDS;
-        if ((r[0] & 0xFFu) != 3u) continue;
-        if ((r[4] >> 16) == 0x0140u) {
-            continue; /* kept: the host shows a picture when the bottom screen's transfer has run (Gsp::on_picture) */
-        } else if ((r[4] >> 16) != 0x0190u) { /* a copy to a texture, not a screen: not a picture */
-            continue;
-        } else {
-            if (tops < 2u) top[tops] = (int32_t)i;
-            ++tops, last_top = (int32_t)i;
-        }
-    }
-    if (!tops) return 0;
-    if (tops == 2u && !mem_read32(ctx, 0x1FF81080u) && g_msr_reqs[top[0] * MSR_REQ_WORDS + 2] != g_msr_reqs[top[1] * MSR_REQ_WORDS + 2] &&
-        g_msr_reqs[top[0] * MSR_REQ_WORDS + 4] == g_msr_reqs[top[1] * MSR_REQ_WORDS + 4])
-        for (int32_t i = top[0] + 1; i <= top[1]; ++i) g_msr_skip[i] = 1u;
-    return 1;
-}
-
-/* the list as the next image runs it: the counters put back as the game left them (the run uses them up), the requests of
- * the image */
-static void msr_prepare(Context *ctx, int is_last) {
-    const uint32_t list = g_msr_list;
-    uint32_t n = 0u;
-    for (uint32_t i = 0; i < g_msr_s20; ++i) {
-        if (!is_last && g_msr_skip[i]) continue;
-        for (uint32_t w = 0; w < MSR_REQ_WORDS; ++w)
-            mem_write32(ctx, g_msr_arr + (n * MSR_REQ_WORDS + w) * 4u, g_msr_reqs[i * MSR_REQ_WORDS + w]);
-        ++n;
-    }
-    mem_write32(ctx, list + 0x20u, n);
-    mem_write32(ctx, list + 0x24u, g_msr_s24);
-    mem_write32(ctx, list + 0x28u, g_msr_s28);
-    mem_write32(ctx, list + 0x30u, g_msr_s30);
-    mem_write32(ctx, list + 0x34u, g_msr_s34);
-    mem_write8(ctx, MSR_G_NNGX + 0x18u, g_msr_s18);
-    mem_write8(ctx, MSR_G_NNGX + 0x11u, 0u);
-    mem_write8(ctx, MSR_G_NNGX + 0x12u, 0u);
-}
-
-
+enum { MSR_REQ_WORDS = 7 };
 /* ---- The redraw (Super Mario 3D Land's way): the game's own top screen draw at every image ----
  * f_00240790(scene) (the scene's frame, virtual) runs the step (0x00618F3C), then draws the top screen f_006191F4 (called
  * at 0x002407B4) and the bottom one f_006190C4 (its tail call, unless scene+0x355A) into the bound list (nngx +0x9C).
@@ -138,8 +71,7 @@ static void msr_prepare(Context *ctx, int is_last) {
  * the step's own list then runs as the game's, its picture shown at the end of its last request (or at the next draw).
  * The host places each matrix the game sends (nw::gfx 3x4/4x4: 0x0012FD68/0x0012FDEC, 0x00148E08/0x00148E44, bones
  * 0x0012FD30; one from the stack or a scratch place named by its call, the caller's objects and its rank) where it
- * is at the image's time, and blends what the list holds besides (mode 10). As Pokemon Rumble World's.
- * MSR_REJOUE=1: the replay above only. Before (bench-ref/avant-manques/000400000017E300.c.avant-redessin): the replay. */
+ * is at the image's time, and blends what the list holds besides (mode 10). As Pokemon Rumble World's. */
 enum { RIO_TOP = 0x006191F4u, RIO_TOP_LR = 0x002407B8u, RIO_CURSOR = 0x0088A40Cu, RIO_WAIT = 0x00111428u,
        RIO_HEADER = 0x60u, RIO_GAP = 0x18000u /* the bottom screen's draw: up to 0x12E38 bytes seen (100 m) */, RIO_REQS = 64, RIO_IMAGES = 8, RIO_CALLS = 1024, RIO_SEEN = 4096, RIO_SCRATCH = 256 };
 static uint32_t g_rio_draw = 0u;    /* a top screen's draw is under way: the matrices sent are the host's to place */
@@ -148,6 +80,7 @@ static uint32_t g_rio_step = 0u;    /* the step's own top screen drawn here: its
 static uint32_t g_rio_count = 1u;
 static uint32_t g_rio_own = 0u;     /* the step's own list run: its picture still to show */
 static uint32_t g_rio_list = 0u;
+static uint32_t g_rio_run = 0u;     /* that list */
 static uint32_t g_rio_gen = 0u;
 static uint32_t g_rio_kept[RIO_IMAGES][RIO_REQS * MSR_REQ_WORDS], g_rio_kept_n[RIO_IMAGES], g_rio_pending = 0u;
 static uint32_t g_rio_moved_from[RIO_REQS];
@@ -348,11 +281,67 @@ static void rio_learned(void) {
     g_rio_known = g_rio_toggle_n > 0u;
 }
 
+/* The 2D pictures (texts, icons, panels, the coloured quads of the transitions): f_002628CC / f_00262E90(this, r1 = the
+ * quads, r2 = how many, ...), each quad its four corners' colours at +4 (bytes: the host blends no such array) and its
+ * corners at +0x60 (8 or 12 floats). Both placed at the image's time while the draw copies them (native 82), then put back. */
+enum { RIO_PICS = 256 };
+static void rio_host(Context *ctx, uint32_t native, uint32_t r0, uint32_t r1, uint32_t r2) {
+    ctx->r[0] = r0, ctx->r[1] = r1, ctx->r[2] = r2, ctx->r[12] = native;
+    SVC(RIO_TOP, 0xF0u);
+}
+static void rio_pictures(Context *ctx, uint32_t entry, uint32_t size, uint32_t floats) {
+    uint32_t keep[4];
+    for (uint32_t i = 0; i < 4u; ++i) keep[i] = ctx->r[i];
+    const uint32_t lr = ctx->r[14], n = keep[2] < RIO_PICS ? keep[2] : RIO_PICS;
+    for (uint32_t i = 0; i < n; ++i) {
+        rio_host(ctx, 82u, keep[1] + i * size + 4u, 4u, 1u);
+        rio_host(ctx, 82u, keep[1] + i * size + 0x60u, floats, 2u);
+    }
+    for (uint32_t i = 0; i < 4u; ++i) ctx->r[i] = keep[i];
+    const int ok = msr_call_arm(ctx, entry);
+    for (uint32_t i = 0; i < 2u * n; ++i) rio_host(ctx, 69u, 0u, 0u, 0u);
+    if (ok) RETURN_TO(lr);
+}
+static uint32_t g_rio_pic = 0u; /* the function below called from rio_pictures */
+RECOMP_OVERRIDE(0x002628CC) {
+    if (!g_rio_draw || g_rio_pic) {
+        CALL(RECOMP_ORIGINAL(0x002628CC));
+        return;
+    }
+    g_rio_pic = 1u;
+    rio_pictures(ctx, 0x002628CCu, 0x108u, 8u);
+    g_rio_pic = 0u;
+}
+RECOMP_OVERRIDE(0x00262E90) {
+    if (!g_rio_draw || g_rio_pic) {
+        CALL(RECOMP_ORIGINAL(0x00262E90));
+        return;
+    }
+    g_rio_pic = 1u;
+    rio_pictures(ctx, 0x00262E90u, 0x128u, 12u);
+    g_rio_pic = 0u;
+}
+/* f_00627E7C(fade): the whole screen's fade, +0x20 how far (black below 0, white above) */
+RECOMP_OVERRIDE(0x00627E7C) {
+    if (!g_rio_draw) {
+        CALL(RECOMP_ORIGINAL(0x00627E7C));
+        return;
+    }
+    const uint32_t a0 = ctx->r[0], lr = ctx->r[14];
+    rio_host(ctx, 82u, a0 + 0x20u, 1u, 2u);
+    ctx->r[0] = a0;
+    g_rio_draw = 0u; /* nothing else to place in it: the game's own below */
+    const int ok = msr_call_arm(ctx, 0x00627E7Cu);
+    g_rio_draw = 1u;
+    rio_host(ctx, 69u, 0u, 0u, 0u);
+    if (ok) RETURN_TO(lr);
+}
+
 static void rio_added(Context *ctx);
 /* f_006191F4(scene): the top screen's draw; the step's own one at 0x002407B4 */
 RECOMP_OVERRIDE(0x006191F4) {
     const uint32_t a0 = ctx->r[0], saved_lr = ctx->r[14];
-    if (g_rio_inner || saved_lr != RIO_TOP_LR || getenv("MSR_REJOUE")) {
+    if (g_rio_inner || saved_lr != RIO_TOP_LR) {
         CALL(RECOMP_ORIGINAL(0x006191F4));
         return;
     }
@@ -361,7 +350,7 @@ RECOMP_OVERRIDE(0x006191F4) {
     const uint32_t enabled = ctx->r[12] ? ctx->r[0] : 0u;
     ctx->r[0] = a0, ctx->r[14] = saved_lr;
     const uint32_t list = mem_read32(ctx, MSR_G_NNGX + 0x9Cu);
-    if (!enabled || !list || g_msr_active) {
+    if (!enabled || !list) {
         CALL(RECOMP_ORIGINAL(0x006191F4));
         return;
     }
@@ -576,83 +565,31 @@ RECOMP_OVERRIDE(0x006190C4) {
 
 /* nngxRunCmdlist() */
 RECOMP_OVERRIDE(0x00718614) {
-    const uint32_t saved_lr = ctx->r[14];
-    if (saved_lr == 0x0026B2B4u && !g_msr_active) { /* the cadence: list runs against refreshes of the top screen */
-        static uint32_t runs = 0u;
-        if (getenv("MSR_LOG") && ++runs % 60u == 0u)
-            fprintf(stderr, "[msr] runs %u refresh %u%c", runs, mem_read32(ctx, MSR_G_NNGX + 0x154u), 10);
+    if (ctx->r[14] != 0x0026B2B4u) {
+        CALL(RECOMP_ORIGINAL(0x00718614));
+        return;
     }
-    if (!g_msr_active && saved_lr == 0x0026B2B4u && g_rio_own == 2u) { /* the redraw's step: its images first */
+    if (g_rio_own == 2u) { /* the redraw's step: its images first */
         if (g_rio_pending) rio_run_pending(ctx);
         if (ctx->exit) return;
         g_rio_own = 1u;
-        CALL(RECOMP_ORIGINAL(0x00718614));
-        return;
+    } else {
+        ctx->r[12] = 50u; /* engine mode on? (marks it used by the game) */
+        SVC(0x00718614u, 0xF0u);
+        if (ctx->r[12] && ctx->r[0]) { /* the game's own image, shown once, at its run's end */
+            g_rio_own = 1u;
+        }
+        ctx->r[14] = 0x0026B2B4u;
     }
-    if (g_msr_active || saved_lr != 0x0026B2B4u) {
-        CALL(RECOMP_ORIGINAL(0x00718614));
-        return;
-    }
-    /* TEST knob: MSR_AFTER=<n> leaves the game's own run until the top screen's refresh count is n (a test reaching a zone
-     * without drawing the images added all along the way) */
-    static int after_read = 0;
-    static uint32_t after = 0u;
-    if (!after_read) after_read = 1, after = getenv("MSR_AFTER") ? (uint32_t)atoi(getenv("MSR_AFTER")) : 0u;
-    if (mem_read32(ctx, MSR_G_NNGX + 0x154u) < after) {
-        CALL(RECOMP_ORIGINAL(0x00718614));
-        return;
-    }
-    ctx->r[12] = 50u; /* engine mode on? (marks it used by the game) */
-    SVC(0x00718614u, 0xF0u);
-    const uint32_t enabled = ctx->r[12] ? ctx->r[0] : 0u;
-
-    const uint32_t list = mem_read32(ctx, MSR_G_NNGX + 0x9Cu);
-    const uint32_t saved_20 = list ? mem_read32(ctx, list + 0x20u) : 0u;
-    const uint32_t saved_24 = list ? mem_read32(ctx, list + 0x24u) : 0u;
-    const uint32_t saved_28 = list ? mem_read32(ctx, list + 0x28u) : 0u;
-    if (!enabled || !list || mem_read8(ctx, MSR_G_NNGX + 0x11u) || mem_read32(ctx, list + 0x2Cu) != 0x300u ||
-        !((int32_t)saved_28 < (int32_t)saved_20 && (int32_t)saved_24 < (int32_t)saved_20)) {
-        CALL(RECOMP_ORIGINAL(0x00718614));
-        return;
-    }
-    g_msr_s20 = saved_20, g_msr_s24 = saved_24, g_msr_s28 = saved_28;
-    g_msr_s30 = mem_read32(ctx, list + 0x30u);
-    g_msr_s34 = mem_read32(ctx, list + 0x34u);
-    g_msr_s18 = mem_read8(ctx, MSR_G_NNGX + 0x18u);
-    g_msr_arr = mem_read32(ctx, list + 0x18u);
-    if (!g_msr_arr || saved_20 > MSR_REQS) {
-        CALL(RECOMP_ORIGINAL(0x00718614));
-        return;
-    }
-    for (uint32_t i = 0; i < saved_20 * MSR_REQ_WORDS; ++i) g_msr_reqs[i] = mem_read32(ctx, g_msr_arr + i * 4u);
-    if (!msr_scan(ctx)) { /* not a list with a picture: the game's own run */
-        CALL(RECOMP_ORIGINAL(0x00718614));
-        return;
-    }
-
-    ctx->r[0] = 3u; /* a replayed list, one image per refresh of the display */
-    ctx->r[12] = 51u;
-    SVC(0x00718614u, 0xF0u);
-    const uint32_t count = ctx->r[0] ? ctx->r[0] : 1u;
-    if (count < 2u) {
-        CALL(RECOMP_ORIGINAL(0x00718614));
-        return;
-    }
-    ctx->r[0] = 0u;
-    ctx->r[1] = count;
-    ctx->r[12] = 52u;
-    SVC(0x00718614u, 0xF0u);
-    g_msr_active = 1u, g_msr_sub = 0u, g_msr_count = count, g_msr_list = list;
-    msr_prepare(ctx, 0);
-    if (getenv("MSR_LOG")) fprintf(stderr, "[msr] image 0/%u started%c", count, 10);
+    g_rio_run = mem_read32(ctx, MSR_G_NNGX + 0x9Cu);
     CALL(RECOMP_ORIGINAL(0x00718614));
 }
 
-/* the end of a request (the transfers', the fills', the 3D commands'): the last one of a replayed list ends the image,
- * and the next image's run is started from here */
+/* the end of a request (the transfers', the fills', the 3D commands'): after the last one of
+ * the step's own list its picture is shown (on nngx's interrupt thread: waiting for the list there would never return) */
 RECOMP_OVERRIDE(0x0012507C) {
     CALL(RECOMP_ORIGINAL(0x0012507C));
-    if (g_rio_own == 1u && !g_msr_active && !mem_read8(ctx, MSR_G_NNGX + 0x11u) && mem_read32(ctx, MSR_G_NNGX + 0xA0u) == g_rio_list) {
+    if (g_rio_own == 1u && !mem_read8(ctx, MSR_G_NNGX + 0x11u) && mem_read32(ctx, MSR_G_NNGX + 0xA0u) == g_rio_run) {
         const uint32_t back = ctx->r[15] | (ctx->thumb ? 1u : 0u);
         uint32_t keep[16];
         for (uint32_t i = 0; i < 16u; ++i) keep[i] = ctx->r[i];
@@ -662,39 +599,5 @@ RECOMP_OVERRIDE(0x0012507C) {
         RETURN_TO(back);
         return;
     }
-    if (!g_msr_active || mem_read8(ctx, MSR_G_NNGX + 0x11u) || mem_read32(ctx, MSR_G_NNGX + 0xA0u) != g_msr_list) return;
-    const uint32_t back = ctx->r[15] | (ctx->thumb ? 1u : 0u);
-    uint32_t keep[16];
-    for (uint32_t i = 0; i < 16u; ++i) keep[i] = ctx->r[i];
-    const uint32_t keep_thumb = ctx->thumb;
-
-    ctx->r[12] = 53u; /* subframe_end */
-    SVC(0x0012507Cu, 0xF0u);
-    /* into the host's queue: the top screen's picture this image's transfer made (7), not the buffer the screens' registers
-     * point at, which the game swaps only once a step (every image of a step showed the picture of the step before) */
-    ctx->r[0] = 7u;
-    ctx->r[12] = 54u;
-    SVC(0x0012507Cu, 0xF0u);
-    uint32_t sub = g_msr_sub;
-    int ok = 1;
-    if (sub + 1u >= g_msr_count) {
-        g_msr_active = 0u;
-    } else {
-        ctx->r[12] = 63u;
-        SVC(0x0012507Cu, 0xF0u);
-        sub = (ctx->r[2] && sub + 2u < g_msr_count) ? g_msr_count - 1u : sub + 1u;
-        g_msr_sub = sub;
-        ctx->r[0] = sub;
-        ctx->r[1] = g_msr_count;
-        ctx->r[12] = 52u;
-        SVC(0x0012507Cu, 0xF0u);
-        msr_prepare(ctx, ctx->r[1]); /* r1: the last image of the step */
-        if (getenv("MSR_LOG")) fprintf(stderr, "[msr] image %u/%u started%c", sub, g_msr_count, 10);
-        ok = msr_call_arm(ctx, 0x00718614u); /* nngxRunCmdlist (the bound list) */
-    }
-    if (!ok) return;
-    for (uint32_t i = 0; i < 16u; ++i) ctx->r[i] = keep[i];
-    ctx->thumb = keep_thumb;
-    RETURN_TO(back);
 }
 

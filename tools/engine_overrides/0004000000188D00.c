@@ -25,15 +25,14 @@
  * Each picture is given to the host's queue as soon as its list ran, the game's own way showing it at the next step's
  * end (its display a step behind its list): the host's queue holds the images a step (native 51, 8: hold_seconds),
  * as the console.
- * A step without that draw (0x0076E5C8 said no) has its list replayed, the old way (below).
+ * A step without that draw (0x0076E5C8 said no) runs its own list once, its picture shown the same way.
  * nngx state 0x0034B648: +0x9C the bound list, +0x11 running, +0x12, +0xA0 the list run.
- * Before (bench-ref/avant-manques/0004000000188D00.c.avant-redessin): the finished command list replayed (mode 3).
  *
  * shortcut: the whole list is run at every image (the bottom screen's requests too, no request left out as the
  * Mario Golf World Tour override does): leaving them out changed the top screen's images (dark/bright alternation,
  * cause not found). The cost is the bottom screen drawn K times a step.
- * The title's logo glow (drawn over the color buffer the step before left, never cleared) faded K times faster a step
- * with the replayed list; with the redraw, the step's images end as the game's own at its rate (title and menu: 70
+ * The title's logo glow (drawn over the color buffer the step before left, never cleared) fades at the
+ * game's rate: the step's images end as the game's own at its rate (title and menu: 70
  * steps' last images the same to the pixel as at 30 Hz).
  */
 
@@ -220,17 +219,17 @@ RECOMP_OVERRIDE_IN(uniform_core, 0x0035F378) {
     ctx->n = keep_n, ctx->z = keep_z, ctx->c = keep_c, ctx->v = keep_v;
     ctx->r[14] = saved_lr;
     g_mss_draw = 1u, ++g_mss_gen;
-    CALL(RECOMP_ORIGINAL_IN(uniform_core, 0x0035F378));
+    /* as the images before: called plainly, a slice ending in this draw left here for good (one step in six), the rest
+     * of its matrices not placed and its list run by the frame's end, the step shown twice */
+    const int drawn = mss_call_arm(ctx, 0x0073F378u);
     g_mss_draw = 0u;
-    if (ctx->exit) return;
-    {
-        uint32_t keep2[16];
-        for (uint32_t i = 0; i < 16u; ++i) keep2[i] = ctx->r[i];
-        mss_image(ctx, list);
-        if (!g_mss_ok) return;
-        for (uint32_t i = 0; i < 16u; ++i) ctx->r[i] = keep2[i];
-    }
+    if (!drawn) return;
+    mss_image(ctx, list);
+    if (!g_mss_ok) return;
+    for (uint32_t i = 4; i < 14u; ++i) ctx->r[i] = keep_r[i];
+    for (uint32_t i = 0; i < 32u; ++i) ctx->vfp[i] = keep_vfp[i];
     g_mss_last = 1u;
+    RETURN_TO(saved_lr);
 }
 
 /* nngxRunCmdlist(r0 = list) */
@@ -244,80 +243,21 @@ RECOMP_OVERRIDE(0x002BBBA4) {
     }
     g_mss_last = 0u;
 
+    uint32_t keep[10]; /* r4-r13 of the caller, as they came */
+    for (uint32_t w = 0; w < 10u; ++w) keep[w] = ctx->r[4 + w];
     ctx->r[12] = 50u; /* engine mode on? (marks it used by the game) */
     SVC(0x002BBBA4u, 0xF0u);
     const uint32_t enabled = ctx->r[12] ? ctx->r[0] : 0u;
 
-    const uint32_t saved_20 = list ? mem_read32(ctx, list + 0x20u) : 0u;
-    const uint32_t saved_24 = list ? mem_read32(ctx, list + 0x24u) : 0u;
-    const uint32_t saved_28 = list ? mem_read32(ctx, list + 0x28u) : 0u;
-    if (!enabled || saved_lr != 0x00733848u || !list ||
-        mem_read8(ctx, MSS_G_NNGX + 0x11u) || mem_read32(ctx, list + 0x2Cu) != 0x300u ||
-        !((int32_t)saved_28 < (int32_t)saved_20 && (int32_t)saved_24 < (int32_t)saved_20)) {
+    if (!enabled || saved_lr != 0x00733848u || !list || mem_read8(ctx, MSS_G_NNGX + 0x11u)) {
         ctx->r[0] = list;
         ctx->r[14] = saved_lr;
         CALL(RECOMP_ORIGINAL(0x002BBBA4));
         return;
     }
-
-    const uint32_t saved_30 = mem_read32(ctx, list + 0x30u);
-    const uint32_t saved_34 = mem_read32(ctx, list + 0x34u);
-    const uint8_t saved_18 = mem_read8(ctx, MSS_G_NNGX + 0x18u);
-    const uint32_t gfx = mem_read32(ctx, MSS_GFX_PTR);
-
-    ctx->r[0] = 3u; /* a replayed list, one image per refresh of the display */
-    ctx->r[12] = 51u;
-    SVC(0x002BBBA4u, 0xF0u);
-    const uint32_t sub_count = ctx->r[0] ? ctx->r[0] : 1u;
-
-    for (uint32_t sub = 0; sub < sub_count; ++sub) {
-        ctx->r[0] = sub;
-        ctx->r[1] = sub_count;
-        ctx->r[12] = 52u;
-        SVC(0x002BBBA4u, 0xF0u);
-        const uint32_t is_last = ctx->r[1];
-
-        /* the run uses up the list's counters: put back as the game left them */
-        mem_write32(ctx, list + 0x20u, saved_20);
-        mem_write32(ctx, list + 0x24u, saved_24);
-        mem_write32(ctx, list + 0x28u, saved_28);
-        mem_write32(ctx, list + 0x30u, saved_30);
-        mem_write32(ctx, list + 0x34u, saved_34);
-        mem_write8(ctx, MSS_G_NNGX + 0x18u, saved_18);
-        mem_write8(ctx, MSS_G_NNGX + 0x11u, 0u);
-        mem_write8(ctx, MSS_G_NNGX + 0x12u, 0u);
-
-        /* nngxRunCmdlist() runs the bound list (+0x9C), which the game never binds (it runs 0x002BBBA4(list), this
-         * override): bound here for the call only */
-        const uint32_t was_bound = mem_read32(ctx, MSS_G_NNGX + 0x9Cu);
-        mem_write32(ctx, MSS_G_NNGX + 0x9Cu, list);
-        int ok = mss_call_arm(ctx, 0x002BBB44u);
-        mem_write32(ctx, MSS_G_NNGX + 0x9Cu, was_bound);
-        if (ok) ok = mss_call_arm(ctx, 0x002BCDC0u); /* nngxWaitCmdlistDone */
-
-        ctx->r[12] = 53u; /* subframe_end */
-        SVC(0x002BBBA4u, 0xF0u);
-        if (!ok) return;
-
-        /* the pictures of the list put on the display, as the game's own does a step later (its ring indexes kept) */
-        {
-            const uint32_t i8 = mem_read32(ctx, gfx + 8u), i14 = mem_read32(ctx, gfx + 0x14u);
-            ctx->r[0] = gfx;
-            if (!mss_call_arm(ctx, MSS_SHOW)) return;
-            mem_write32(ctx, gfx + 8u, i8);
-            mem_write32(ctx, gfx + 0x14u, i14);
-        }
-
-        ctx->r[0] = 2u; /* into the host's queue, shown from there at the display's own pace */
-        ctx->r[12] = 54u;
-        SVC(0x002BBBA4u, 0xF0u);
-
-        if (!is_last) {
-            ctx->r[12] = 63u;
-            SVC(0x002BBBA4u, 0xF0u);
-            if (ctx->r[2] && sub + 1u < sub_count - 1u) sub = sub_count - 2u;
-        }
-    }
+    mss_image(ctx, list); /* the game's own image, shown once */
+    if (!g_mss_ok) return;
+    for (uint32_t w = 0; w < 10u; ++w) ctx->r[4 + w] = keep[w];
     RETURN_TO(saved_lr);
 }
 

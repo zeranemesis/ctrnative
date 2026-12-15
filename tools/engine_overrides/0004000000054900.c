@@ -4,7 +4,7 @@
 
 /*
  * Mario & Sonic at the London 2012 Olympic Games (EUR, 0004000000054900) - the game draws every image itself (Super Mario
- * 3D Land's way: the redraw below); the replay of the step's command list described here where that is not taken.
+ * 3D Land's way: the redraw below).
  *
  * SEGA's engine on the 2011 SDK (nw::gfx and nngx as Super Mario 3D Land's). 30 steps a second, whatever the scene (measured:
  * one list run and one swap every 2 refreshes; the swap, f_001148B0(gfx, 0x402), adds 2 to the refresh count it waits
@@ -20,14 +20,10 @@
  * +0x28, +0x2C 0x300). The rest of the requests is run by the GSP interrupts' callbacks. nngx's state: 0x0079E400 (+0x11
  * running, +0x12, +0x18, +0xA0 the list run). The main thread waits for that run in the same refresh (measured).
  *
- * Here, at the event, the step's added images are drawn first, each from the list's requests handed to the host one by
- * one (native 80: run at once, none of their interrupts given to the game, as the console never drew them), its moving
- * matrices placed at its time by the host, the top screen's picture its transfer made shown through the host's queue
- * (native 54, r0 7); then the game's own run, untouched, as with the engine mode off: the game sees the same requests,
- * interrupts and times. Its picture is shown when the main thread has waited for it (0x00116630).
- * Before: the list was run K times at that wait, the game's own run late by the added images; the main thread then left
- * its wait for the refresh 49 000 to 105 000 ticks sooner than with the mode off, the sound thread's times moved, and
- * the animations of some screens were a step off (bench-ref/agent-londres-minutage).
+ * At that event the step's added images are run first (native 80: none of their interrupts given to the game, as the
+ * console never drew them), then the game's own run, untouched: it sees the same requests, interrupts and times. Its
+ * picture is shown when the main thread has waited for it (0x00116630), that of a step not redrawn (a start, a loading)
+ * the same way.
  *
  * The requests (28 bytes: kind, then its words) made into the GPU queue's own (measured against the queue, mode off):
  * 1 commands (address, size) -> 0x01; 2 a fill (start, value, size | width << 23 for each of two banks) -> 0x02;
@@ -38,9 +34,6 @@
  * of the step before, at the end of the top's buffer, is kept aside and put back after them (native 80, 0x100/0x101).
  * Checked (fixed step, 6000 refreshes): the bottom screen every capture the same as with the mode off, the top one too
  * but where the host draws the step's own image at its time (CTRN_ENGINE exact pacing: alpha below 1, one step in 5).
- *
- * The redraw (above this run's override) is taken first: this replay is its fallback. (Thought impossible before: the
- * frame 0x005EEDB4 runs the step 0x005EED14, then the top screen's draw 0x005EEF24 and the bottom one's 0x005EEDFC.)
  */
 
 enum { MSL_G_NNGX = 0x0079E400u, MSL_WAIT_LR = 0x00128FACu, MSL_REQS = 64, MSL_REQ_WORDS = 7 };
@@ -82,8 +75,7 @@ static int msl_job(const uint32_t *r, uint32_t *j) {
  * runs as the game's, its picture shown when the main thread has waited for it (0x00116630).
  * The host places each matrix the game sends (nw::gfx 3x4/4x4: 0x001417F4/0x00141878, bones 0x001417BC; one from the
  * stack or a scratch place named by its call, the caller's objects and its rank) where it is at the image's time, and
- * blends what the list holds besides (mode 10). As Rio 2016's (000400000017E300.c).
- * MSL_REJOUE=1: the replay below only. Before (bench-ref/avant-manques/0004000000054900.c.avant-redessin): the replay. */
+ * blends what the list holds besides (mode 10). As Rio 2016's (000400000017E300.c). */
 enum { LON_TOP = 0x005EEF24u, LON_TOP_LR = 0x005EEDDCu, LON_CURSOR = 0x00774650u,
        LON_SENTINEL = 0x006A987Cu, LON_HEADER = 0x60u, LON_IMAGES = 8, LON_CALLS = 1024, LON_SEEN = 4096,
        LON_SCRATCH = 256, LON_WATCH = 64, LON_GAP = 0x20000 /* the bottom screen's draw: up to 0x172D8 bytes seen (menus) */ };
@@ -122,7 +114,7 @@ static inline int lon_call_arm(Context *ctx, uint32_t entry) {
 static uint32_t g_lon_draw = 0u;  /* a top screen's draw is under way: the matrices sent are the host's to place */
 static uint32_t g_lon_inner = 0u; /* the override's own call of the top screen's draw */
 static uint32_t g_lon_step = 0u;  /* the step's own top screen drawn here: its images before it drawn after the frame */
-static uint32_t g_lon_redrawn = 0u; /* this step's list is the redraw's: its run is not the replay's */
+static uint32_t g_lon_redrawn = 0u; /* this step's list is the redraw's: its images run before it */
 static uint32_t g_lon_count = 1u, g_lon_list = 0u, g_lon_gen = 0u;
 static uint32_t g_lon_other = 0u; /* the list of the step before, when another: run and waited for, its buffer free till the next draw */
 static uint32_t g_lon_kept[LON_IMAGES][MSL_REQS * MSL_REQ_WORDS], g_lon_kept_n[LON_IMAGES], g_lon_pending = 0u;
@@ -252,6 +244,80 @@ static void lon_learned(void) {
 }
 
 static void lon_added(Context *ctx);
+/* The 2D pictures (letters and panels): each one's four corners, placed on the screen by the step's update (+0x40, three
+ * or two floats each), and their colours (+4, RGBA8) written as vertices by its draw: on their way while it reads them
+ * (native 82, back at 69), by the picture's own address. The vertices' colours are bytes, which the host's blend of the
+ * vertex arrays leaves as they are: the fades to white moved once a step */
+static void lon_host(Context *ctx, uint32_t native, uint32_t r0, uint32_t r1, uint32_t r2) {
+    ctx->r[0] = r0, ctx->r[1] = r1, ctx->r[2] = r2, ctx->r[12] = native;
+    SVC(LON_TOP, 0xF0u);
+}
+static void lon_picture(Context *ctx, uint32_t entry, uint32_t floats) {
+    uint32_t keep[4];
+    for (uint32_t i = 0; i < 4u; ++i) keep[i] = ctx->r[i];
+    const uint32_t lr = ctx->r[14];
+    lon_host(ctx, 82u, keep[1] + 4u, 4u, 1u);
+    lon_host(ctx, 82u, keep[1] + 0x40u, floats, 2u);
+    for (uint32_t i = 0; i < 4u; ++i) ctx->r[i] = keep[i];
+    const int ok = lon_call_arm(ctx, entry);
+    lon_host(ctx, 69u, 0u, 0u, 0u);
+    lon_host(ctx, 69u, 0u, 0u, 0u);
+    if (ok) RETURN_TO(lr);
+}
+static uint32_t g_lon_pic = 0u; /* its own function called from lon_picture */
+RECOMP_OVERRIDE(0x001F1330) {
+    if (!g_lon_draw || g_lon_pic) {
+        CALL(RECOMP_ORIGINAL(0x001F1330));
+        return;
+    }
+    g_lon_pic = 1u;
+    lon_picture(ctx, 0x001F1330u, 12u);
+    g_lon_pic = 0u;
+}
+RECOMP_OVERRIDE(0x001F0814) {
+    if (!g_lon_draw || g_lon_pic) {
+        CALL(RECOMP_ORIGINAL(0x001F0814));
+        return;
+    }
+    g_lon_pic = 1u;
+    lon_picture(ctx, 0x001F0814u, 12u);
+    g_lon_pic = 0u;
+}
+RECOMP_OVERRIDE(0x001F1184) {
+    if (!g_lon_draw || g_lon_pic) {
+        CALL(RECOMP_ORIGINAL(0x001F1184));
+        return;
+    }
+    g_lon_pic = 1u;
+    lon_picture(ctx, 0x001F1184u, 8u);
+    g_lon_pic = 0u;
+}
+RECOMP_OVERRIDE(0x001F077C) {
+    if (!g_lon_draw || g_lon_pic) {
+        CALL(RECOMP_ORIGINAL(0x001F077C));
+        return;
+    }
+    g_lon_pic = 1u;
+    lon_picture(ctx, 0x001F077Cu, 8u);
+    g_lon_pic = 0u;
+}
+
+/* f_005F9AA4(fade): the whole screen's fade, +0x1C how far (black below 0, white above) */
+RECOMP_OVERRIDE(0x005F9AA4) {
+    if (!g_lon_draw) {
+        CALL(RECOMP_ORIGINAL(0x005F9AA4));
+        return;
+    }
+    const uint32_t a0 = ctx->r[0], lr = ctx->r[14];
+    lon_host(ctx, 82u, a0 + 0x1Cu, 1u, 2u);
+    ctx->r[0] = a0;
+    g_lon_draw = 0u; /* nothing else to place in it: the game's own below */
+    const int ok = lon_call_arm(ctx, 0x005F9AA4u);
+    g_lon_draw = 1u;
+    lon_host(ctx, 69u, 0u, 0u, 0u);
+    if (ok) RETURN_TO(lr);
+}
+
 /* the added images' commands, each drawn in the same place of the list's buffer and kept here till its run (a match:
    0x2B200 bytes an image, two fitted in the buffers, five wanted) */
 enum { LON_SAVE = 0x40000 };
@@ -260,7 +326,7 @@ static uint32_t g_lon_save_at[LON_IMAGES], g_lon_save_n[LON_IMAGES];
 /* f_005EEF24(scene): the top screen's draw; the step's own one at 0x005EEDD8 */
 RECOMP_OVERRIDE(0x005EEF24) {
     const uint32_t a0 = ctx->r[0], saved_lr = ctx->r[14];
-    if (g_lon_inner || saved_lr != LON_TOP_LR || getenv("MSL_REJOUE")) {
+    if (g_lon_inner || saved_lr != LON_TOP_LR) {
         CALL(RECOMP_ORIGINAL(0x005EEF24));
         return;
     }
@@ -513,85 +579,7 @@ RECOMP_OVERRIDE(0x006A9880) {
         CALL(RECOMP_ORIGINAL(0x006A9880));
         return;
     }
-    const uint32_t n = list ? mem_read32(ctx, list + 0x20u) : 0u, arr = list ? mem_read32(ctx, list + 0x18u) : 0u;
-    if (!enabled || saved_lr != 0x001F636Cu || !list || !arr || n > MSL_REQS || mem_read8(ctx, MSL_G_NNGX + 0x11u) ||
-        mem_read32(ctx, list + 0x2Cu) != 0x300u || (int32_t)mem_read32(ctx, list + 0x24u) >= (int32_t)n ||
-        (int32_t)mem_read32(ctx, list + 0x28u) >= (int32_t)n || !g_msl_shown) {
-        ctx->r[14] = saved_lr;
-        CALL(RECOMP_ORIGINAL(0x006A9880));
-        return;
-    }
-
-    /* the jobs of an added image: up to the top screen's (last) transfer, not the bottom screen's */
-    static uint32_t jobs[MSL_REQS][8];
-    uint32_t nj = 0u, tops = 0u, ok = 1u, bottom_at = 0u, bottom_size = 0u;
-    for (uint32_t i = 0; i < n && ok; ++i) {
-        uint32_t r[MSL_REQ_WORDS];
-        for (uint32_t w = 0; w < MSL_REQ_WORDS; ++w) r[w] = mem_read32(ctx, arr + (i * MSL_REQ_WORDS + w) * 4u);
-        const int top = (r[0] & 0xFFu) == 3u && (r[4] >> 16) == 0x0190u;
-        if ((r[0] & 0xFFu) == 3u && !top) { /* the bottom screen's: its drawing, the top's buffer's end, kept */
-            /* shortcut: 4 bytes a pixel (this game's RGBA8 buffer); from the transfer's flags if another format shows */
-            if (!bottom_at) bottom_at = r[1], bottom_size = (r[3] & 0xFFFFu) * (r[3] >> 16) * 4u;
-            continue;
-        }
-        /* the whole list, the right eye's and the bottom screen's drawing too: the game's own run takes the GPU's
-         * state as the list's end leaves it; stopped at the top screen's transfer, its characters were drawn off */
-        if (!msl_job(r, jobs[nj])) ok = 0u;
-        ++nj;
-        tops += top;
-    }
-    const uint32_t r0 = ctx->r[0], r1 = ctx->r[1], r2 = ctx->r[2], r3 = ctx->r[3];
-
-    ctx->r[12] = 75u; /* the bottom screen: the last picture made */
-    SVC(0x006A9880u, 0xF0u);
-    ctx->r[0] = 3u; /* a replayed list, one image per refresh of the display */
-    ctx->r[12] = 51u;
-    SVC(0x006A9880u, 0xF0u);
-    const uint32_t count = ok && tops ? (ctx->r[0] ? ctx->r[0] : 1u) : 1u;
-
-    const uint32_t scratch = (ctx->r[13] - 0x80u) & ~7u; /* below the stack's top: the words handed to native 80 */
-    /* the bottom screen's drawing of the step before, which the game's run transfers first: the added images draw
-     * the top screen over it (one buffer), so it is kept and put back after them */
-    const uint32_t keep = count > 1u && bottom_at && bottom_size;
-    if (keep) {
-        mem_write32(ctx, scratch, 0x100u), mem_write32(ctx, scratch + 4u, bottom_at), mem_write32(ctx, scratch + 8u, bottom_size);
-        ctx->r[0] = scratch;
-        ctx->r[12] = 80u;
-        SVC(0x006A9880u, 0xF0u);
-    }
-    for (uint32_t sub = 0; sub + 1u < count; ++sub) {
-        ctx->r[0] = sub;
-        ctx->r[1] = count;
-        ctx->r[12] = 52u;
-        SVC(0x006A9880u, 0xF0u);
-        for (uint32_t k = 0; k < nj; ++k) {
-            for (uint32_t w = 0; w < 8u; ++w) mem_write32(ctx, scratch + w * 4u, jobs[k][w]);
-            ctx->r[0] = scratch;
-            ctx->r[12] = 80u;
-            SVC(0x006A9880u, 0xF0u);
-        }
-        ctx->r[12] = 53u; /* subframe_end */
-        SVC(0x006A9880u, 0xF0u);
-        ctx->r[0] = 7u; /* the picture this image's transfer made, into the host's queue */
-        ctx->r[12] = 54u;
-        SVC(0x006A9880u, 0xF0u);
-        ctx->r[12] = 63u; /* straight to the last image when late */
-        SVC(0x006A9880u, 0xF0u);
-        if (ctx->r[2] && sub + 2u < count) sub = count - 2u;
-    }
-    if (keep) {
-        mem_write32(ctx, scratch, 0x101u);
-        ctx->r[0] = scratch;
-        ctx->r[12] = 80u;
-        SVC(0x006A9880u, 0xF0u);
-    }
-    ctx->r[0] = count - 1u; /* the step's own image: the game's run */
-    ctx->r[1] = count;
-    ctx->r[12] = 52u;
-    SVC(0x006A9880u, 0xF0u);
-    g_msl_shown = 0u;
-
-    ctx->r[0] = r0, ctx->r[1] = r1, ctx->r[2] = r2, ctx->r[3] = r3;
+    if (enabled && saved_lr == 0x001F636Cu && list) g_msl_shown = 0u; /* the game's own image, shown once, when waited for */
     ctx->r[14] = saved_lr;
     CALL(RECOMP_ORIGINAL(0x006A9880));
 }

@@ -28,7 +28,6 @@ static int ctrn_bottom_every(void) {
  * step's last is the game's own course. The host places the camera and each matrix the game sends (3x4 and 4x4
  * matrices, by the address the game reads them from: the natives at the end of this file) where it is at the
  * image's time.
- * Before (bench-ref/avant-manques/000400000007C800.c.avant-redessin-camelot2): the finished command list replayed (mode 3).
  * nngx (same code as Majora's Mask 3D's): WaitCmdlistDone 0x002ECA7C, its state 0x005A6CE8.
  */
 
@@ -95,166 +94,7 @@ static inline int mto_call(Context *ctx, uint32_t entry, uint32_t a0, uint32_t a
     return mto_call_arm(ctx, entry);
 }
 
-static uint32_t g_mto_swapped = 0u; /* the step's swap done here: the game's own at 0x00117560 left out */
-static uint32_t g_mto_replay = 0u; /* this step's list is replayed (a movie in the scene) */
-
-/* The old way, kept for the steps with a movie in the scene (see mto_video_playing): the step's list replayed.
- * f_002F940C(r0 = the command list ring): start the step's list */
-static void mto_replay_start(Context *ctx) {
-    const uint32_t ring = ctx->r[0];
-    const uint32_t saved_lr = ctx->r[14];
-
-    ctx->r[12] = 50u; /* engine mode on? (marks it used by the game) */
-    SVC(0x002F940Cu, 0xF0u);
-    const uint32_t enabled = ctx->r[12] ? ctx->r[0] : 0u;
-
-    const uint32_t cur_cl = mem_read32(ctx, MTO_G_NNGX + 0x9Cu);
-    const uint32_t saved_20 = cur_cl ? mem_read32(ctx, cur_cl + 0x20u) : 0u;
-    const uint32_t saved_24 = cur_cl ? mem_read32(ctx, cur_cl + 0x24u) : 0u;
-    const uint32_t saved_28 = cur_cl ? mem_read32(ctx, cur_cl + 0x28u) : 0u;
-    if (!enabled || saved_lr != 0x00117528u || !cur_cl || mem_read8(ctx, MTO_G_NNGX + 0x11u) ||
-        !((int32_t)saved_28 < (int32_t)saved_20 && (int32_t)saved_24 < (int32_t)saved_20)) {
-        ctx->r[0] = ring;
-        ctx->r[14] = saved_lr;
-        CALL(RECOMP_ORIGINAL(0x002F940C));
-        return;
-    }
-
-    const uint32_t saved_30 = mem_read32(ctx, cur_cl + 0x30u);
-    const uint32_t saved_34 = mem_read32(ctx, cur_cl + 0x34u);
-    const uint8_t saved_18 = mem_read8(ctx, MTO_G_NNGX + 0x18u);
-
-    /* Requests of the list (28 bytes each: kind, then for a transfer, kind 3, source, destination, sizes in and out)
-     * run for nothing, left out of it, as New Super Mario Bros. 2's (this game's list: the top screen's command
-     * buffers, its transfer, the bottom screen's buffer, its transfer):
-     *  - the bottom screen's, after the top screen's last transfer up to its own transfer (320 wide out), at every
-     *    image but the step's last: 60 pictures a second, the most the bottom screen is to show. The host shows the
-     *    last bottom picture made (native 75);
-     *  - the right eye's, after the top screen's first transfer up to its second one, to another picture, at every
-     *    image while the 3D slider is at 0: that picture is never shown.
-     * Both come after the top screen's own buffers, whose places in the list stay those of the step's last image (the
-     * host pairs each matrix with the previous step's by that place). Nothing is left out when the list is not laid
-     * out that way. */
-    enum { MTO_REQS = 64, MTO_REQ_WORDS = 7 };
-    uint32_t reqs[MTO_REQS * MTO_REQ_WORDS];
-    const uint32_t req_arr = mem_read32(ctx, cur_cl + 0x18u);
-    uint32_t bot_from = 0u, bot_to = 0u, right_from = 0u, right_to = 0u;
-    if (req_arr && saved_20 <= MTO_REQS && !saved_24 && !saved_28) {
-        int32_t top[2] = {-1, -1};
-        uint32_t tops = 0u;
-        for (uint32_t i = 0; i < saved_20 * MTO_REQ_WORDS; ++i) reqs[i] = mem_read32(ctx, req_arr + i * 4u);
-        for (uint32_t i = 0; i < saved_20; ++i) {
-            const uint32_t *r = reqs + i * MTO_REQ_WORDS;
-            if ((r[0] & 0xFFu) != 3u) continue;
-            if ((r[4] >> 16) == 0x0140u) { /* the bottom screen's */
-                if (tops) bot_from = (uint32_t)top[tops > 1u] + 1u, bot_to = i + 1u;
-                if (tops == 2u && !mem_read32(ctx, 0x1FF81080u) && reqs[top[0] * MTO_REQ_WORDS + 2] != reqs[top[1] * MTO_REQ_WORDS + 2] &&
-                    reqs[top[0] * MTO_REQ_WORDS + 4] == reqs[top[1] * MTO_REQ_WORDS + 4])
-                    right_from = (uint32_t)top[0] + 1u, right_to = (uint32_t)top[1] + 1u;
-                break;
-            }
-            if (tops == 2u) break; /* not the layout known */
-            top[tops++] = (int32_t)i;
-        }
-    }
-    if (bot_to) {
-        ctx->r[12] = 75u;
-        SVC(0x002F940Cu, 0xF0u);
-    }
-    if (ctrn_bottom_every()) bot_from = bot_to = 0u; /* the host still shows the last bottom made: this image's */
-
-    ctx->r[0] = 3u; /* a replayed list, one image per refresh of the display */
-    ctx->r[12] = 51u;
-    SVC(0x002F940Cu, 0xF0u);
-    const uint32_t sub_count = ctx->r[0] ? ctx->r[0] : 1u;
-
-    for (uint32_t sub = 0; sub < sub_count; ++sub) {
-        ctx->r[0] = sub;
-        ctx->r[1] = sub_count;
-        ctx->r[12] = 52u;
-        SVC(0x002F940Cu, 0xF0u);
-        const uint32_t is_last = ctx->r[1];
-
-        if (bot_to) { /* the list without the requests run for nothing */
-            uint32_t n = 0u;
-            for (uint32_t i = 0; i < saved_20; ++i) {
-                /* memory fills (kind 2) kept: in the menus the top screen's colour buffer is cleared there, after its
-                 * transfer, for the next picture; left out, the images between would draw over the one before */
-                if (!is_last && i >= bot_from && i < bot_to && (reqs[i * MTO_REQ_WORDS] & 0xFFu) != 2u) continue;
-                if (i >= right_from && i < right_to) continue;
-                for (uint32_t w = 0; w < MTO_REQ_WORDS; ++w)
-                    mem_write32(ctx, req_arr + (n * MTO_REQ_WORDS + w) * 4u, reqs[i * MTO_REQ_WORDS + w]);
-                ++n;
-            }
-            mem_write32(ctx, cur_cl + 0x20u, n);
-        } else
-            mem_write32(ctx, cur_cl + 0x20u, saved_20);
-        mem_write32(ctx, cur_cl + 0x24u, saved_24);
-        mem_write32(ctx, cur_cl + 0x28u, saved_28);
-        mem_write32(ctx, cur_cl + 0x30u, saved_30);
-        mem_write32(ctx, cur_cl + 0x34u, saved_34);
-        mem_write8(ctx, MTO_G_NNGX + 0x18u, saved_18);
-        mem_write8(ctx, MTO_G_NNGX + 0x11u, 0u);
-        mem_write8(ctx, MTO_G_NNGX + 0x12u, 0u);
-
-        if (is_last) { /* f_002F940C's own work before the run: the ring's two vectors swapped, the list marked run */
-            for (uint32_t w = 0; w < 4u; ++w) {
-                const uint32_t a = mem_read32(ctx, ring + 0x20u + w * 4u);
-                mem_write32(ctx, ring + 0x20u + w * 4u, mem_read32(ctx, ring + 0x30u + w * 4u));
-                mem_write32(ctx, ring + 0x30u + w * 4u, a);
-            }
-            mem_write8(ctx, ring + 0x1Cu, 1u);
-            mem_write32(ctx, ring + 0x18u, mem_read32(ctx, ring + 0x14u));
-        }
-
-        int ok = mto_call_arm(ctx, 0x002F9450u);     /* nngxRunCmdlist */
-        if (ok) ok = mto_call_arm(ctx, 0x002ECA7Cu); /* nngxWaitCmdlistDone */
-
-        ctx->r[12] = 53u; /* subframe_end */
-        SVC(0x002F940Cu, 0xF0u);
-        if (!ok) return;
-
-        /* the pictures made shown (nngxSwapbuffers), its buffer index kept but at the step's last image */
-        const uint32_t swap0 = mem_read32(ctx, MTO_G_NNGX + 0x14Cu);
-        const uint32_t swap1 = mem_read32(ctx, MTO_G_NNGX + 0x150u);
-        ctx->r[0] = 0x00000402u;
-        if (!mto_call_arm(ctx, 0x0012D0CCu)) return;
-        if (!is_last) {
-            mem_write32(ctx, MTO_G_NNGX + 0x14Cu, swap0);
-            mem_write32(ctx, MTO_G_NNGX + 0x150u, swap1);
-        }
-
-        /* into the host's queue, shown from there at the display's own pace: the picture this image's transfer made
-         * (7), not the buffer swapped to, which every image of the step put back to the one of the step before (all
-         * the images of a step showed that step's last picture, made a step before) */
-        ctx->r[0] = 7u;
-        ctx->r[12] = 54u;
-        SVC(0x002F940Cu, 0xF0u);
-
-        if (!is_last) {
-            /* straight to the last image when late. The time left before the next image (r0, r1) is not slept: this
-             * game's time is moved by the host through its audio's deadlines (main.cpp, guest_deadlines), and a
-             * svcSleepThread of 5 ms here took 20: the step's third image shown 22 ms after its second, 107 images a
-             * second, steps of 34.4 ms. The queue shows the images at the display's pace. */
-            ctx->r[12] = 63u;
-            SVC(0x002F940Cu, 0xF0u);
-            if (ctx->r[2] && sub + 1u < sub_count - 1u) sub = sub_count - 2u;
-        }
-    }
-    /* the list left as the last image ran it: the game's own but for the right eye's left out (it is waited for and
-     * cleared at the next step, f_001452FC) */
-    g_mto_swapped = 1u;
-    RETURN_TO(saved_lr);
-}
-
-/* nngxSwapbuffers(r0 = displays): the step's own call at 0x00117560 left out when done above */
-RECOMP_OVERRIDE(0x0012D0CC) {
-    if (g_mto_swapped && ctx->r[14] == 0x00117564u) {
-        g_mto_swapped = 0u;
-        RETURN_TO(ctx->r[14]);
-    }
-    CALL(RECOMP_ORIGINAL(0x0012D0CC));
-}
+static uint32_t g_mto_on = 0u; /* the engine mode on at this step's draw */
 
 enum { MTO_RING = 0x0058E4D4u, MTO_CNT = 0x00510F60u };
 static uint32_t g_mto_block = 0u; /* the loop's code after the draw is under way: it stops at f_00116DD8 */
@@ -295,21 +135,20 @@ RECOMP_OVERRIDE(0x00116F14) {
     SVC(0x00116F14u, 0xF0u);
     const uint32_t enabled = ctx->r[12] ? ctx->r[0] : 0u;
     ctx->r[0] = a0, ctx->r[1] = a1, ctx->r[2] = a2, ctx->r[3] = a3, ctx->r[14] = saved_lr;
-    g_mto_replay = 0u;
+    g_mto_on = enabled, g_mto_sub = 0u;
     if (!enabled) {
         g_mto_count = 1u;
         CALL(RECOMP_ORIGINAL(0x00116F14));
         return;
     }
-    if (mto_video_playing(ctx, 0x00511050u, 0u)) { /* the old way for this step: the list replayed */
+    if (mto_video_playing(ctx, 0x00511050u, 0u)) { /* the step's own image alone: nothing but the movie's pictures there */
         g_mto_count = 1u;
-        g_mto_replay = 1u;
         CALL(RECOMP_ORIGINAL(0x00116F14));
         return;
     }
 
     /* the frame end's own rule (0x117510: no display refresh since the last frame end -> wait for one), done here for the
-     * step's images before the last: the old way showed all of the step's images once that refresh was past */
+     * step's images before the last: shown before it, they were the step's too soon */
     if (mem_read32(ctx, MTO_CNT) == mem_read32(ctx, MTO_CNT + 4u)) {
         ctx->r[0] = 0x401u; /* nngxWaitVSync(0x401) */
         if (!mto_call_arm(ctx, 0x003166ACu)) return;
@@ -393,14 +232,10 @@ RECOMP_OVERRIDE(0x00116F14) {
 
 /* f_002F940C(r0 = the command list ring): start the step's list, called by the frame end (every image's) */
 RECOMP_OVERRIDE(0x002F940C) {
-    if (g_mto_replay) { /* a movie in the scene: the old way */
-        mto_replay_start(ctx);
-        return;
-    }
     const uint32_t ring = ctx->r[0];
     const uint32_t saved_lr = ctx->r[14];
 
-    if (g_mto_count < 2u || saved_lr != 0x00117528u) {
+    if (!g_mto_on || saved_lr != 0x00117528u) {
         ctx->r[0] = ring;
         ctx->r[14] = saved_lr;
         CALL(RECOMP_ORIGINAL(0x002F940C));

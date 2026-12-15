@@ -16,8 +16,7 @@ static int ctrn_bottom_every(void) {
 
 /*
  * Mario & Luigi: Dream Team Bros. (EUR, 00040000000D9000) - the field draws every image itself (Super Mario 3D
- * Land's way); the field's fade-out (0x001EEC64) too; the scenes' first steps (loading, 1 to 3 steps) still replay the
- * step's command list; the battle steps of the game's other course ([this+0x25000]+0x63, never met in the intro) keep
+ * Land's way); the field's fade-out (0x001EEC64), the battles and the menus too; the battle steps of the game's other course ([this+0x25000]+0x63, never met in the intro) keep
  * the game's own run
  *
  * AlphaDream's loop, 30 steps a second (the game waits for two refreshes a step). Title, intro and the field: the
@@ -29,12 +28,8 @@ static int ctrn_bottom_every(void) {
  * transfers, its ring at this+0x25160) run at the step's start (0x0010C850 at 0x0052D868, lr 0x0052D86C), waited for at
  * 0x0052ED18 (a second list run at 0x0052ED48 is empty), shown by f_00485C98(manager, (x ? 1 : 0) | 0x10) at
  * 0x0052970C once the next list is made.
- * Here, at those two runs (lr 0x001F204C, 0x0052D86C), the list is run K times at once, one image per refresh of the
- * display, each with its moving matrices placed at its time by the host, waited for, its pictures shown by f_00485C98
- * (the manager's indexes and flags put back after: the game's own show later in the step shows the same buffers) and
- * handed to the host's queue. The step's last image is the game's own list. In battle the show's flags are those the
- * last battle step used (noted at 0x0052970C; none yet: the game's own run) and the screens shown those the step before
- * changed too (manager +0x197): the step's own are only known once its next list is made. nngx: its state 0x00701750.
+ * At those runs, a step that is not redrawn (a start, a loading: no scene drawn) runs its own list once, waited for, its picture given to
+ * the host's queue (native 54, r0 7). nngx: its state 0x00701750.
  *
  * The field's steady step (the frame function f_001F1440's state function 0x001F3718, which calls fw's vt+0xD4,
  * f_001F31EC, or 0x001F31E8 that falls into it) is one function: the step's update and the scene made ready (camera,
@@ -43,17 +38,16 @@ static int ctrn_bottom_every(void) {
  * emptied, fw+0x34[cur ^ 1], a world's commands in a third list called from it), run by the game one step later.
  * Here the first part runs once (the game's own function, made to return after f_002D4468 through the next
  * function's pop {r4-r8, pc} at 0x001F3770), then for each image shown the game's own writing (the function entered
- * at 0x001F35C4) into the emptied list, which is run, waited for and shown as the replay does, the host placing each
+ * at 0x001F35C4) into the emptied list, which is run, waited for and shown, the host placing each
  * matrix the game sends (by the address the game reads it from, the four writers below) where it is at the image's
  * time: the step's picture is shown in the step itself, one step sooner than the game's own course does. The next
- * step's f_001F2010 finds the list already run. Before (bench-ref/00040000000D9000.c.avant-redessin):
- * the field's finished list replayed too, its matrices paired by rank.
+ * step's f_001F2010 finds the list already run.
  */
 
 enum {
     MLDT_G_NNGX = 0x00701750u, MLDT_RUN = 0x0010C868u, MLDT_SENTINEL = 0x0010C86Cu, MLDT_WAIT = 0x0010C984u,
     MLDT_SHOW = 0x00485C98u, MLDT_MGR = 0x006EA820u, MLDT_BIND = 0x0010AEA0u, MLDT_FLUSH = 0x006128DCu,
-    MLDT_CLEAR = 0x00612720u, MLDT_STEADY = 0x001F3718u, MLDT_STEP = 0x001F31ECu, MLDT_DRAW = 0x001F35C4u,
+    MLDT_CLEAR = 0x00612720u, MLDT_STEP = 0x001F31ECu, MLDT_DRAW = 0x001F35C4u,
     MLDT_POP = 0x001F3770u, MLDT_REQS = 64, MLDT_REQ_WORDS = 7
 };
 
@@ -64,6 +58,7 @@ static uint32_t g_mldt_draw = 0u; /* the override's own draw is under way: the m
 static uint32_t g_mldt_world = 0u; /* where the world matrix last set was read from, 0 when from the stack */
 static void mldt_battle_names_step(void); /* a step's names of the world matrices begun (below) */
 static uint32_t g_mldt_ran = 0u;  /* the list the last step ran itself (nngx's object), 0 none */
+static uint32_t g_mldt_sent = 0u; /* that list was emptied after it: what the update put in it since is still to run */
 static uint32_t g_mldt_stop = 0u; /* mldt_call_arm also stops when the code reaches it (0: only at the sentinel) */
 
 static inline int mldt_call_arm_inner(Context *ctx, uint32_t entry) {
@@ -141,136 +136,44 @@ static inline int mldt_call(Context *ctx, uint32_t entry, uint32_t a0) {
     return mldt_call_arm(ctx, entry);
 }
 
-/* the field's steady step is the frame's state function */
-static inline int mldt_steady(Context *ctx, uint32_t fw) {
-    const uint32_t step = mem_read32(ctx, mem_read32(ctx, fw) + 0xD4u);
-    return mem_read32(ctx, fw + 0x44u) == MLDT_STEADY && (step == MLDT_STEP || step == MLDT_STEP - 4u);
-}
-
 /* nngxRunCmdlist() */
 RECOMP_OVERRIDE(0x0010C868) {
-    const uint32_t saved_lr = ctx->r[14];
-    const int field = saved_lr == 0x001F204Cu, battle = saved_lr == 0x0052D86Cu && g_mldt_battle_flags;
-    if (g_mldt_reenter || !(field || battle)) {
+    const uint32_t saved_lr = ctx->r[14], cl = mem_read32(ctx, MLDT_G_NNGX + 0x9Cu);
+    if (g_mldt_reenter) {
         CALL(RECOMP_ORIGINAL(0x0010C868));
+        return;
+    }
+    const uint32_t ran = g_mldt_ran, sent = g_mldt_sent;
+    g_mldt_ran = g_mldt_sent = 0u;
+    if (ran && ran == cl) { /* the step before drew, ran and showed it, image by image */
+        if (!sent) RETURN_TO(saved_lr);
+        CALL(RECOMP_ORIGINAL(0x0010C868)); /* the textures sent since; and, even empty, those still to come run as they are added */
         return;
     }
     uint32_t keep[9]; /* r4-r11 and sp of the caller, as they came */
     for (uint32_t w = 0; w < 8u; ++w) keep[w] = ctx->r[4 + w];
     keep[8] = ctx->r[13];
-    /* field: f_001F2010's this (r4) says the flags; battle: those of the last battle step's show */
-    const uint32_t flags = field ? (mem_read8(ctx, ctx->r[4] + 0x3Eu) ? 0x10u : 0u) | 1u : g_mldt_battle_flags & 0xFFu;
-
     ctx->r[12] = 50u; /* engine mode on? (marks it used by the game) */
     SVC(0x0010C868u, 0xF0u);
-    const uint32_t enabled = ctx->r[12] ? ctx->r[0] : 0u;
-
-    const uint32_t cur_cl = mem_read32(ctx, MLDT_G_NNGX + 0x9Cu);
-    const uint32_t ran = g_mldt_ran;
-    g_mldt_ran = 0u;
-    if (enabled && ran && ran == cur_cl) RETURN_TO(saved_lr); /* the step before ran and showed it, image by image */
-    if (field && enabled) {
-        if (mldt_steady(ctx, ctx->r[4])) { /* this step draws its own images: the game's plain run */
-            ctx->r[14] = saved_lr;
-            CALL(RECOMP_ORIGINAL(0x0010C868));
-            return;
-        }
-    }
-    const uint32_t saved_20 = cur_cl ? mem_read32(ctx, cur_cl + 0x20u) : 0u;
-    const uint32_t saved_24 = cur_cl ? mem_read32(ctx, cur_cl + 0x24u) : 0u;
-    const uint32_t saved_28 = cur_cl ? mem_read32(ctx, cur_cl + 0x28u) : 0u;
-    const uint32_t req_arr = cur_cl ? mem_read32(ctx, cur_cl + 0x18u) : 0u;
-    if (!enabled || !cur_cl || !req_arr || mem_read8(ctx, MLDT_G_NNGX + 0x11u) || saved_20 > MLDT_REQS ||
-        saved_24 || saved_28 || !saved_20) {
+    if (!ctx->r[12] || !ctx->r[0] || !cl || mem_read8(ctx, MLDT_G_NNGX + 0x11u)) {
         ctx->r[14] = saved_lr;
         CALL(RECOMP_ORIGINAL(0x0010C868));
         return;
     }
-
-    uint32_t reqs[MLDT_REQS * MLDT_REQ_WORDS];
-    for (uint32_t i = 0; i < saved_20 * MLDT_REQ_WORDS; ++i) reqs[i] = mem_read32(ctx, req_arr + i * 4u);
-    const MldtCut cut = mldt_cut(ctx, reqs, saved_20);
-    const uint32_t bot_from = cut.bot_from, bot_to = cut.bot_to, right_from = cut.right_from, right_to = cut.right_to;
-
-    const uint32_t saved_30 = mem_read32(ctx, cur_cl + 0x30u);
-    const uint32_t saved_34 = mem_read32(ctx, cur_cl + 0x34u);
-    const uint8_t saved_18 = mem_read8(ctx, MLDT_G_NNGX + 0x18u);
-    uint32_t mgr[0x58u / 4u]; /* the manager's screens (+0x14C..+0x1A4: buffers, indexes, flags), put back after */
-    for (uint32_t w = 0; w < 0x58u / 4u; ++w) mgr[w] = mem_read32(ctx, MLDT_MGR + 0x14Cu + w * 4u);
-    uint32_t bound[4]; /* nngx's active display and its bound display buffers, put back after */
-    for (uint32_t w = 0; w < 4u; ++w) bound[w] = mem_read32(ctx, MLDT_G_NNGX + 0x124u + w * 4u);
-
-    if (bot_to || ctrn_bottom_every()) { /* the bottom drawn at every image too: the last made, this image's */
-        ctx->r[12] = 75u;
-        SVC(0x0010C868u, 0xF0u);
-    }
-
-    ctx->r[0] = 3u; /* a replayed list, one image per refresh of the display */
-    ctx->r[12] = 51u;
+    g_mldt_reenter = 1u;
+    int ok = mldt_call_arm(ctx, MLDT_RUN);
+    if (ok) ok = mldt_call_arm(ctx, MLDT_WAIT);
+    g_mldt_reenter = 0u;
+    if (!ok) return;
+    ctx->r[0] = 7u; /* the game's own image, shown once */
+    ctx->r[12] = 54u;
     SVC(0x0010C868u, 0xF0u);
-    const uint32_t sub_count = ctx->r[0] ? ctx->r[0] : 1u;
-
-    for (uint32_t sub = 0; sub < sub_count; ++sub) {
-        ctx->r[0] = sub;
-        ctx->r[1] = sub_count;
-        ctx->r[12] = 52u;
-        SVC(0x0010C868u, 0xF0u);
-        const uint32_t is_last = ctx->r[1];
-
-        uint32_t n = 0u; /* the list without the requests run for nothing */
-        for (uint32_t i = 0; i < saved_20; ++i) {
-            /* memory fills (kind 2) kept: a buffer cleared there for the next picture */
-            if (!is_last && i >= bot_from && i < bot_to && (reqs[i * MLDT_REQ_WORDS] & 0xFFu) != 2u) continue;
-            if (i >= right_from && i < right_to) continue;
-            for (uint32_t w = 0; w < MLDT_REQ_WORDS; ++w)
-                mem_write32(ctx, req_arr + (n * MLDT_REQ_WORDS + w) * 4u, reqs[i * MLDT_REQ_WORDS + w]);
-            ++n;
-        }
-        mem_write32(ctx, cur_cl + 0x20u, n);
-        mem_write32(ctx, cur_cl + 0x24u, saved_24);
-        mem_write32(ctx, cur_cl + 0x28u, saved_28);
-        mem_write32(ctx, cur_cl + 0x30u, saved_30);
-        mem_write32(ctx, cur_cl + 0x34u, saved_34);
-        mem_write8(ctx, MLDT_G_NNGX + 0x18u, saved_18);
-        mem_write8(ctx, MLDT_G_NNGX + 0x11u, 0u);
-        mem_write8(ctx, MLDT_G_NNGX + 0x12u, 0u);
-
-        g_mldt_reenter = 1u;
-        int ok = mldt_call_arm(ctx, MLDT_RUN);        /* nngxRunCmdlist */
-        if (ok) ok = mldt_call_arm(ctx, MLDT_WAIT);   /* nngxWaitCmdlistDone */
-        g_mldt_reenter = 0u;
-
-        ctx->r[12] = 53u; /* subframe_end */
-        SVC(0x0010C868u, 0xF0u);
-        if (!ok) return;
-
-        /* the pictures made shown (f_00485C98, without the wait for the refresh f_00485F8C adds), the manager's
-         * indexes and nngx's bindings put back (the game's own f_00485F8C after the step shows the same buffers) */
-        if (battle) /* the step's screens not drawn yet: those the last step changed */
-            mem_write8(ctx, MLDT_MGR + 0x196u, mem_read8(ctx, MLDT_MGR + 0x196u) | mem_read8(ctx, MLDT_MGR + 0x197u));
-        ctx->r[0] = MLDT_MGR;
-        ctx->r[1] = flags;
-        if (!mldt_call_arm(ctx, MLDT_SHOW)) return;
-        for (uint32_t w = 0; w < 0x58u / 4u; ++w) mem_write32(ctx, MLDT_MGR + 0x14Cu + w * 4u, mgr[w]);
-        for (uint32_t w = 0; w < 4u; ++w) mem_write32(ctx, MLDT_G_NNGX + 0x124u + w * 4u, bound[w]);
-
-        ctx->r[0] = 2u; /* into the host's queue, shown from there at the display's own pace */
-        ctx->r[12] = 54u;
-        SVC(0x0010C868u, 0xF0u);
-
-        if (!is_last) { /* straight to the last image when late */
-            ctx->r[12] = 63u;
-            SVC(0x0010C868u, 0xF0u);
-            if (ctx->r[2] && sub + 1u < sub_count - 1u) sub = sub_count - 2u;
-        }
-    }
-    /* the list left as the last image ran it (done: the game's wait right after returns at once) */
     for (uint32_t w = 0; w < 8u; ++w) ctx->r[4 + w] = keep[w];
     ctx->r[13] = keep[8];
     RETURN_TO(saved_lr);
 }
 
-/* f_00485C98(manager, flags): a battle step's show (at 0x0052970C) noted, its flags for the next steps' replays */
+/* f_00485C98(manager, flags): a battle step's show (at 0x0052970C) noted, its flags for the next steps' images */
 RECOMP_OVERRIDE(0x00485C98) {
     if (ctx->r[14] == 0x00529710u) g_mldt_battle_flags = (ctx->r[1] & 0xFFu) | 0x100u;
     CALL(RECOMP_ORIGINAL(0x00485C98));
@@ -278,7 +181,7 @@ RECOMP_OVERRIDE(0x00485C98) {
 
 /* One image of the field: the list bound (just drawn and closed) run without the requests an image between two steps
  * has no use for, waited for and its pictures shown by f_00485C98, the manager's indexes and nngx's bindings put back
- * (the game's own f_00485F8C after the step shows the same buffers), as the replay above does. */
+ * (the game's own f_00485F8C after the step shows the same buffers). */
 static int mldt_image_shown(Context *ctx, uint32_t flags, uint32_t is_last, uint8_t byte_18) {
     const uint32_t cl = mem_read32(ctx, MLDT_G_NNGX + 0x9Cu);
     const uint32_t count = cl ? mem_read32(ctx, cl + 0x20u) : 0u, req_arr = cl ? mem_read32(ctx, cl + 0x18u) : 0u;
@@ -287,9 +190,10 @@ static int mldt_image_shown(Context *ctx, uint32_t flags, uint32_t is_last, uint
         for (uint32_t i = 0; i < count * MLDT_REQ_WORDS; ++i) reqs[i] = mem_read32(ctx, req_arr + i * 4u);
         const MldtCut cut = mldt_cut(ctx, reqs, count);
         for (uint32_t i = 0; i < count; ++i) {
-            /* memory fills (kind 2) kept: a buffer cleared there for the next picture */
-            if (!is_last && i >= cut.bot_from && i < cut.bot_to && (reqs[i * MLDT_REQ_WORDS] & 0xFFu) != 2u) continue;
-            if (i >= cut.right_from && i < cut.right_to) continue;
+            /* memory fills (kind 2) kept: a buffer cleared there for the next picture; and copies (kind 0): a texture sent once */
+            const uint32_t kind = reqs[i * MLDT_REQ_WORDS] & 0xFFu;
+            if (!is_last && i >= cut.bot_from && i < cut.bot_to && kind != 2u && kind != 0u) continue;
+            if (i >= cut.right_from && i < cut.right_to && kind != 0u) continue;
             for (uint32_t w = 0; w < MLDT_REQ_WORDS; ++w)
                 mem_write32(ctx, req_arr + (n * MLDT_REQ_WORDS + w) * 4u, reqs[i * MLDT_REQ_WORDS + w]);
             ++n;
@@ -765,7 +669,7 @@ RECOMP_OVERRIDE(0x002E843C) {
  * has it, and at the first writer call of a step that is not the last one the images of the step are drawn there instead
  * (each: the list emptied, both worlds written again, run, waited for and shown as the steady step's), the writers called
  * after that doing nothing. The last step of the fade (the scene change follows) keeps the game's own writing and run. */
-enum { MLDT_FADE = 0x001EEC64u, MLDT_WRITE_A = 0x005AC3BCu, MLDT_WRITE_B = 0x005AA760u };
+enum { MLDT_WRITE_A = 0x005AC3BCu, MLDT_WRITE_B = 0x005AA760u };
 static uint32_t g_mldt_fade = 0u;      /* fw of the fade step under way, 0 none */
 static uint32_t g_mldt_fade_done = 0u; /* the images of this step are drawn: the writers do nothing */
 static uint32_t g_mldt_fade_open = 0u; /* the host's calc bracket is open (the update part) */
@@ -893,3 +797,144 @@ static void mldt_fade_write(Context *ctx, uint32_t original) {
 
 RECOMP_OVERRIDE(0x005AC3BC) { mldt_fade_write(ctx, MLDT_WRITE_A); }
 RECOMP_OVERRIDE(0x005AA760) { mldt_fade_write(ctx, MLDT_WRITE_B); }
+
+/* The title, the file choice, the menus, the save, the shops, the colosseum and the mini-games (one module each, the same
+ * scene class): its frame updates the scene (which runs the list the step before made, then binds and empties this
+ * step's), then writes the list: the top screen, the right eye's, the bottom one, three functions called in a row, then
+ * its end. Each image of the step writes the scene, runs and shows it as a battle's does. Before, these screens were the
+ * game's own 30 images a second, and none of them reached the window once a field or a battle had been shown. */
+enum { MLDT_MENU_THIRD = 0x5F85Cu };
+/* The list bound emptied for the next image. The loading thread sends the next screen's textures through it while the
+ * frame waits: what it added since the run (done at +0x28, added at +0x20) is run first, or those textures are lost. */
+static int mldt_menu_clear(Context *ctx, uint32_t list) {
+    if (!mldt_call(ctx, MLDT_BIND, list)) return 0;
+    const uint32_t cl = mem_read32(ctx, MLDT_G_NNGX + 0x9Cu);
+    for (uint32_t turn = 0; ; ++turn) {
+        if (!mldt_call_arm(ctx, MLDT_WAIT)) return 0;
+        mem_write8(ctx, MLDT_G_NNGX + 0x12u, 0u); /* what comes from here waits for the next run */
+        if (mem_read32(ctx, cl + 0x28u) >= mem_read32(ctx, cl + 0x20u) || turn == 8u) break;
+        g_mldt_reenter = 1u;
+        const int ok = mldt_call_arm(ctx, MLDT_RUN);
+        g_mldt_reenter = 0u;
+        if (!ok) return 0;
+    }
+    return mldt_call_arm(ctx, MLDT_CLEAR);
+}
+static void mldt_menu(Context *ctx, uint32_t top, uint32_t right, uint32_t bottom, uint32_t past) { /* the three functions, then where the frame goes on */
+    const uint32_t scene = ctx->r[0], lr = ctx->r[14], sp = ctx->r[13];
+    uint32_t keep[8];
+    for (uint32_t w = 0; w < 8u; ++w) keep[w] = ctx->r[4 + w];
+    const uint32_t cl = mem_read32(ctx, MLDT_G_NNGX + 0x9Cu);
+    ctx->r[12] = 50u; /* engine mode on? (marks it used by the game) */
+    SVC(MLDT_RUN, 0xF0u);
+    if (!ctx->r[12] || !ctx->r[0] || !cl) {
+        ctx->r[0] = scene;
+        if (mldt_call_arm(ctx, top)) RETURN_TO(lr); /* the two others by the frame */
+        return;
+    }
+    const uint32_t list = mem_read32(ctx, cl), third = mem_read32(ctx, scene + MLDT_MENU_THIRD) + 4u;
+    if (!mldt_call_arm(ctx, MLDT_WAIT)) return; /* the list run at the step's start */
+    const uint8_t byte_18 = mem_read8(ctx, MLDT_G_NNGX + 0x18u);
+
+    ctx->r[0] = 2u; /* one image per refresh of the display, each matrix placed as it is sent */
+    ctx->r[12] = 51u;
+    SVC(MLDT_RUN, 0xF0u);
+    const uint32_t sub_count = ctx->r[0] ? ctx->r[0] : 1u;
+    ctx->r[12] = 75u; /* the bottom screen shown is the last one made */
+    SVC(MLDT_RUN, 0xF0u);
+
+    mldt_battle_names_step();
+    for (uint32_t sub = 0; sub < sub_count; ++sub) {
+        ctx->r[0] = sub;
+        ctx->r[1] = sub_count;
+        ctx->r[12] = 52u;
+        SVC(MLDT_RUN, 0xF0u);
+        const uint32_t is_last = ctx->r[1], alpha_bits = ctx->r[0];
+
+        int ok = 1;
+        if (sub) ok = mldt_menu_clear(ctx, list) && mldt_call(ctx, MLDT_BATTLE_BEGIN3, third);
+        g_mldt_draw = 1u;
+        ok = ok && mldt_call(ctx, top, scene) && mldt_call(ctx, right, scene) && mldt_call(ctx, bottom, scene);
+        g_mldt_draw = 0u;
+        if (ok) ok = mldt_call(ctx, MLDT_BIND, list) && mldt_call_arm(ctx, MLDT_FLUSH);
+        if (ok) mldt_quads(ctx, alpha_bits, is_last);
+        if (ok) ok = mldt_image_shown(ctx, 1u, is_last, byte_18);
+        mldt_quads_back(ctx);
+        ctx->r[12] = 53u;
+        SVC(MLDT_RUN, 0xF0u);
+        if (!ok) return;
+
+        ctx->r[0] = 5u; /* the image just shown, into the host's queue */
+        ctx->r[12] = 54u;
+        SVC(MLDT_RUN, 0xF0u);
+        if (!is_last) {
+            ctx->r[12] = 63u;
+            SVC(MLDT_RUN, 0xF0u);
+            if (ctx->r[2] && sub + 1u < sub_count - 1u) sub = sub_count - 2u;
+        }
+    }
+    /* the next update sends textures through this list before the game runs it: emptied, or they would be added to a list
+     * already run, and never end */
+    if (!mldt_menu_clear(ctx, list)) return;
+    g_mldt_ran = mem_read32(ctx, MLDT_G_NNGX + 0x9Cu), g_mldt_sent = 1u;
+    for (uint32_t w = 0; w < 8u; ++w) ctx->r[4 + w] = keep[w];
+    ctx->r[13] = sp;
+    RETURN_TO(past); /* past the three calls */
+}
+
+/* the first of the three, told by the frame's return address (the same place in its page wherever the module is loaded) */
+RECOMP_OVERRIDE_IN(Title, 0x00023ADC) {
+    const uint32_t base = ctx->r[14] - 0x16DACu;
+    if (!(base & 0xFFFu)) { mldt_menu(ctx, base + 0x23ADCu, base + 0x23DE8u, base + 0x24C84u, ctx->r[14] + 0x18u); return; }
+    CALL(RECOMP_ORIGINAL_IN(Title, 0x00023ADC));
+}
+/* the title's own states (the logos, the pictures, the title shown) draw with three others, the last one their frame's tail
+ * jump: the two first left by its end, the last not run again */
+static uint32_t g_mldt_title_done = 0u;
+RECOMP_OVERRIDE_IN(Title, 0x000208B4) {
+    const uint32_t base = ctx->r[14] - 0x12E4Cu;
+    g_mldt_title_done = 0u;
+    if (!(base & 0xFFFu)) {
+        g_mldt_title_done = 1u;
+        mldt_menu(ctx, base + 0x208B4u, base + 0x20BC8u, base + 0x22788u, ctx->r[14] + 0xCu);
+        return;
+    }
+    CALL(RECOMP_ORIGINAL_IN(Title, 0x000208B4));
+}
+RECOMP_OVERRIDE_IN(Title, 0x00022788) {
+    if (g_mldt_title_done && !g_mldt_draw && g_mldt_ran) {
+        g_mldt_title_done = 0u;
+        RETURN_TO(ctx->r[14]);
+    }
+    CALL(RECOMP_ORIGINAL_IN(Title, 0x00022788));
+}
+RECOMP_OVERRIDE_IN(Load, 0x0000A584) {
+    const uint32_t base = ctx->r[14] - 0xB7CCu;
+    if (!(base & 0xFFFu)) { mldt_menu(ctx, base + 0xA584u, base + 0xFEA4u, base + 0x10D14u, ctx->r[14] + 0x18u); return; }
+    CALL(RECOMP_ORIGINAL_IN(Load, 0x0000A584));
+}
+RECOMP_OVERRIDE_IN(Menu, 0x0003F130) {
+    const uint32_t base = ctx->r[14] - 0x25A94u;
+    if (!(base & 0xFFFu)) { mldt_menu(ctx, base + 0x3F130u, base + 0x3F43Cu, base + 0x402ECu, ctx->r[14] + 0x18u); return; }
+    CALL(RECOMP_ORIGINAL_IN(Menu, 0x0003F130));
+}
+RECOMP_OVERRIDE_IN(Save, 0x00008CE4) {
+    const uint32_t base = ctx->r[14] - 0x9BD0u;
+    if (!(base & 0xFFFu)) { mldt_menu(ctx, base + 0x8CE4u, base + 0xD65Cu, base + 0xE500u, ctx->r[14] + 0x18u); return; }
+    CALL(RECOMP_ORIGINAL_IN(Save, 0x00008CE4));
+}
+RECOMP_OVERRIDE_IN(Shop, 0x0001533C) {
+    const uint32_t base = ctx->r[14] - 0xDDF0u;
+    if (!(base & 0xFFFu)) { mldt_menu(ctx, base + 0x1533Cu, base + 0x15648u, base + 0x168D0u, ctx->r[14] + 0x18u); return; }
+    CALL(RECOMP_ORIGINAL_IN(Shop, 0x0001533C));
+}
+RECOMP_OVERRIDE_IN(Colosseum, 0x000200F4) {
+    const uint32_t base = ctx->r[14] - 0x205FCu;
+    if (!(base & 0xFFFu)) { mldt_menu(ctx, base + 0x200F4u, base + 0x20014u, base + 0x1FD68u, ctx->r[14] + 0x18u); return; }
+    CALL(RECOMP_ORIGINAL_IN(Colosseum, 0x000200F4));
+}
+RECOMP_OVERRIDE_IN(MiniGame, 0x0000E4BC) {
+    const uint32_t base = ctx->r[14] - 0x9624u;
+    if (!(base & 0xFFFu)) { mldt_menu(ctx, base + 0xE4BCu, base + 0xE7C8u, base + 0xFBE8u, ctx->r[14] + 0x18u); return; }
+    CALL(RECOMP_ORIGINAL_IN(MiniGame, 0x0000E4BC));
+}

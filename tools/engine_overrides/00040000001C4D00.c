@@ -1,21 +1,8 @@
 #include "overrides.h"
 #include <stdlib.h>
 
-/* The bottom screen drawn at every image (zero judder: its maps, menus and scrolling backgrounds moved 30 times a
- * second); CTRN_BAS_PAR_PAS=1, and on Android, at the step's last image only, as before (the GPU's cost) */
-static int ctrn_bottom_every(void) {
-    static int every = -1;
-#if defined(__ANDROID__)
-    if (every < 0) every = getenv("CTRN_BAS_PAR_PAS") ? atoi(getenv("CTRN_BAS_PAR_PAS")) == 0 : 0;
-#else
-    if (every < 0) every = !(getenv("CTRN_BAS_PAR_PAS") && atoi(getenv("CTRN_BAS_PAR_PAS")) != 0);
-#endif
-    return every;
-}
-
 /*
- * Mario Party: The Top 100 (EUR, 00040000001C4D00) - engine mode: the step's command list replayed (not the redraw of
- * Super Mario 3D Land: see the end of this comment). Nd Cube's engine, the same as Mario Party: Star Rush's (and
+ * Mario Party: The Top 100 (EUR, 00040000001C4D00) - the game draws every image itself (Super Mario 3D Land's way; below). Nd Cube's engine, the same as Mario Party: Star Rush's (and
  * Island Tour's): 30 steps a second (measured: 1474 steps in 3000 refreshes), the game waits for two refreshes a step.
  *
  * The frame object's function f_00109238(gfx) (called by f_00105980) ends a step: the previous list waited for
@@ -25,19 +12,14 @@ static int ctrn_bottom_every(void) {
  * f_00116E34(display, left, right, 240, 0x8051) (0x400 top, 0x401 bottom), the buffer indexes turned (gfx+0x8C -> +0x90
  * the buffer this list's transfers write into, +0xB8 -> +0xBC bottom, +0xE4 -> +0xE8 right eye), then the list run
  * (nngxRunCmdlist 0x00116CE8, called at 0x00109BD0) and not waited for.
- * Here, at that run only (lr 0x00109BD4), the list is run K times at once, one image per refresh of the display, each
- * with its moving matrices placed at its time by the host, waited for and shown: the picture's buffers (by the
- * indexes the game has just turned) handed to f_00116E34, then to the host's queue. The step's last image is the
- * game's own list; the game's show of it at the next step is the same buffers again. nngx's state 0x003AB830
- * (+0x11 running, +0x12, +0x18, +0xA0 the list run).
- *
- * That replay is now the way only where the redraw below is not taken (MPT_REJOUE=1, a list not empty at the draw, a
- * list still running). Before (bench-ref/avant-manques/00040000001C4D00.c.avant-redessin): the replay only.
+ * At that run, a step that is not redrawn (a start, a loading: no scene drawn) runs its own list once, waited for, its picture given to
+ * the host's queue (native 54, r0 7). nngx's
+ * state: +0x11 running, +0x12, +0x18, +0xA0 the list run.
  */
 
 enum {
     MPT_G_NNGX = 0x003AB830u, MPT_RUN = 0x00116CE8u, MPT_SENTINEL = 0x00116CECu, MPT_WAIT = 0x00249654u,
-    MPT_SHOW = 0x00116E34u, MPT_RET = 0x00109BD4u, MPT_REQS = 64, MPT_REQ_WORDS = 7
+    MPT_RET = 0x00109BD4u, MPT_REQS = 64, MPT_REQ_WORDS = 7
 };
 
 static uint32_t g_mpt_reenter = 0u;
@@ -79,16 +61,6 @@ static inline int mpt_call_arm_inner(Context *ctx, uint32_t entry) {
  * mode off. An added image's work costs the game's time nothing (set_time_still) */
 static inline int mpt_call_arm(Context *ctx, uint32_t entry) { return mpt_call_arm_inner(ctx, entry); }
 
-/* f_001159E4(display, left buffer, right buffer, 240, format): a picture shown (the format is its fifth argument, on the stack) */
-static int mpt_show(Context *ctx, uint32_t display, uint32_t left, uint32_t right) {
-    ctx->r[13] -= 8u;
-    mem_write32(ctx, ctx->r[13], 0x8051u);
-    ctx->r[0] = display, ctx->r[1] = left, ctx->r[2] = right, ctx->r[3] = 0xF0u;
-    const int ok = mpt_call_arm(ctx, MPT_SHOW);
-    ctx->r[13] += 8u;
-    return ok;
-}
-
 /* ---- The redraw (Super Mario 3D Land's way): the game's own draw at every image ----
  * The step's scene is written by one call, gfx->vt[8](gfx, 0) (0x0019CF48 in Top 100, from 0x001058C8 in the loop at 0x00104784,
  * after the step's updates): it fills the list the step writes into (gfx+0xF0 + [gfx+0xF8]*4, its nngx list at +4),
@@ -100,7 +72,7 @@ static int mpt_show(Context *ctx, uint32_t display, uint32_t left, uint32_t righ
  * what the game writes once a step into the list (bone palettes, the ropes' vertex arrays, vectors, panels) is
  * blended by the host's list pass (native 51, 9).
  * The console's frame's end shows the picture of the list run the step before: the host's queue holds these images a
- * step (native 51, 9: hold_seconds), as the console. MPT_REJOUE=1: the replay below only. */
+ * step (native 51, 9: hold_seconds), as the console. */
 enum { MPT_GFX_PTR = 0x00395730u, MPT_DRAW_RET = 0x00104A30u, MPT_HEADER = 0x60u, MPT_CALLS = 1024 };
 static uint32_t g_mpt_draw = 0u;  /* the scene is being written: the matrices sent are the host's to place */
 static uint32_t g_mpt_gen = 0u;   /* the draw's number: the ranks below start again at each */
@@ -141,7 +113,7 @@ RECOMP_OVERRIDE(0x00209004) {
     CALL(RECOMP_ORIGINAL(0x00209004));
 }
 
-/* The right eye left out while the 3D slider is at 0, as the replay below does: the game draws it at every step (the
+/* The right eye left out while the 3D slider is at 0: the game draws it at every step (the
  * requests after the top screen's first transfer up to its second, to another picture of the same size), never seen
  * then; in Mario Party: Star Rush it was 4 lists of 10 an image, its images given up when late. */
 static void mpt_one_eye(Context *ctx, uint32_t cl) {
@@ -199,7 +171,7 @@ RECOMP_OVERRIDE(0x001058C8) {
     const uint32_t draw = gfx ? mem_read32(ctx, mem_read32(ctx, gfx) + 8u) : 0u; /* gfx->vt[8], as the game calls it */
     if (saved_lr != MPT_DRAW_RET || !draw || cl == 4u ||
         mem_read32(ctx, cl + 0xCu) || mem_read32(ctx, cl + 0x20u) || mem_read32(ctx, cl + 0x2Cu) != 0x300u ||
-        mem_read8(ctx, MPT_G_NNGX + 0x11u) || getenv("MPT_REJOUE")) {
+        mem_read8(ctx, MPT_G_NNGX + 0x11u)) {
         CALL(RECOMP_ORIGINAL(0x001058C8));
         return;
     }
@@ -255,7 +227,7 @@ RECOMP_OVERRIDE(0x001058C8) {
 
 /* nngxRunCmdlist(r0 = list) */
 RECOMP_OVERRIDE(0x00116CE8) {
-    const uint32_t saved_lr = ctx->r[14], cur_cl = ctx->r[0], gfx = ctx->r[4];
+    const uint32_t saved_lr = ctx->r[14], cur_cl = ctx->r[0];
     if (!g_mpt_reenter && g_mpt_fresh && saved_lr == MPT_RET && cur_cl == g_mpt_fresh) {
         g_mpt_fresh = 0u; /* the step's last image: already run and shown after its draw */
         RETURN_TO(saved_lr);
@@ -272,116 +244,14 @@ RECOMP_OVERRIDE(0x00116CE8) {
     SVC(0x00116CE8u, 0xF0u);
     const uint32_t enabled = ctx->r[12] ? ctx->r[0] : 0u;
 
-    const uint32_t saved_20 = cur_cl ? mem_read32(ctx, cur_cl + 0x20u) : 0u;
-    const uint32_t saved_24 = cur_cl ? mem_read32(ctx, cur_cl + 0x24u) : 0u;
-    const uint32_t saved_28 = cur_cl ? mem_read32(ctx, cur_cl + 0x28u) : 0u;
-    const uint32_t req_arr = cur_cl ? mem_read32(ctx, cur_cl + 0x18u) : 0u;
-    if (!enabled || !cur_cl || !req_arr || mem_read8(ctx, MPT_G_NNGX + 0x11u) || saved_20 > MPT_REQS ||
-        saved_24 || saved_28 || !saved_20) {
+    if (!enabled || !cur_cl || mem_read8(ctx, MPT_G_NNGX + 0x11u)) {
         ctx->r[0] = cur_cl;
         ctx->r[14] = saved_lr;
         CALL(RECOMP_ORIGINAL(0x00116CE8));
         return;
     }
-
-    /* The list's requests (28 bytes each: kind, then for a transfer, kind 3, source, destination, sizes in and out):
-     * the top screen's first transfer, the right eye's (its second, to another picture), the bottom screen's (320 wide
-     * out). Left out as in Mario Tennis Open: the bottom screen's after the top screen's last transfer at every image
-     * but the step's last, the right eye's at every image while the 3D slider is at 0. */
-    uint32_t reqs[MPT_REQS * MPT_REQ_WORDS];
-    for (uint32_t i = 0; i < saved_20 * MPT_REQ_WORDS; ++i) reqs[i] = mem_read32(ctx, req_arr + i * 4u);
-    int32_t top[2] = {-1, -1};
-    uint32_t tops = 0u, bot_from = 0u, bot_to = 0u, right_from = 0u, right_to = 0u;
-    for (uint32_t i = 0; i < saved_20; ++i) {
-        const uint32_t *r = reqs + i * MPT_REQ_WORDS;
-        if ((r[0] & 0xFFu) != 3u) continue;
-        if ((r[4] >> 16) == 0x0140u) { /* the bottom screen's */
-            if (tops) bot_from = (uint32_t)top[tops > 1u] + 1u, bot_to = i + 1u;
-            if (tops == 2u && !mem_read32(ctx, 0x1FF81080u) && reqs[top[0] * MPT_REQ_WORDS + 2] != reqs[top[1] * MPT_REQ_WORDS + 2] &&
-                reqs[top[0] * MPT_REQ_WORDS + 4] == reqs[top[1] * MPT_REQ_WORDS + 4])
-                right_from = (uint32_t)top[0] + 1u, right_to = (uint32_t)top[1] + 1u;
-            break;
-        }
-        if (tops == 2u) break; /* not the layout known */
-        top[tops++] = (int32_t)i;
-    }
-    if (!tops) { /* not a list with a picture: the game's own run */
-        ctx->r[0] = cur_cl;
-        ctx->r[14] = saved_lr;
-        CALL(RECOMP_ORIGINAL(0x00116CE8));
-        return;
-    }
-
-    /* the picture's display buffers: the indexes the game has just turned (+0x90 left, +0xE8 right, +0xBC bottom) */
-    const uint32_t id_tl = mem_read32(ctx, gfx + 0x6Cu + mem_read32(ctx, gfx + 0x90u) * 4u);
-    const uint32_t id_tr = mem_read32(ctx, gfx + 0xC4u + mem_read32(ctx, gfx + 0xE8u) * 4u);
-    const uint32_t id_b = mem_read32(ctx, gfx + 0x98u + mem_read32(ctx, gfx + 0xBCu) * 4u);
-
-    const uint32_t saved_30 = mem_read32(ctx, cur_cl + 0x30u);
-    const uint32_t saved_34 = mem_read32(ctx, cur_cl + 0x34u);
-    const uint8_t saved_18 = mem_read8(ctx, MPT_G_NNGX + 0x18u);
-
-    if (bot_to) {
-        ctx->r[12] = 75u;
-        SVC(0x00116CE8u, 0xF0u);
-    }
-    if (ctrn_bottom_every()) bot_from = bot_to = 0u; /* the host still shows the last bottom made: this image's */
-
-    ctx->r[0] = 3u; /* a replayed list, one image per refresh of the display */
-    ctx->r[12] = 51u;
-    SVC(0x00116CE8u, 0xF0u);
-    const uint32_t sub_count = ctx->r[0] ? ctx->r[0] : 1u;
-
-    for (uint32_t sub = 0; sub < sub_count; ++sub) {
-        ctx->r[0] = sub;
-        ctx->r[1] = sub_count;
-        ctx->r[12] = 52u;
-        SVC(0x00116CE8u, 0xF0u);
-        const uint32_t is_last = ctx->r[1];
-
-        uint32_t n = 0u; /* the list without the requests run for nothing */
-        for (uint32_t i = 0; i < saved_20; ++i) {
-            /* memory fills (kind 2) kept: a buffer cleared there for the next picture */
-            if (!is_last && i >= bot_from && i < bot_to && (reqs[i * MPT_REQ_WORDS] & 0xFFu) != 2u) continue;
-            if (i >= right_from && i < right_to) continue;
-            for (uint32_t w = 0; w < MPT_REQ_WORDS; ++w)
-                mem_write32(ctx, req_arr + (n * MPT_REQ_WORDS + w) * 4u, reqs[i * MPT_REQ_WORDS + w]);
-            ++n;
-        }
-        mem_write32(ctx, cur_cl + 0x20u, n);
-        mem_write32(ctx, cur_cl + 0x24u, saved_24);
-        mem_write32(ctx, cur_cl + 0x28u, saved_28);
-        mem_write32(ctx, cur_cl + 0x30u, saved_30);
-        mem_write32(ctx, cur_cl + 0x34u, saved_34);
-        mem_write8(ctx, MPT_G_NNGX + 0x18u, saved_18);
-        mem_write8(ctx, MPT_G_NNGX + 0x11u, 0u);
-        mem_write8(ctx, MPT_G_NNGX + 0x12u, 0u);
-
-        g_mpt_reenter = 1u;
-        ctx->r[0] = cur_cl;
-        int ok = mpt_call_arm(ctx, MPT_RUN);        /* nngxRunCmdlist */
-        if (ok) ok = mpt_call_arm(ctx, MPT_WAIT);   /* nngxWaitCmdlistDone */
-        g_mpt_reenter = 0u;
-
-        ctx->r[12] = 53u; /* subframe_end */
-        SVC(0x00116CE8u, 0xF0u);
-        if (!ok) return;
-
-        /* the pictures made shown, as the game's own show does (the bottom screen's only at the step's last image) */
-        if (!mpt_show(ctx, 0x400u, id_tl, id_tr)) return;
-        if (is_last && !mpt_show(ctx, 0x401u, id_b, 0u)) return;
-
-        ctx->r[0] = 2u; /* into the host's queue, shown from there at the display's own pace */
-        ctx->r[12] = 54u;
-        SVC(0x00116CE8u, 0xF0u);
-
-        if (!is_last) { /* straight to the last image when late */
-            ctx->r[12] = 63u;
-            SVC(0x00116CE8u, 0xF0u);
-            if (ctx->r[2] && sub + 1u < sub_count - 1u) sub = sub_count - 2u;
-        }
-    }
-    /* the list left as the last image ran it (done: the game's wait at the next step returns at once) */
+    mpt_image(ctx, cur_cl); /* the game's own image, shown once */
+    if (!g_mpt_ok) return;
     for (uint32_t w = 0; w < 8u; ++w) ctx->r[4 + w] = keep[w];
     ctx->r[13] = keep[8];
     RETURN_TO(saved_lr);
