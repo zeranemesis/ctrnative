@@ -1676,27 +1676,30 @@ void EngineInterp::values_begin(uint32_t address, uint32_t count, uint32_t kind,
   saved_vsh_.push_back(std::move(saved));
 }
 
-// a list's particles (per words each) -> which of the step before's each one is, -1: none (just born). By what they
+// a list's particles (per words each: nn::eft's are 10 vec4) -> which of the step before's each one is, -1: none (just born). By what they
 // hold, not by their rank: new ones come in at the head and push the others along (A Link Between Worlds' snow, three a
 // step, each flake was blended with the one three places before). Each value counts by how far it is of its spread
 std::vector<int> EngineInterp::same_particles(const std::vector<uint32_t>& before, const std::vector<uint32_t>& now, uint32_t per) {
   const int nb = static_cast<int>(before.size() / per), nn = static_cast<int>(now.size() / per);
   std::vector<int> of(nn, -1);
-  if (nb < 4 || nn < 4) { // too few to tell apart: by rank
-    for (int k = 0; nb == nn && k < nn; ++k) of[k] = k;
+  if (per != 40u || nb < 4 || nn < 4) { // a ribbon's points, whose place along it is their rank; too few to tell apart
+    for (int k = 0; k < std::min(nb, nn); ++k) of[k] = k;
     return of;
   }
   const auto value = [per](const std::vector<uint32_t>& v, int k, uint32_t w) { return std::bit_cast<float>(v[k * per + w]); };
   std::vector<float> scale(per);
   for (uint32_t w = 0; w < per; ++w) {
-    float lo = INFINITY, hi = -INFINITY;
-    bool known = true; // some words are never written: whatever the memory held
-    for (const auto* v : {&before, &now})
+    float spread = 0.0f; // among the particles of a step: what all of them share (their emitter's) tells none apart
+    bool known = true;   // some words are never written: whatever the memory held
+    for (const auto* v : {&before, &now}) {
+      float lo = INFINITY, hi = -INFINITY;
       for (int k = 0; k < static_cast<int>(v->size() / per); ++k) {
         const float f = value(*v, k, w);
         known = known && std::fabs(f) < 1e6f, lo = std::min(lo, f), hi = std::max(hi, f);
       }
-    scale[w] = known && hi > lo ? 1.0f / (hi - lo) : 0.0f;
+      spread = std::max(spread, hi - lo);
+    }
+    scale[w] = known && spread > 1e-6f ? 1.0f / spread : 0.0f;
   }
   constexpr int reach = 32; // shortcut: up to 32 born or gone before it in a step, more are left at the step's place
   constexpr float none = 1e9f;
@@ -1721,7 +1724,13 @@ std::vector<int> EngineInterp::same_particles(const std::vector<uint32_t>& befor
       }
     int moved[2 * reach + 1] = {};
     for (int k = 0; k < nn; ++k) {
-      if (of[k] >= 0 && (back[of[k]] != k || at(k, of[k]) > 1.0f)) of[k] = -1;
+      if (of[k] >= 0 && (back[of[k]] != k || at(k, of[k]) > 1.0f)) { // far, unwritten words among them: kept when all the others are much farther
+        const int b = of[k];
+        bool alone = back[b] == k && at(k, b) <= 4.0f;
+        for (int o = std::max(0, k - reach); alone && o <= std::min(nb - 1, k + reach); ++o) alone = o == b || at(k, o) >= 2.5f * at(k, b);
+        for (int o = std::max(0, b - reach); alone && o <= std::min(nn - 1, b + reach); ++o) alone = o == k || at(o, b) >= 2.5f * at(k, b);
+        if (!alone) of[k] = -1;
+      }
       if (of[k] >= 0) ++moved[of[k] - k + reach];
     }
     usual = static_cast<int>(std::max_element(moved, moved + 2 * reach + 1) - moved);
