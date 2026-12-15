@@ -154,10 +154,16 @@ RECOMP_OVERRIDE(0x005683A8) {
 
 /* (r0 = where, r1 = register, r2 = vec4s, r3 = how many): for f_005651DC, a material's texture matrices (the water) */
 RECOMP_OVERRIDE(0x003CBE60) {
-    const int scroll = g_albw_draw && ctx->r[14] == 0x00565364u;
-    if (scroll) albw_host(ctx, 82u, ctx->r[2], ctx->r[3] * 4u, 0u);
-    CALL(RECOMP_ORIGINAL(0x003CBE60));
-    if (scroll) albw_host(ctx, 69u, 0u, 0u, 0u);
+    const uint32_t back = ctx->r[14];
+    if (!g_albw_draw || back != 0x00565364u) {
+        CALL(RECOMP_ORIGINAL(0x003CBE60));
+        return;
+    }
+    albw_host(ctx, 82u, ctx->r[2], ctx->r[3] * 4u, 0u);
+    const int sent = albw_call_arm(ctx, 0x003CBE60u);
+    albw_host(ctx, 69u, 0u, 0u, 0u);
+    if (!sent) return;
+    RETURN_TO(back);
 }
 
 /* a material's values that change (r2 = the material): its colours at +0x24, the last the blending's at +0x50 */
@@ -176,10 +182,16 @@ RECOMP_OVERRIDE(0x005651DC) {
 
 /* the effects' view (r1 = where, r2 = the view by the projection, r3 = the view, sp+0 the eye's place) */
 RECOMP_OVERRIDE(0x003EF0D8) {
-    const int draws = g_albw_draw != 0u;
-    if (draws) albw_host(ctx, 68u, 85u, 4u, ctx->r[2]), albw_host(ctx, 68u, 89u, 3u, ctx->r[3]);
-    CALL(RECOMP_ORIGINAL(0x003EF0D8));
-    if (draws) albw_host(ctx, 69u, 0u, 0u, 0u), albw_host(ctx, 69u, 0u, 0u, 0u);
+    const uint32_t back = ctx->r[14];
+    if (!g_albw_draw || back == ALBW_SENTINEL) {
+        CALL(RECOMP_ORIGINAL(0x003EF0D8));
+        return;
+    }
+    albw_host(ctx, 68u, 85u, 4u, ctx->r[2]), albw_host(ctx, 68u, 89u, 3u, ctx->r[3]);
+    const int sent = albw_call_arm(ctx, 0x003EF0D8u);
+    albw_host(ctx, 69u, 0u, 0u, 0u), albw_host(ctx, 69u, 0u, 0u, 0u);
+    if (!sent) return;
+    RETURN_TO(back);
 }
 
 /* a 2D pane drawn (r1), by its kind: its matrix is at +0x48, its opacity at +0x46 */

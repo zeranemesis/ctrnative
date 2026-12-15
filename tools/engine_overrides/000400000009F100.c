@@ -215,27 +215,29 @@ static inline void fea_mtx_end(Context *ctx) {
 
 /* (register, 3x4 matrix) */
 RECOMP_OVERRIDE(0x00309000) {
-    if (!g_in && !g_last) { /* the step's last image: its list ended by the loop's own 0x00315F54 */
+    const uint32_t back = ctx->r[14];
+    if ((!g_in && !g_last) || back == 0x003160F8u) { /* the step's last image: its list ended by the loop's own 0x00315F54; or fea_call() */
         CALL(RECOMP_ORIGINAL(0x00309000));
         return;
     }
-    fea_mtx_begin(ctx, ctx->r[0] & 0xFFu, 3u, ctx->r[1], ctx->r[14]);
-    CALL(RECOMP_ORIGINAL(0x00309000));
-    const uint32_t back = ctx->r[15] | (ctx->thumb ? 1u : 0u);
+    fea_mtx_begin(ctx, ctx->r[0] & 0xFFu, 3u, ctx->r[1], back);
+    const int sent = fea_call(ctx, 0x00309000u); /* not CALL: it leaves when the slice ends, the matrix never put back */
     fea_mtx_end(ctx);
+    if (!sent) return;
     RETURN_TO(back);
 }
 
 /* (register, 4x4 matrix) */
 RECOMP_OVERRIDE(0x00308E38) {
-    if (!g_in && !g_last) { /* the step's last image: its list ended by the loop's own 0x00315F54 */
+    const uint32_t back = ctx->r[14];
+    if ((!g_in && !g_last) || back == 0x003160F8u) { /* the step's last image: its list ended by the loop's own 0x00315F54; or fea_call() */
         CALL(RECOMP_ORIGINAL(0x00308E38));
         return;
     }
-    fea_mtx_begin(ctx, ctx->r[0] & 0xFFu, 4u, ctx->r[1], ctx->r[14]);
-    CALL(RECOMP_ORIGINAL(0x00308E38));
-    const uint32_t back = ctx->r[15] | (ctx->thumb ? 1u : 0u);
+    fea_mtx_begin(ctx, ctx->r[0] & 0xFFu, 4u, ctx->r[1], back);
+    const int sent = fea_call(ctx, 0x00308E38u); /* not CALL: it leaves when the slice ends, the matrix never put back */
     fea_mtx_end(ctx);
+    if (!sent) return;
     RETURN_TO(back);
 }
 

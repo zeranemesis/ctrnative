@@ -296,13 +296,12 @@ void EngineInterp::restore_ram() {
   patched_mtx44_.clear();
 }
 
-uint32_t EngineInterp::tick_start(bool cmdlist_mode) {
+uint32_t EngineInterp::tick_start() {
   if (!enabled()) return 1;
   if (!work_from_set_) work_from_ = Clock::now(), mark(1); // a game without kEngineCalc: its step starts here (CTRN_ENGINE_TIMES)
   work_from_set_ = false;
   step_from_ns_.store(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count(), std::memory_order_relaxed);
   step_busy_.store(true, std::memory_order_relaxed);
-  if (cmdlist_mode) cmdlist_mode_ = true;
   placed_at_.clear();
   if (reset_requested_.exchange(false, std::memory_order_relaxed)) {
     prev_mtx34_.clear();
@@ -651,9 +650,6 @@ void EngineInterp::subframe_begin(uint32_t sub, uint32_t count) {
   vsh_seq_.clear();
   effect_lists_.clear();
   cl_seq_.clear();
-  // On sub >= 1 in pure GPU replay mode, game logic & CPU rendering are completely frozen since sub == 0!
-  // CPU RenderFrame overrides (OoT3D, MM3D, etc.) can still update dynamic FCRAM textures during sub >= 1.
-  set_subframe_mode(pure_replay_ && sub > 0);
   saved_vsh_.clear();
   saved_ram_.clear();
   saved_lyt_.clear();
@@ -784,10 +780,7 @@ void EngineInterp::subframe_end() {
     memory_.write(it->addr, it->bytes, sizeof it->bytes);
   saved_emitters_.clear();
   restore_ram();
-  if (is_last_) {
-    in_frame_ = false;
-    set_subframe_mode(false);
-  }
+  if (is_last_) in_frame_ = false;
 }
 
 void EngineInterp::subframe_present(int mode) {
@@ -842,15 +835,6 @@ void EngineInterp::subframe_present(int mode) {
   }
   shown_tick_ = mode > 0 && mode != 3 ? image_tick_ : prev_image_tick_;
   ++subframes_drawn_;
-  // Island Tour presents a freshly drawn list via mode 7 (mapped to 2).
-  // Its vertices and textures can change between images of a single step.
-  if (mode == 2 && !palettes_only_) {
-#if defined(__ANDROID__)
-    pure_replay_ = !island_tour_;
-#else
-    pure_replay_ = true;
-#endif
-  }
   // the step's last image when no refresh of the display falls on it: drawn, never shown
   // shown all the same when the images just before it were given up (skipped to the last, or not drawn: London 2012's match,
   // 2 images of 5 fit): hidden, the screen kept the step's second image for three refreshes
@@ -877,7 +861,6 @@ uint64_t EngineInterp::native_frame_pace() {
   ++subframes_drawn_;
   in_frame_ = false;
   cmdlist_mode_ = false;
-  pure_replay_ = false;
   if (on_present_) on_present_(1.0f, true, 1);
   if (fixed_step_) return 0;
   const double hz = target_hz_.load(std::memory_order_relaxed);
@@ -1487,6 +1470,8 @@ bool EngineInterp::write_mtx44_cmd(uint32_t dst, uint32_t src, uint32_t header, 
 }
 
 void EngineInterp::vsh_uniform_begin(uint32_t reg_idx, uint32_t vec4_count, uint32_t src_va, uint32_t sp, uint32_t lr) {
+  saved_vsh_.emplace_back(); // always one, for the vsh_uniform_end() that follows: nothing to put back when nothing moved
+  SavedBytes& sb = saved_vsh_.back();
   if (!active() || src_va < 0x00100000u || src_va >= 0x30000000u) return;
   const bool is_m34 = (vec4_count == 3u);
   const bool is_m44 = (vec4_count == 4u);
@@ -1514,11 +1499,9 @@ void EngineInterp::vsh_uniform_begin(uint32_t reg_idx, uint32_t vec4_count, uint
     float out[3][4];
     interp_mtx34(it->second, make_mtx34(cur), alpha_, out);
     if (std::memcmp(out, cur, sizeof cur) == 0) return;
-    SavedBytes sb;
     sb.addr = src_va;
     sb.bytes.resize(sizeof cur);
     std::memcpy(sb.bytes.data(), cur, sizeof cur);
-    saved_vsh_.push_back(std::move(sb));
     memory_.write(src_va, out, sizeof out);
     return;
   }
@@ -1570,11 +1553,9 @@ void EngineInterp::vsh_uniform_begin(uint32_t reg_idx, uint32_t vec4_count, uint
     }
     if (!ok) return;
     if (std::memcmp(out, cur, sizeof cur) == 0) return;
-    SavedBytes sb;
     sb.addr = src_va;
     sb.bytes.resize(sizeof cur);
     std::memcpy(sb.bytes.data(), cur, sizeof cur);
-    saved_vsh_.push_back(std::move(sb));
     memory_.write(src_va, out, sizeof out);
     return;
   }
@@ -1610,11 +1591,9 @@ void EngineInterp::vsh_uniform_begin(uint32_t reg_idx, uint32_t vec4_count, uint
     std::memcpy(&out_buf[i * 12u], out_m, sizeof out_m);
   }
   if (!changed) return;
-  SavedBytes sb;
   sb.addr = src_va;
   sb.bytes.resize(nbytes);
   std::memcpy(sb.bytes.data(), cur_buf.data(), nbytes);
-  saved_vsh_.push_back(std::move(sb));
   memory_.write(src_va, out_buf.data(), nbytes);
 }
 
@@ -2059,13 +2038,10 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
     ++cmdlist_patched_;
   };
 
-  // FAST PATH for pure GPU-replayed command lists on sub = 1..K-1:
-  // ONLY used when pure_replay_ is true (command list bytes are immutable across sub-frames).
-  // CPU-rebuilt command lists (OoT3D, MM3D, etc.) always run the full scan and record curr_cl_* on is_last_.
-  // the same with native 51's mode 10 for the images before the step's own when the game drew each at the same place
+  // FAST PATH: native 51's mode 10, for the images before the step's own when the game drew each at the same place
   // (Super Pokemon Rumble: each put there before it runs): the same list but the matrices the natives placed, the
   // first image's scan done again at each cost 0.4 ms (the step's own, elsewhere, is scanned in full as before)
-  if ((pure_replay_ || (placed_by_step_ && !is_last_)) && cur_sub_idx_ > 0u && pass < pass_cache_.size()) {
+  if (placed_by_step_ && !is_last_ && cur_sub_idx_ > 0u && pass < pass_cache_.size()) {
     const PassCache& pc = pass_cache_[pass];
     if (pc.valid && pc.phys_addr == phys_addr && pc.size == size) {
       if (!placed()) return false; // curr_cl_* already recorded on sub == 0, alpha == 1.0 needs no patch
@@ -2121,12 +2097,11 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
   }
 
   // FULL SCAN PATH:
-  // - In pure_replay_ mode: runs on sub == 0 to build pass_cache_ and populate curr_cl_* once per tick.
-  // - In CPU-rebuilt mode (OoT3D, MM3D, etc.): runs on every sub-frame and records curr_cl_* ONLY on is_last_.
+  // - Runs on every image and records curr_cl_* ONLY on is_last_.
   // - With mode 10 (placed_by_step_): on the first image before the step's own, for the images after it at the same
   //   place; the step's values recorded from the step's own list only (is_last_), as before.
-  const bool build_cache = (pure_replay_ || placed_by_step_) && !is_last_ && cur_sub_idx_ == 0u;
-  const bool record_curr = is_last_ || (build_cache && pure_replay_);
+  const bool build_cache = placed_by_step_ && !is_last_ && cur_sub_idx_ == 0u;
+  const bool record_curr = is_last_;
   const uint32_t patch_start = static_cast<uint32_t>(active_cmd_patches_.size());
   uint32_t hits_in_pass = 0;
 

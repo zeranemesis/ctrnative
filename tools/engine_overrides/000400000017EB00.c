@@ -162,7 +162,7 @@ RECOMP_OVERRIDE(0x00139C18) {
 
 /* a uniform written into the list: (cb, first register, source, count of vec4s) */
 RECOMP_OVERRIDE(0x005A77C8) {
-    if (g_in) {
+    if (g_in && ctx->r[14] != 0x00120F54u) { /* not hwl_call_arm()'s own */
         const uint32_t a0 = ctx->r[0], a1 = ctx->r[1], a2 = ctx->r[2], a3 = ctx->r[3], lr = ctx->r[14];
         ctx->r[0] = a1;
         ctx->r[1] = a3;
@@ -171,12 +171,13 @@ RECOMP_OVERRIDE(0x005A77C8) {
         ctx->r[12] = 68u;
         SVC(0x005A77C8u, 0xF0u);
         ctx->r[0] = a0, ctx->r[1] = a1, ctx->r[2] = a2, ctx->r[3] = a3, ctx->r[14] = lr;
-        CALL(RECOMP_ORIGINAL(0x005A77C8));
-        const uint32_t back = ctx->r[15] | (ctx->thumb ? 1u : 0u), result = ctx->r[0];
+        const int sent = hwl_call_arm(ctx, 0x005A77C8u); /* not CALL: it leaves when the slice ends, the matrix never put back */
+        const uint32_t result = ctx->r[0];
         ctx->r[12] = 69u;
         SVC(0x005A77C8u, 0xF0u);
+        if (!sent) return;
         ctx->r[0] = result;
-        RETURN_TO(back);
+        RETURN_TO(lr);
         return;
     }
     CALL(RECOMP_ORIGINAL(0x005A77C8));

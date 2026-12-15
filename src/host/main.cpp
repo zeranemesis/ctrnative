@@ -676,7 +676,6 @@ int main(int argc, char** argv) {
   gfx_natives.set_engine_interp(&engine_interp);
   gsp.set_engine_interp(&engine_interp);
   gsp.set_stereo(settings_look.stereo != 0);
-  engine_interp.set_subframe_mode_callback([&](bool on) { pn_engine_set_subframe_mode(engine, on ? 1 : 0); });
   host::Dsp dsp(kernel);
   host::Csnd csnd(kernel);
   host::Y2r y2r;

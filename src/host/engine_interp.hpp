@@ -52,7 +52,6 @@ public:
   bool used_by_game() const { return used_by_game_.load(std::memory_order_relaxed); }
   bool active() const { return enabled() && in_frame_; }
   bool cmdlist_mode() const { return enabled() && cmdlist_mode_; }
-  bool pure_replay() const { return enabled() && pure_replay_; }
   bool palettes_only() const { return palettes_only_; }
   // What the game's step (procCalc_) writes into the command list itself (Mario Kart 7: its particles) is in the
   // step's first image only: kept as the game's own bytes (no host marks, calc_raw), and written again at the
@@ -68,7 +67,7 @@ public:
   // before it, the pairing placed the matrices of the images drawn a second time, one step late)
   void drawn_by_game() { cmdlist_mode_ = false, palettes_only_ = false, but_matrices_ = false, vectors_only_ = false, arrays_only_ = false; }
   // the game draws each image and the lists run go through the list pass for their bone palettes only (native 51, 8)
-  void drawn_by_game_palettes() { cmdlist_mode_ = true, palettes_only_ = true, but_matrices_ = false, vectors_only_ = false, arrays_only_ = false, pure_replay_ = false; }
+  void drawn_by_game_palettes() { cmdlist_mode_ = true, palettes_only_ = true, but_matrices_ = false, vectors_only_ = false, arrays_only_ = false; }
   // the game draws each image, every matrix and palette placed by the natives, and the list pass blends only what the
   // game writes once a step that no native sees: the 1-2 vec4 uniforms (fades), the panel blocks and the vertex arrays
   // (native 51, 11: Level-5's Yo-kai Watch, its fades a colour sent once a step)
@@ -157,13 +156,6 @@ public:
   // Called by host main.cpp to present the newly rendered framebuffer immediately after each sub-frame.
   // mode: 0 = double-buffered, 1 = immediate Mailbox, 2 = queued metronomic GPU pacing ring.
   void set_present_callback(std::function<void(float alpha, bool is_last, int mode)> cb) { on_present_ = std::move(cb); }
-  // Called by host main.cpp to toggle picanative's static-texture fast path during intermediate sub-frames.
-  void set_subframe_mode_callback(std::function<void(bool active)> cb) { on_subframe_mode_ = std::move(cb); }
-  // only on a change: the call waits for the renderer, which may be running the list before
-  void set_subframe_mode(bool on) {
-    if (on != subframe_mode_ && on_subframe_mode_) on_subframe_mode_(subframe_mode_ = on);
-  }
-  bool subframe_mode_ = false;
   void set_fixed_step(bool fixed) { fixed_step_ = fixed; }
   bool fixed_step() const { return fixed_step_; }
   // CTRN_ENGINE_AHEAD=1 (Super Mario 3D Land's override asks, native 79): the game draws an image while the one
@@ -181,7 +173,7 @@ public:
   bool list_flying() const { return draw_ahead() && in_frame_ && !is_last_ && drawn_ && !waiting_list; }
 
   // Called right after procCalc_() completes a logic tick. Returns number of sub-frames to render for this tick.
-  uint32_t tick_start(bool cmdlist_mode = false);
+  uint32_t tick_start();
 
   // Command-list level PICA200 VSH float32 matrix/palette interpolation (Grezzo / Game Freak / HAL / Good-Feel):
   // Called by Gsp::run_ring() right before/after pn_command_list() with the physical address.
@@ -385,7 +377,6 @@ private:
   std::atomic<bool> hold_step_{false}; // set_hold_step (read by the pacer's thread)
   std::unordered_set<uint32_t> placed_at_; // but_matrices_: where in the list (physical) the natives put this image's matrices
   bool placed_by_step_ = false;            // set_placed_by_step: placed_at_ holds the whole step's
-  bool pure_replay_ = false;
   bool calc_raw_ = false;
   bool camera_at_send_ = false;
   std::vector<uint8_t> calc_cmds_;
@@ -654,7 +645,6 @@ private:
 
   std::unordered_map<uint32_t, uint64_t> stack_callers_;
   std::function<void(float, bool, int)> on_present_;
-  std::function<void(bool)> on_subframe_mode_;
   Clock::time_point native_next_frame_{};
   bool native_pace_init_ = false;
 };

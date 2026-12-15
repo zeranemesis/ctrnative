@@ -717,9 +717,8 @@ bool GfxNatives::call(Thread& thread, uint32_t which) {
     return v;
   }();
   if (std::find(off.begin(), off.end(), which) != off.end()) return false;
-  // In cmdlist_mode (pure GPU command-list replay), keep raw PICA200 0x2C1 commands in guest RAM
-  // rather than replacing them with opaque host markers so EngineInterp::cmdlist_begin() sees every matrix.
-  if (which < 50u && engine_interp_ && ((engine_interp_->cmdlist_mode() && !engine_interp_->palettes_only()) || engine_interp_->calc_raw())) return false;
+  // what is written again at each image's head (calc_raw): the game's own bytes, no host marks
+  if (which < 50u && engine_interp_ && engine_interp_->calc_raw()) return false;
   const uint32_t function = thread.ctx.r[15];
   const uint32_t* r = thread.ctx.r;
   Program program;
@@ -845,7 +844,7 @@ bool GfxNatives::call(Thread& thread, uint32_t which) {
       static const bool direct_draw = std::getenv("CTRN_MPIT_DIRECT") != nullptr;
       if (direct_draw && mode == 9u) mode = 2u;
 #endif
-      // Only explicit r0 == 1 enables cmdlist_mode; legacy overrides (SM3DL/MK7/NSMB2) leave r0 untouched.
+      // The game draws every image itself in all of them; 1 and 3 (a command list run again) are gone.
       if (mode == 2u) engine_interp_->set_camera_at_send(true), engine_interp_->set_exact(true), engine_interp_->drawn_by_game();
       // 8: as 2, the bone palettes the game copies whole into its list (no matrix call of its own) blended by the host
       // in each list run (Mario Sports Superstars)
@@ -859,10 +858,7 @@ bool GfxNatives::call(Thread& thread, uint32_t which) {
       if (mode == 12u) engine_interp_->set_camera_at_send(true), engine_interp_->set_exact(true), engine_interp_->drawn_by_game_arrays();
       engine_interp_->set_hold_step(mode == 8u || mode == 9u);
       engine_interp_->set_placed_by_step(mode == 10u);
-      // 3: a replayed command list (as 1) with one image per refresh of the display (New Super Mario Bros. 2
-      // showed 180 images a second on a 144 Hz display)
-      if (mode == 3u) engine_interp_->set_exact(true);
-      thread.ctx.r[0] = engine_interp_->tick_start(mode == 1u || mode == 3u);
+      thread.ctx.r[0] = engine_interp_->tick_start();
       done = true;
     }
     break;

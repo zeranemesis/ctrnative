@@ -371,8 +371,15 @@ RECOMP_OVERRIDE(0x002DD628) {
     else CALL(RECOMP_ORIGINAL(0x002DD628));
 }
 RECOMP_OVERRIDE(0x00466F78) {
-    CALL(RECOMP_ORIGINAL(0x00466F78));
-    if (g_oot_bones) oot_place(ctx, 69u, 0u, 0u, 0u, 0u), g_oot_bones = 0u;
+    const uint32_t back = ctx->r[14];
+    if (!g_oot_bones || back == OOT_SENTINEL) {
+        CALL(RECOMP_ORIGINAL(0x00466F78));
+        return;
+    }
+    const int done = oot_call_arm(ctx, 0x00466F78u);
+    oot_place(ctx, 69u, 0u, 0u, 0u, 0u), g_oot_bones = 0u;
+    if (!done) return;
+    RETURN_TO(back);
 }
 
 /* f_003130A4(lights, ...): three, 0x60 bytes each: two colours at +0x88, the direction at +0xC8 */

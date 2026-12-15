@@ -519,18 +519,13 @@ void Gsp::run_ring() {
       if (engine_interp_ && engine_interp_->cmdlist_mode()) drain(), at_once = at_once || lists_at_once;
       patched = engine_interp_ && engine_interp_->cmdlist_begin(physical(cva), csz);
       if (patched && !at_once) job.put_back = engine_interp_->cmdlist_take();
-      if (patched || !engine_interp_ || !engine_interp_->in_intermediate()) dirty_since_transfer_ = true;
       break;
     }
     case 0x03: { // DisplayTransfer(input, output, input dims, output dims, flags)
       const bool is_bottom_fb = (d[3] == 0x014000F0u);
       const bool is_top_fb = (d[3] == 0x019000F0u || d[3] == 0x032000F0u);
-      job.skip = is_bottom_fb && engine_interp_ && engine_interp_->pure_replay() &&
-                 engine_interp_->in_intermediate() && engine_interp_->cur_sub_idx() > 0u && !dirty_since_transfer_;
-      job.skip = job.skip || (is_top_fb && right_only(physical(d[1])));
+      job.skip = is_top_fb && right_only(physical(d[1]));
       job.right = (d[3] >> 16) == 0x0190u && right_eye(physical(d[1]));
-      if ((is_top_fb || is_bottom_fb) && engine_interp_ && engine_interp_->in_intermediate())
-        dirty_since_transfer_ = false;
       break;
     }
     case 0x02: case 0x04: break;
@@ -727,7 +722,7 @@ void Gsp::collect(Writer& w) { w.id(block_), w.id(event_); }
 void Gsp::save(Writer& w) {
   const auto at = w.begin("GSP ");
   w.put(w.id_of(block_.get())), w.put(w.id_of(event_.get())), w.put(block_handle_);
-  w.put(uint8_t(held_)), w.put(uint8_t(force_black_)), w.put(uint8_t(dirty_since_transfer_)), w.put(made_top_);
+  w.put(uint8_t(held_)), w.put(uint8_t(force_black_)), w.put(uint8_t(1)) /* a flag gone, its byte kept for the saves made before */, w.put(made_top_);
   w.put(made_bottom_.load()), w.put(made_top_any_.load()), w.put(made_top_right_.load());
   w.vec(top_left_), w.vec(top_right_), w.raw(&waiting_, sizeof waiting_), w.put(has_waiting_);
   w.end(at);
@@ -737,7 +732,7 @@ bool Gsp::load(Reader& r) {
   if (!r.section("GSP ")) return false;
   block_ = r.object_as<SharedMemory>(r.get<uint32_t>()), event_ = r.object(r.get<uint32_t>());
   r.get(block_handle_);
-  held_ = r.get<uint8_t>(), force_black_ = r.get<uint8_t>(), dirty_since_transfer_ = r.get<uint8_t>();
+  held_ = r.get<uint8_t>(), force_black_ = r.get<uint8_t>(), r.get<uint8_t>();
   r.get(made_top_);
   made_bottom_ = r.get<uint32_t>(), made_top_any_ = r.get<uint32_t>(), made_top_right_ = r.get<uint32_t>();
   r.vec(top_left_), r.vec(top_right_), r.raw(&waiting_, sizeof waiting_), r.get(has_waiting_);

@@ -127,7 +127,6 @@ private:
   static constexpr uint32_t kRegisterWords = Memory::kGpuIoSize / 4;
   uint32_t* registers_;
   bool held_ = false, force_black_ = false;
-  bool dirty_since_transfer_ = true;
   bool stereo_ = false;
   uint32_t made_top_ = 0; // the top screen's picture the last transfer made (physical)
   std::atomic<uint32_t> made_bottom_{0}, made_top_any_{0}, made_top_right_{0}; // the last pictures made, without show_pictures too
