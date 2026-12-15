@@ -66,13 +66,15 @@ public:
   void set_exact(bool on) { exact_ = on; }
   // a step whose images the game draws itself: the lists are not paired by rank any more (left on by a replayed step
   // before it, the pairing placed the matrices of the images drawn a second time, one step late)
-  void drawn_by_game() { cmdlist_mode_ = false, palettes_only_ = false, but_matrices_ = false, vectors_only_ = false; }
+  void drawn_by_game() { cmdlist_mode_ = false, palettes_only_ = false, but_matrices_ = false, vectors_only_ = false, arrays_only_ = false; }
   // the game draws each image and the lists run go through the list pass for their bone palettes only (native 51, 8)
-  void drawn_by_game_palettes() { cmdlist_mode_ = true, palettes_only_ = true, but_matrices_ = false, vectors_only_ = false, pure_replay_ = false; }
+  void drawn_by_game_palettes() { cmdlist_mode_ = true, palettes_only_ = true, but_matrices_ = false, vectors_only_ = false, arrays_only_ = false, pure_replay_ = false; }
   // the game draws each image, every matrix and palette placed by the natives, and the list pass blends only what the
   // game writes once a step that no native sees: the 1-2 vec4 uniforms (fades), the panel blocks and the vertex arrays
   // (native 51, 11: Level-5's Yo-kai Watch, its fades a colour sent once a step)
   void drawn_by_game_vectors() { drawn_by_game_palettes(), but_matrices_ = true, vectors_only_ = true; }
+  // native 51, 12: the vertex arrays alone (particles, trails), the game's values followed by their address
+  void drawn_by_game_arrays() { drawn_by_game_vectors(), arrays_only_ = true; }
   // the same, the list pass blending all but the 3x4 and 4x4 matrices (native 51, 9): the vertex arrays, vectors and
   // panel blocks the game writes once a step (Mario Party The Top 100's ropes), and the matrices the game copies into
   // its list itself (a one-bone palette, its size a 3x4's); the ones the natives write are theirs to place
@@ -209,6 +211,14 @@ public:
   // Generic PICA VSH float uniform matrix/palette interpolator (Grezzo OoT3D / MM3D, etc.).
   void vsh_uniform_begin(uint32_t reg_idx, uint32_t vec4_count, uint32_t src_va, uint32_t sp, uint32_t lr);
   void vsh_uniform_end();
+  // `count` words the game is about to send from `address`, on their way between the two steps until vsh_uniform_end():
+  // followed by that address, or by `name` when they are a copy on the stack. kind 1: RGBA8 words; 0: rows of 4 floats
+  // of texture matrices (a water's scroll); 2: any floats (places, colours, times), those that jump left at the step's.
+  void values_begin(uint32_t address, uint32_t count, uint32_t kind, uint32_t name);
+  static bool jumps(float by, float before); // a value that moved by `by`, `before` at the step before
+  // A piece of command list the game's step wrote (its effects), about to be drawn: each draw's values (its emitter's
+  // time, place, colours) on their way between the two steps until the image's end, followed by the draw's vertex buffer.
+  void effect_list(uint32_t address, uint32_t bytes);
   // Record PICA VSH float uniforms baked into command buffers during GameState::Update/Draw (before RenderFrame).
   void vsh_record_baked(uint32_t cmd_dst, uint32_t reg_idx, uint32_t vec4_count, uint32_t src_va, uint32_t sp, uint32_t lr);
 
@@ -239,6 +249,8 @@ public:
   // Interpolate 2D HUD (nw::lyt::Layout::Draw, 0x002B8038) Pane trees (mGlbMtx + mGlbAlpha) at 144 Hz.
   // layout_ptr: a nw::lyt::Layout, or with `root_pane` its root pane itself (Mario Kart 7's draw is given the pane)
   void lyt_layout_begin(uint32_t layout_ptr, bool root_pane = false);
+  // one pane about to be drawn by itself, its 3x4 matrix and its opacity there (a later nw::lyt); until lyt_layout_end()
+  void lyt_pane_begin(uint32_t pane, uint32_t mtx_addr, uint32_t alpha_addr);
   void lyt_layout_end();
 
   // Track CPU particles (sead::Ptcl, 0x002ED470 parent / 0x002EC5DC child) baked into command buffers during procCalc_.
@@ -289,6 +301,7 @@ private:
   static void interp_mtx34(const Mtx34& a, const Mtx34& b, float alpha, float out[3][4]);
   static bool is_heap_addr(uint32_t addr, uint32_t sp);
 
+  void lyt_pane(uint32_t pane, uint32_t mtx_addr, uint32_t alpha_addr);
   void patch_ram(uint32_t addr, const void* data, size_t size);
   void restore_ram();
 
@@ -366,6 +379,7 @@ private:
   bool cmdlist_mode_ = false;
   bool palettes_only_ = false; // the list pass blends the bone palettes only, the rest placed by the game's draw
   bool but_matrices_ = false;  // with palettes_only_: the list pass blends all but the matrices the natives placed
+  bool arrays_only_ = false;   // with vectors_only_: no uniform either, the vertex arrays alone (native 51, 12)
   bool vectors_only_ = false;  // with but_matrices_: no matrix nor palette blended by the list pass (native 51, 11)
   std::atomic<bool> hold_step_{false}; // set_hold_step (read by the pacer's thread)
   std::unordered_set<uint32_t> placed_at_; // but_matrices_: where in the list (physical) the natives put this image's matrices
@@ -491,6 +505,7 @@ private:
     Mtx34 prev34{}, curr34{};
     Mtx44 prev44{}, curr44{};
   };
+  void stuck_values(uint32_t phys, uint32_t size) const; // CTRN_STUCK (a test)
   struct PassCache {
     uint32_t phys_addr = 0;
     uint32_t size = 0;
@@ -570,6 +585,10 @@ private:
   // Generic VSH float uniform matrix/palette state (Grezzo OoT3D / MM3D)
   std::unordered_map<uint64_t, Mtx34> prev_vsh_mtx34_, curr_vsh_mtx34_;
   std::unordered_map<uint64_t, Mtx44> prev_vsh_mtx44_, curr_vsh_mtx44_;
+  struct Values { std::vector<uint32_t> words; std::vector<float> moved; }; // moved: by how much each went the step before
+  std::unordered_map<uint64_t, Values> prev_values_, curr_values_; // by address and count (values_begin)
+  std::unordered_map<uint64_t, Values> prev_effects_, curr_effects_; // by vertex buffer (effect_list)
+  std::unordered_set<uint32_t> effect_lists_; // those placed in this image already
   std::unordered_map<uint64_t, std::vector<Mtx34>> prev_vsh_pal_, curr_vsh_pal_;
   std::unordered_map<uint64_t, uint32_t> vsh_seq_;
   std::vector<SavedBytes> saved_vsh_;

@@ -855,6 +855,8 @@ bool GfxNatives::call(Thread& thread, uint32_t which) {
       if (mode == 9u || mode == 10u) engine_interp_->set_camera_at_send(true), engine_interp_->set_exact(true), engine_interp_->drawn_by_game_but_matrices();
       // 11: as 2, the list pass blending only the colours, panel blocks and vertex arrays (Yo-kai Watch's fades)
       if (mode == 11u) engine_interp_->set_camera_at_send(true), engine_interp_->set_exact(true), engine_interp_->drawn_by_game_vectors();
+      // 12: as 2, the list pass blending the vertex arrays alone (A Link Between Worlds' effects)
+      if (mode == 12u) engine_interp_->set_camera_at_send(true), engine_interp_->set_exact(true), engine_interp_->drawn_by_game_arrays();
       engine_interp_->set_hold_step(mode == 8u || mode == 9u);
       engine_interp_->set_placed_by_step(mode == 10u);
       // 3: a replayed command list (as 1) with one image per refresh of the display (New Super Mario Bros. 2
@@ -909,7 +911,9 @@ bool GfxNatives::call(Thread& thread, uint32_t which) {
     }
     break;
   case kEngineLytMtxBegin:
-    if (engine_interp_) engine_interp_->lyt_layout_begin(r[0], r[1] == 1u); // r1 == 1: r0 is the root pane itself
+    // r1 == 1: r0 is the root pane itself; 2: r0 one pane alone, its matrix at +r2, its opacity at +r3
+    if (engine_interp_ && r[1] == 2u) engine_interp_->lyt_pane_begin(r[0], r[0] + r[2], r[0] + r[3]);
+    else if (engine_interp_) engine_interp_->lyt_layout_begin(r[0], r[1] == 1u);
     done = true;
     break;
   case kEngineLytMtxEnd:
@@ -926,6 +930,14 @@ bool GfxNatives::call(Thread& thread, uint32_t which) {
     break;
   case kEngineVshUniformBegin:
     if (engine_interp_) engine_interp_->vsh_uniform_begin(r[0], r[1], r[2], r[13], r[3]);
+    done = true;
+    break;
+  case kEngineValuesBegin:
+    if (engine_interp_) engine_interp_->values_begin(r[0], r[1], r[2] & 0xFFu, r[2] & 0x100u ? r[3] : 0u);
+    done = true;
+    break;
+  case kEngineEffectList:
+    if (engine_interp_) engine_interp_->effect_list(r[0], r[1]);
     done = true;
     break;
   case kEngineVshUniformEnd:

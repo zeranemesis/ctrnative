@@ -37,6 +37,8 @@ std::unordered_set<uintptr_t> g_watched;           // host pages made read-only
 std::unordered_map<uintptr_t, Writer> g_writers;   // host address of a word -> who wrote it last
 std::map<Writer, uint64_t> g_counts;               // words sent to the GPU, by writer
 uint64_t g_words = 0;
+long g_lists = 0;
+std::map<std::pair<uint32_t, Writer>, uint64_t> g_uniforms; // register << 8 | vec4s, who wrote the data: times
 // CTRN_TRACE_WATCH=address:size,...: more places to watch, the lists a game prepares and copies into the ones it
 // sends (NSMB2's nngx lists); the words written there are counted by writer too
 std::unordered_set<uintptr_t> g_source_pages;
@@ -145,6 +147,9 @@ void start(const Module& module) {
 
 void submitted(Memory& memory, uint32_t address, uint32_t size) {
 #if defined(_WIN32)
+  // CTRN_TRACE_FROM=n: the first n lists left alone (each write watched costs a fault: minutes to reach a place)
+  static const long from = std::getenv("CTRN_TRACE_FROM") ? std::atol(std::getenv("CTRN_TRACE_FROM")) : 0;
+  if (++g_lists <= from) return;
   std::lock_guard<std::mutex> lock(g_mutex);
   if (!g_sources_armed) { // once the game sends lists, the places it prepares them in are mapped
     g_sources_armed = true;
@@ -177,6 +182,25 @@ void submitted(Memory& memory, uint32_t address, uint32_t size) {
     const uintptr_t page = reinterpret_cast<uintptr_t>(word) & ~uintptr_t{0xFFF};
     if (pages.empty() || pages.back() != page) pages.push_back(page);
   }
+  // the vertex shader's float uniforms (0x2C1-0x2C8), by register and length: who wrote each one's last changed word
+  uint32_t uniform = 0;
+  for (uint32_t i = 0; i + 8 <= size;) {
+    const uint32_t first = memory.read32(address + i), header = memory.read32(address + i + 4);
+    const uint32_t reg = header & 0x3FFu, extra = header >> 20 & 0x7FFu;
+    const bool with_data = reg == 0x2C0u && header >> 31 && extra >= 3u;
+    if (reg == 0x2C0u) uniform = first;
+    if ((with_data || (reg >= 0x2C1u && reg <= 0x2C8u)) && i + 8 + extra * 4 <= size) {
+      const uint32_t words = with_data ? extra : extra + 1u, vec4s = words / (uniform >> 31 ? 4u : 3u);
+      for (uint32_t k = extra; k > 0; --k) {
+        const auto found = g_writers.find(reinterpret_cast<uintptr_t>(memory.fastmem() + address + i + 4 + k * 4));
+        if (found == g_writers.end()) continue;
+        ++g_uniforms[{(uniform & 0xFFu) << 8 | (vec4s & 0xFFu), found->second}];
+        break;
+      }
+    }
+    i += 8 + extra * 4;
+    i = (i + 7u) & ~7u;
+  }
   // the next lists written there are watched
   for (uintptr_t page : pages) {
     if (!g_watched.insert(page).second) continue;
@@ -203,9 +227,19 @@ void report() {
       out << '\n';
     }
   }
+  if (const char* path = std::getenv("CTRN_TRACE_CMDS")) {
+    std::ofstream out(std::string(path) + ".uniforms.csv");
+    out << "times,register,vec4s,writer,caller,caller2,caller3,caller4,caller5\n";
+    for (const auto& [key, n] : g_uniforms) {
+      out << n << ',' << (key.first >> 8) << ',' << (key.first & 0xFFu);
+      for (uint32_t fn : key.second.fn) out << ',' << name(fn);
+      out << '\n';
+    }
+  }
   std::vector<std::pair<uint64_t, uint32_t>> top;
   for (const auto& [fn, n] : by_function) top.emplace_back(n, fn);
   std::sort(top.rbegin(), top.rend());
+  std::printf("[trace] %ld lists sent\n", g_lists);
   std::printf("[trace] %llu command words sent; by the function that wrote them:\n", static_cast<unsigned long long>(g_words));
   for (size_t i = 0; i < top.size() && i < 20; ++i)
     std::printf("[trace]   %5.1f %%  %s\n", g_words ? 100.0 * top[i].first / g_words : 0.0, name(top[i].second).c_str());
