@@ -5,7 +5,7 @@
  * Donkey Kong Country Returns 3D (EUR) - 144 Hz mode, the Super Mario 3D Land way.
  *
  * The game steps a fixed 1/30 s a frame (constants everywhere, the invincibility's blink counted in frames): a
- * faster refresh makes all of it faster. So it keeps the console's 30 steps a second (60 in some scenes: the byte
+ * faster refresh makes all of it faster. So it keeps the console's 30 steps a second (60 in its films: the byte
  * 0x0044F5C8 says 2 refreshes a frame when set) and this override draws each step K times.
  * The main loop (0x001177xx): the game's step (r6's vt+0x18), the draw 0x0029DFCC(r7, r6), 0x002A75F4, then the
  * frame's end 0x002A75A8 (a frame counter, 0x00111A94: the lists ended and sent, the refreshes waited by asking
@@ -185,6 +185,54 @@ RECOMP_OVERRIDE(0x0011D104) {
     RETURN_TO(lr);
 }
 
+/* The bones' jobs (0x003861F8, one per model) go to a thread of core 1 that turns round its queue without ever waiting
+ * (0x001156B8), and the draw turns round their results (0x0021AC40): two loops side by side on the console, one host
+ * thread here, each in the other's way for most of a step. Each job is done where it is handed over instead, before
+ * anything asks for its result, and the thread ends as it begins. */
+RECOMP_OVERRIDE(0x001156B8) {
+    RETURN_TO(ctx->r[14]);
+}
+RECOMP_OVERRIDE(0x001158C4) { /* r0 = the queue, r1 = the job (none: the thread's end asked for) */
+    const uint32_t lr = ctx->r[14], queue = ctx->r[0], job = ctx->r[1];
+    if (job) {
+        if (mem_read32(ctx, job) == 1u) { /* the only kind handed over */
+            ctx->r[0] = mem_read32(ctx, job + 0x10u), ctx->r[1] = mem_read32(ctx, job + 0xCu);
+            ctx->r[2] = mem_read32(ctx, job + 0x14u), ctx->r[3] = mem_read32(ctx, job + 0x18u);
+            if (!dkcr_call(ctx, 0x00121F48u)) return;
+            mem_write32(ctx, mem_read32(ctx, job + 4u), mem_read32(ctx, job + 8u));
+        }
+        /* among the jobs done, which the game frees (0x002A9050) */
+        const uint32_t done = queue + 0x8C1Cu, at = mem_read32(ctx, queue + 0x9824u);
+        mem_write32(ctx, done + at * 4u, job);
+        mem_write32(ctx, queue + 0x9824u, (at + 1u) % 0x300u);
+        mem_write32(ctx, queue + 0x981Cu, mem_read32(ctx, queue + 0x981Cu) + 1u);
+        ctx->r[0] = queue;
+        if (!dkcr_call(ctx, 0x002A9050u)) return;
+    }
+    RETURN_TO(lr);
+}
+
+/* The films' thread (0x002B4DF0) turns without a wait on this, its turn (r0 = the film: +0x10 its state, +0x47C the
+ * pictures ready of both tracks), in what the console's core 0 has left; nothing new in a turn, it rests a little. */
+RECOMP_OVERRIDE(0x002B6424) {
+    static uint32_t in;
+    if (in) {
+        CALL(RECOMP_ORIGINAL(0x002B6424));
+        return;
+    }
+    const uint32_t lr = ctx->r[14], film = ctx->r[0];
+    const uint32_t state = mem_read32(ctx, film + 0x10u), one = mem_read32(ctx, film + 0x47Cu), two = mem_read32(ctx, film + 0x480u);
+    in = 1u;
+    const int ok = dkcr_call(ctx, 0x002B6424u);
+    in = 0u;
+    if (!ok) return;
+    if (state == mem_read32(ctx, film + 0x10u) && one == mem_read32(ctx, film + 0x47Cu) && two == mem_read32(ctx, film + 0x480u)) {
+        ctx->r[0] = 500000u, ctx->r[1] = 0u, ctx->r[14] = lr; /* ns, as it waits elsewhere (0x002B6408) */
+        RETURN_TO(0x002A5F38u); /* the game's sleep, back to the thread's loop: no override waited in, for save states */
+    }
+    RETURN_TO(lr);
+}
+
 /* the draw (r0 = r7, r1 = r6 of the loop) */
 RECOMP_OVERRIDE(0x0029DFCC) {
     const uint32_t lr = ctx->r[14], a0 = ctx->r[0], a1 = ctx->r[1];
@@ -195,16 +243,16 @@ RECOMP_OVERRIDE(0x0029DFCC) {
     if (!g_bypass) g_bypass = getenv("DKCR_NOREDRAW") ? 2u : 1u;
     ctx->r[12] = 50u;
     SVC(0x0029DFCCu, 0xF0u);
-    /* the scenes at 60 steps a second (a level): drawn as the game does. Its core-1 worker draws each image again, and
-       on one host thread with the game's own work a step with added images took 33 ms: the game ran at half speed */
+    /* the films, the only scenes at 60 steps a second (the byte has one writer, 0x00178848, the film player's: 0x001C7630
+       as it plays, 0x001C79B4 at its end): their pictures at their own rate, one a step, as the game draws them. An added
+       image would take one more from the film, and wait for it (0x002B6408) while the game's time stands still */
     g_engine = ctx->r[12] && g_bypass != 2u && ctx->r[0] && mem_read8(ctx, DKCR_FRAME);
     if (!g_engine) {
         ctx->r[0] = a0, ctx->r[1] = a1, ctx->r[14] = lr;
         CALL(RECOMP_ORIGINAL(0x0029DFCC));
         return;
     }
-    /* its step, 2 refreshes long while the 30-a-second byte is set */
-    ctx->r[0] = mem_read8(ctx, DKCR_FRAME) ? 2u : 1u;
+    ctx->r[0] = 2u; /* its step, in refreshes */
     ctx->r[12] = 81u;
     SVC(0x0029DFCCu, 0xF0u);
     ctx->r[0] = 12u;
@@ -238,7 +286,8 @@ RECOMP_OVERRIDE(0x0029DFCC) {
         g_in = 1u;
         ctx->r[0] = a0, ctx->r[1] = a1;
         int ok = dkcr_call(ctx, 0x0029DFCCu) && dkcr_call(ctx, 0x002A75F4u);
-        if (ok) g_shown = 0u, ok = dkcr_call(ctx, 0x00111A94u) && dkcr_wait_shown(ctx);
+        if (ok) g_shown = 0u, ok = dkcr_call(ctx, 0x00111A94u);
+        if (ok) ok = dkcr_wait_shown(ctx);
         g_in = 0u;
         for (uint32_t k = 0; k < sizeof g_kept / sizeof g_kept[0]; ++k) mem_write32(ctx, DKCR_FRAME + g_kept[k], kept[k]);
         ctx->r[12] = 53u;
