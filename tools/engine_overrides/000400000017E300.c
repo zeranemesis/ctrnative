@@ -73,7 +73,7 @@ enum { MSR_REQ_WORDS = 7 };
  * 0x0012FD30; one from the stack or a scratch place named by its call and the caller's objects) where it
  * is at the image's time, and blends what the list holds besides (mode 12). As Pokemon Rumble World's. */
 enum { RIO_TOP = 0x006191F4u, RIO_TOP_LR = 0x002407B8u, RIO_CURSOR = 0x0088A40Cu, RIO_WAIT = 0x00111428u,
-       RIO_HEADER = 0x60u, RIO_GAP = 0x18000u /* the bottom screen's draw, before one was measured */, RIO_REQS = 64, RIO_IMAGES = 8, RIO_SEEN = 4096, RIO_SCRATCH = 256 };
+       RIO_HEADER = 0x60u, RIO_GAP = 0x18000u /* the bottom screen's draw, before one was measured */, RIO_REQS = 64, RIO_IMAGES = 8, RIO_SEEN = 4096, RIO_WORK = 0x400000, RIO_SCRATCH = 256 };
 static uint32_t g_rio_draw = 0u;    /* a top screen's draw is under way: the matrices sent are the host's to place */
 static uint32_t g_rio_inner = 0u;   /* the override's own call of the top screen's draw */
 static uint32_t g_rio_step = 0u;    /* the step's own top screen drawn here: its images before it drawn right after it */
@@ -254,7 +254,7 @@ RECOMP_OVERRIDE(0x0020BD4C) {
  * draw, f_001F8FF4 its children's; a block each of [0x008B9CC8] vec4 in the order of the emitter's list (from +0xE0 / +0xE4,
  * the next at +0x14C). Each block on its way by its particle's address, but the step it is born in (its age +4 back) */
 enum { RIO_PARTICLES = 2048 };
-static uint32_t g_rio_steps = 0u, g_rio_eft = 0u, g_rio_anim_n = 0u, g_rio_adding = 0u;
+static uint32_t g_rio_steps = 0u, g_rio_eft = 0u, g_rio_anim_n = 0u, g_rio_moved_n = 0u, g_rio_adding = 0u;
 static struct { uint32_t at, step, age, born; } g_rio_particle[RIO_PARTICLES];
 static int rio_born(Context *ctx, uint32_t p) {
     const uint32_t age = mem_read32(ctx, p + 4u);
@@ -552,7 +552,7 @@ RECOMP_OVERRIDE(0x006191F4) {
     ctx->r[1] = g_rio_count;
     ctx->r[12] = 52u;
     SVC(RIO_TOP, 0xF0u);
-    ++g_rio_gen, ++g_rio_steps, g_rio_anim_n = 0u;
+    ++g_rio_gen, ++g_rio_steps, g_rio_anim_n = g_rio_moved_n = 0u;
     g_rio_learn = !g_rio_known && g_rio_count > 1u;
     if (g_rio_learn) rio_snap(ctx, 0);
     for (uint32_t i = 0; i < g_rio_toggle_n; ++i) g_rio_toggle_v0[i] = mem_read32(ctx, g_rio_toggle[i]);
@@ -666,30 +666,90 @@ static void rio_anims_swap(Context *ctx) {
         mem_write8(ctx, anim + 0x58u, 1u); /* to read again */
     }
 }
+/* What a draw itself moves on: each added draw finds it as the step's own draw did, and leaves it as that one did.
+ * Objects (the golf's crowd) the game has drawn in one of the step's two passes, the top screen's or the bottom's: their
+ * draw turns a byte, drawn one time out of two (turned once more by each added draw, the crowd was missing in one image
+ * out of two, and from the step's own every other step when their number is odd). f_00335CF4: the count of the BMX's
+ * glowing strips, +0x134 (they glowed several times too fast) */
+static uint32_t g_rio_moved[RIO_ANIMS][2];
+static void rio_moved(Context *ctx, uint32_t at, uint32_t byte) {
+    uint32_t i = 0;
+    if (!g_rio_draw) return;
+    while (i < g_rio_moved_n && g_rio_moved[i][0] != at) ++i;
+    if (i == g_rio_moved_n) {
+        if (!g_rio_adding && i < RIO_ANIMS)
+            g_rio_moved[i][0] = at, g_rio_moved[i][1] = byte ? mem_read8(ctx, at) : mem_read32(ctx, at), ++g_rio_moved_n;
+    } else if (g_rio_adding) {
+        if (byte) mem_write8(ctx, at, (uint8_t)g_rio_moved[i][1]);
+        else mem_write32(ctx, at, g_rio_moved[i][1]);
+    }
+}
+static void rio_pass(Context *ctx, uint32_t flag) {
+    const uint32_t object = mem_read32(ctx, ctx->r[0] + 8u);
+    if (object) rio_moved(ctx, object + flag, 1u);
+}
+RECOMP_OVERRIDE(0x0074C6D8) { rio_pass(ctx, 0xE7u); CALL(RECOMP_ORIGINAL(0x0074C6D8)); }
+RECOMP_OVERRIDE(0x0074C7E4) { rio_pass(ctx, 0x31u); CALL(RECOMP_ORIGINAL(0x0074C7E4)); }
+RECOMP_OVERRIDE(0x0074C984) { rio_pass(ctx, 0xA5u); CALL(RECOMP_ORIGINAL(0x0074C984)); }
+RECOMP_OVERRIDE(0x0074CAB4) { rio_pass(ctx, 0x2E1u); CALL(RECOMP_ORIGINAL(0x0074CAB4)); }
+RECOMP_OVERRIDE(0x00335CF4) {
+    rio_moved(ctx, ctx->r[0] + 0x134u, 0u);
+    CALL(RECOMP_ORIGINAL(0x00335CF4));
+}
+/* f_001413DC(address), f_0013C40C(address): the physical address for the GPU, 0 past the game's own heap: the
+ * added images' commands' (g_rio_work) converted here */
+static uint32_t g_rio_work = 0u;
+static int rio_physical(Context *ctx) {
+    const uint32_t at = ctx->r[0];
+    if (!g_rio_adding || !g_rio_work || at - g_rio_work >= RIO_WORK) return 0;
+    ctx->r[0] = at < 0x30000000u ? at + 0x0C000000u : at - 0x10000000u;
+    return 1;
+}
+RECOMP_OVERRIDE(0x001413DC) {
+    if (rio_physical(ctx)) RETURN_TO(ctx->r[14]);
+    else CALL(RECOMP_ORIGINAL(0x001413DC));
+}
+RECOMP_OVERRIDE(0x0013C40C) {
+    if (rio_physical(ctx)) RETURN_TO(ctx->r[14]);
+    else CALL(RECOMP_ORIGINAL(0x0013C40C));
+}
 static void rio_added(Context *ctx) {
     const uint32_t list = g_rio_list, a0 = g_rio_step;
     if (!a0 || g_rio_inner || mem_read32(ctx, MSR_G_NNGX + 0x9Cu) != list) return;
     uint32_t header[RIO_HEADER / 4u];
     for (uint32_t w = 0; w < RIO_HEADER / 4u; ++w) header[w] = mem_read32(ctx, list + w * 4u);
-    const uint32_t cursor = mem_read32(ctx, RIO_CURSOR), base = header[1], room = header[2], own_n = header[8];
+    const uint32_t cursor = mem_read32(ctx, RIO_CURSOR), own_end = mem_read32(ctx, RIO_CURSOR + 4u),
+                   own_n = header[8], own_base = header[1];
+    uint32_t base = own_base, room = header[2];
     const uint8_t n11 = mem_read8(ctx, MSR_G_NNGX + 0x11u), n12 = mem_read8(ctx, MSR_G_NNGX + 0x12u),
                   n18 = mem_read8(ctx, MSR_G_NNGX + 0x18u);
     const uint32_t used = cursor - base > header[3] ? cursor - base : header[3];
     uint32_t at = (used + g_rio_gap + 0xFFu) & ~0xFFu; /* where the next image writes its commands */
     g_rio_first_at = at, g_rio_used = used;
     g_rio_pending = 0u;
+    /* written in memory of the host's own (native 84), a half for each step: the list's buffer has room for one to three
+       images only in the golf, the horse riding, the javelin; there still when the host has none */
+    ctx->r[0] = RIO_WORK;
+    ctx->r[12] = 84u;
+    SVC(RIO_TOP, 0xF0u);
+    const uint32_t work = g_rio_work = ctx->r[12] ? ctx->r[0] : 0u;
+    if (work) {
+        base = work + (g_rio_steps & 1u) * (RIO_WORK / 2u), room = RIO_WORK / 2u, at = 0u, g_rio_first_at = ~0u;
+        mem_write32(ctx, list + 4u, base), mem_write32(ctx, list + 8u, room);
+        mem_write32(ctx, RIO_CURSOR + 4u, base + room); /* where the list's writers stop */
+    }
     /* the room an image takes (its commands and the scene's copied): the step's whole list's at first, then the last
        image's; an image only drawn where that is left, the game's draw never running past the list's buffer */
     /* the scene's commands copied into the other list's buffer's second half while there is room (its first half left to
        the game, which binds it at this frame's end), else into this one's (Londres 2012's way) */
-    const uint32_t other = g_rio_other != list ? g_rio_other : 0u;
+    const uint32_t other = !work && g_rio_other != list ? g_rio_other : 0u;
     const uint32_t other_base = other ? mem_read32(ctx, other + 4u) : 0u, other_room = other ? mem_read32(ctx, other + 8u) : 0u;
     uint32_t other_at = other_room / 2u;
     g_rio_other = list;
     uint32_t need = used + (other ? 0x8000u : 0x30000u);
     rio_anims_swap(ctx);
     g_rio_adding = 1u;
-    for (uint32_t sub = 0; sub + 1u < g_rio_count && at + need <= room && cursor >= base; ++sub) {
+    for (uint32_t sub = 0; sub + 1u < g_rio_count && at + need <= room && cursor >= own_base; ++sub) {
         const uint32_t from = at;
         ctx->r[0] = sub;
         ctx->r[1] = g_rio_count;
@@ -748,7 +808,7 @@ static void rio_added(Context *ctx) {
     g_rio_adding = 0u;
     rio_anims_swap(ctx);
     for (uint32_t w = 0; w < RIO_HEADER / 4u; ++w) mem_write32(ctx, list + w * 4u, header[w]);
-    mem_write32(ctx, RIO_CURSOR, cursor);
+    mem_write32(ctx, RIO_CURSOR, cursor), mem_write32(ctx, RIO_CURSOR + 4u, own_end);
     if (g_rio_learn) { /* no added draw made: nothing learned this step */
         for (int k = 0; k < 3; ++k)
             for (int r = 0; r < 2; ++r) free(g_rio_snap[k][r]), g_rio_snap[k][r] = 0;

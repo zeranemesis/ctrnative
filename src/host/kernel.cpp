@@ -317,6 +317,21 @@ void Kernel::release(uint32_t physical, uint32_t size) {
       if (a >= region.base && a < region.base + region.size) region.used[(a - region.base) / 0x1000] = false;
 }
 
+uint32_t Kernel::work_area(uint32_t size) {
+  const Region& region = regions_[kBase];
+  size = (size + 0xFFF) & ~0xFFFu;
+  if (!size || size > region.size) return 0;
+  const uint32_t physical = region.base + region.size - size, address = linear_base_ + (physical - Memory::kFcram);
+  if (memory_.to_physical(address) == physical) return address;
+  const uint32_t got = allocate(kBase, size, true);
+  if (got != physical) {
+    if (got) release(got, size);
+    return 0;
+  }
+  memory_.map(address, physical, size, true);
+  return address;
+}
+
 void Kernel::load(const Image& image) {
   std::memcpy(name_, image.name, 8);
   image_ = image;

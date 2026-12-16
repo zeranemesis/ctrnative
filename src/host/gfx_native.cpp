@@ -826,6 +826,9 @@ bool GfxNatives::call(Thread& thread, uint32_t which) {
       done = true;
     }
     break;
+  case kEngineWorkArea:
+    if (engine_interp_ && engine_interp_->enabled()) thread.ctx.r[0] = kernel_.work_area(r[0]), done = true;
+    break;
   case kEngineBottomKept:
     if (engine_interp_) engine_interp_->set_bottom_kept(), done = true;
     break;

@@ -92,6 +92,7 @@ public:
     kEngineValuesBegin = 82, // r0 where, r1 how many words, r2 1: colours (RGBA8), 0: texture matrices, 2: any floats; +0x100: followed by the name r3 (a copy on the stack), not by r0; on their way until 69 (EngineInterp::values_begin)
     kEngineEffectList = 83, // r0 where, r1 bytes: the step's own piece of command list (its effects), about to be drawn (EngineInterp::effect_list)
     kEngineQuietJob = 80, // r0: 8 words, a request of the GPU's queue (id, its 7 words), run now without its interrupts (Gsp::run_quiet)
+    kEngineWorkArea = 84, // r0: bytes wanted; r0: memory of the host's own the game and its GPU see, for the added images' commands, or 0 (Kernel::work_area)
   };
 
   GfxNatives(Kernel& kernel, pn_engine* engine);
