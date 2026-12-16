@@ -83,9 +83,9 @@ RECOMP_OVERRIDE(0x00109CD8) {
         return;
     }
 
-    /* 11: drawn by the game, each matrix placed as sent, the lists' colours sent once a step (the fades) blended by the
-     * host in each list run (frozen a step at a time with 2) */
-    ctx->r[0] = 11u;
+    /* 12: drawn by the game, each matrix, colour and camera placed at the image's time where the game sends it; the host
+     * only follows the vertices rewritten at each step */
+    ctx->r[0] = 12u;
     ctx->r[12] = 51u;
     SVC(0x00109CD8u, 0xF0u);
     const uint32_t count = ctx->r[0] ? ctx->r[0] : 1u;
@@ -146,21 +146,21 @@ enum { YKW_SEEN = 8192, YKW_SEEN_KINDS = 4 };
 static uint32_t g_ykw_seen_at[YKW_SEEN], g_ykw_seen_gen[YKW_SEEN], g_ykw_seen_sum[YKW_SEEN][YKW_SEEN_KINDS];
 static uint8_t g_ykw_seen_n[YKW_SEEN];
 
-static uint32_t ykw_name(Context *ctx, uint32_t src) {
+static uint32_t ykw_name(Context *ctx, uint32_t key, uint32_t src) {
     uint32_t sum = 0u;
     for (uint32_t w = 0; w < 12u; ++w) sum = sum * 31u + mem_read32(ctx, src + w * 4u);
-    uint32_t h = (src >> 4) * 2654435761u >> 19; /* 13 bits */
+    uint32_t h = (key >> 4) * 2654435761u >> 19; /* 13 bits */
     for (uint32_t probe = 0; probe < 64u; ++probe, h = (h + 1u) & (YKW_SEEN - 1u)) {
         if (g_ykw_seen_gen[h] != g_ykw_image) { /* a free slot: the address's first content this image */
-            g_ykw_seen_gen[h] = g_ykw_image, g_ykw_seen_at[h] = src, g_ykw_seen_n[h] = 1u, g_ykw_seen_sum[h][0] = sum;
-            return 0u;
+            g_ykw_seen_gen[h] = g_ykw_image, g_ykw_seen_at[h] = key, g_ykw_seen_n[h] = 1u, g_ykw_seen_sum[h][0] = sum;
+            return key;
         }
-        if (g_ykw_seen_at[h] != src) continue;
+        if (g_ykw_seen_at[h] != key) continue;
         for (uint32_t k = 0; k < g_ykw_seen_n[h]; ++k)
-            if (g_ykw_seen_sum[h][k] == sum) return k ? src | k << 30 : 0u;
+            if (g_ykw_seen_sum[h][k] == sum) return key ^ k << 30;
         if (g_ykw_seen_n[h] == YKW_SEEN_KINDS) return 0xFFFFFFFFu; /* too many: not followed */
         g_ykw_seen_sum[h][g_ykw_seen_n[h]] = sum;
-        return src | (uint32_t)g_ykw_seen_n[h]++ << 30;
+        return key ^ (uint32_t)g_ykw_seen_n[h]++ << 30;
     }
     return 0xFFFFFFFFu;
 }
@@ -183,38 +183,144 @@ static uint32_t ykw_stack_name(uint32_t lr, uint32_t m, uint32_t first) {
     return 0xFFFFFFFFu; /* too many calls: not followed */
 }
 
+/* at `to`, the 3x4 at `from` at the image's time, followed by `name` */
+static void ykw_place34(Context *ctx, uint32_t to, uint32_t from, uint32_t name) {
+    ctx->r[0] = to, ctx->r[1] = from, ctx->r[3] = name;
+    ctx->r[12] = 78u;
+    SVC(0x0016E8FCu, 0xF0u);
+    if (ctx->r[12]) {
+        for (uint32_t row = 0; row < 3u; ++row) { /* (w, z, y, x) back to (x, y, z, w) */
+            const uint32_t a = to + row * 16u;
+            const uint32_t w = mem_read32(ctx, a), z = mem_read32(ctx, a + 4u);
+            mem_write32(ctx, a, mem_read32(ctx, a + 12u));
+            mem_write32(ctx, a + 4u, mem_read32(ctx, a + 8u));
+            mem_write32(ctx, a + 8u, z);
+            mem_write32(ctx, a + 12u, w);
+        }
+    } else {
+        for (uint32_t w = 0; w < 12u; ++w) mem_write32(ctx, to + w * 4u, mem_read32(ctx, from + w * 4u));
+    }
+}
+
 RECOMP_OVERRIDE(0x0016E8FC) {
     const uint32_t count = ctx->r[2];
-    if (g_ykw_draw && count >= 3u && count % 3u == 0u && count <= 3u * 64u) {
+    /* slot 3's, from the scene's uniforms, are the objects': placed when the game set them (0x00130684); one from the
+     * copy below: entered again, the host having taken over before the original began */
+    if (g_ykw_draw && ctx->r[14] != 0x0015FCD4u && ctx->r[3] != ((ctx->r[13] - 0x800u - count * 16u) & ~15u) && count >= 3u && count % 3u == 0u && count <= 3u * 64u) {
         const uint32_t prog = ctx->r[0], slot = ctx->r[1], src = ctx->r[3], lr = ctx->r[14], sp = ctx->r[13];
         const uint32_t copy = (sp - 0x800u - count * 16u) & ~15u;
         for (uint32_t m = 0; m < count / 3u; ++m) {
             const uint32_t to = copy + m * 48u, from = src + m * 48u;
             const uint32_t name = from >= 0x0FF00000u && from < 0x10000000u ? ykw_stack_name(lr, m, !m)
-                                                                           : ykw_name(ctx, from);
+                                                                           : ykw_name(ctx, from, from);
             if (name == 0xFFFFFFFFu) {
                 for (uint32_t w = 0; w < 12u; ++w) mem_write32(ctx, to + w * 4u, mem_read32(ctx, from + w * 4u));
                 continue;
             }
-            ctx->r[0] = to, ctx->r[1] = from, ctx->r[3] = name, ctx->r[13] = sp, ctx->r[14] = lr;
-            ctx->r[12] = 78u;
-            SVC(0x0016E8FCu, 0xF0u);
-            if (ctx->r[12]) {
-                for (uint32_t row = 0; row < 3u; ++row) { /* (w, z, y, x) back to (x, y, z, w) */
-                    const uint32_t a = to + row * 16u;
-                    const uint32_t w = mem_read32(ctx, a), z = mem_read32(ctx, a + 4u);
-                    mem_write32(ctx, a, mem_read32(ctx, a + 12u));
-                    mem_write32(ctx, a + 4u, mem_read32(ctx, a + 8u));
-                    mem_write32(ctx, a + 8u, z);
-                    mem_write32(ctx, a + 12u, w);
-                }
-            } else {
-                for (uint32_t w = 0; w < 12u; ++w) mem_write32(ctx, to + w * 4u, mem_read32(ctx, from + w * 4u));
-            }
+            ctx->r[13] = sp, ctx->r[14] = lr;
+            ykw_place34(ctx, to, from, name);
         }
         ctx->r[0] = prog, ctx->r[1] = slot, ctx->r[2] = count, ctx->r[3] = copy, ctx->r[13] = sp, ctx->r[14] = lr;
     }
     CALL(RECOMP_ORIGINAL(0x0016E8FC));
+}
+
+/* at `to`, the `words` values at `from` at the image's time, followed by `name` (native 82; `kind` 1 a colour, 2 floats),
+ * kept there once the host has let go of them (69) */
+static void ykw_place(Context *ctx, uint32_t to, uint32_t from, uint32_t words, uint32_t kind, uint32_t name) {
+    uint32_t v[16];
+    for (uint32_t w = 0; w < words; ++w) mem_write32(ctx, to + w * 4u, mem_read32(ctx, from + w * 4u));
+    ctx->r[0] = to, ctx->r[1] = words, ctx->r[2] = 0x100u | kind, ctx->r[3] = name;
+    ctx->r[12] = 82u;
+    SVC(0x0012FF5Cu, 0xF0u);
+    for (uint32_t w = 0; w < words; ++w) v[w] = mem_read32(ctx, to + w * 4u);
+    ctx->r[12] = 69u;
+    SVC(0x0012FF5Cu, 0xF0u);
+    for (uint32_t w = 0; w < words; ++w) mem_write32(ctx, to + w * 4u, v[w]);
+}
+
+/* The drawing colour set (r0 = the graphics, r1 = a vec4: the fades, the objects that appear): each object's has its own
+ * place, read by the game at each image, and is followed by it (the full-screen fade's, on the stack, by its caller). */
+RECOMP_OVERRIDE(0x0012FF5C) {
+    const uint32_t from = ctx->r[1], at = (ctx->r[13] - 0x40u) & ~15u;
+    if (g_ykw_draw && from != at) { /* at: entered again, the host having taken over before the original began */
+        const uint32_t gfx = ctx->r[0], lr = ctx->r[14], sp = ctx->r[13];
+        ykw_place(ctx, at, from, 4u, 2u, from >= 0x0FF00000u && from < 0x10000000u ? lr : from);
+        ctx->r[0] = gfx, ctx->r[1] = at, ctx->r[13] = sp, ctx->r[14] = lr;
+    }
+    CALL(RECOMP_ORIGINAL(0x0012FF5C));
+}
+
+/* at `to`, the three axes and the place at `from` at the image's time, followed by `name`: turned into a matrix's
+ * columns for the host, and back (below `to`, 0x40 bytes of its own) */
+static void ykw_place_axes(Context *ctx, uint32_t to, uint32_t from, uint32_t name) {
+    const uint32_t at = to - 0x40u;
+    for (uint32_t w = 0; w < 12u; ++w) mem_write32(ctx, to + w % 3u * 16u + w / 3u * 4u, mem_read32(ctx, from + w * 4u));
+    ykw_place34(ctx, at, to, name);
+    for (uint32_t w = 0; w < 12u; ++w) mem_write32(ctx, to + w * 4u, mem_read32(ctx, at + w % 3u * 16u + w / 3u * 4u));
+}
+
+/* the same, for the one graphics there is: the game jumps to it from inside, past its override */
+RECOMP_OVERRIDE(0x0012AD7C) {
+    ctx->r[0] = 0x006976D0u;
+    CALL(override_0x0012FF5C);
+}
+
+/* Where an object stands, set for what is drawn next (r0 = the graphics, r1 = its three axes, then its place): followed
+ * by where the object keeps it; one made on the stack (the 2D elements'), by the call that sets it and the object it
+ * works on (r4 to r6). */
+RECOMP_OVERRIDE(0x00130684) {
+    const uint32_t from = ctx->r[1], at = (ctx->r[13] - 0x800u) & ~15u;
+    if (g_ykw_draw && from != at) { /* as above */
+        const uint32_t gfx = ctx->r[0], lr = ctx->r[14], sp = ctx->r[13];
+        const uint32_t key = from < 0x0FF00000u || from >= 0x10000000u ? from
+                           : (lr * 0x9E3779B1u) ^ (ctx->r[4] * 0x85EBCA77u) ^ (ctx->r[5] * 0xC2B2AE3Du) ^ ctx->r[6];
+        const uint32_t name = ykw_name(ctx, key, from);
+        if (name != 0xFFFFFFFFu) {
+            ykw_place_axes(ctx, at, from, name);
+            ctx->r[0] = gfx, ctx->r[1] = at, ctx->r[13] = sp, ctx->r[14] = lr;
+        }
+    }
+    CALL(RECOMP_ORIGINAL(0x00130684));
+}
+
+/* the same, for the one graphics there is: the game jumps to it from inside, past its override */
+RECOMP_OVERRIDE(0x0012B1D0) {
+    ctx->r[0] = 0x006976D0u;
+    CALL(override_0x00130684);
+}
+
+/* A camera taken for what is drawn next (r0 = the graphics, r1 = which, r2 = its projection, r3 = where it stands, as an
+ * object): it stands where it is at the image's time, its zoom too, as do then all that the game makes of it: the block
+ * the shaders read, the lights' directions. */
+RECOMP_OVERRIDE(0x0012FFEC) {
+    const uint32_t cam = ctx->r[3];
+    if (g_ykw_draw && (cam < 0x0FF00000u || cam >= 0x10000000u)) {
+        const uint32_t gfx = ctx->r[0], which = ctx->r[1], proj = ctx->r[2], lr = ctx->r[14], sp = ctx->r[13];
+        const uint32_t at = (sp - 0x800u) & ~15u, zoom = at + 0x40u;
+        ykw_place_axes(ctx, at, cam, cam);
+        ykw_place(ctx, zoom, proj, 16u, 2u, proj);
+        ctx->r[0] = gfx, ctx->r[1] = which, ctx->r[2] = zoom, ctx->r[3] = at, ctx->r[13] = sp, ctx->r[14] = lr;
+    }
+    CALL(RECOMP_ORIGINAL(0x0012FFEC));
+}
+
+/* the game's own cameras (r1 = the camera, r2 = which of its three pairs): 0x0012011C then jumps to the function above
+ * from inside, past its override; done here, so that it goes through it */
+static int ykw_camera(Context *ctx) {
+    const uint32_t cam = ctx->r[1], which = ctx->r[2];
+    if (!g_ykw_draw || !cam || mem_read8(ctx, cam + 0x2ACu) >= 2u) return 0;
+    const uint32_t at = which == 2u ? 0xE4u : which == 3u ? 0x1C4u : 4u;
+    ctx->r[0] = 0x006976D0u, ctx->r[1] = which, ctx->r[2] = cam + at, ctx->r[3] = cam + at + 0x40u;
+    return 1;
+}
+
+RECOMP_OVERRIDE(0x0011DB04) {
+    CALL((ykw_camera(ctx) ? override_0x0012FFEC : RECOMP_ORIGINAL(0x0011DB04)));
+}
+
+RECOMP_OVERRIDE(0x0011DB20) {
+    CALL((ykw_camera(ctx) ? override_0x0012FFEC : RECOMP_ORIGINAL(0x0011DB20)));
 }
 
 /* A program's scene uniforms (r0 = the program, r2 = the scene's versions; the view's at +0xD8): while the override
