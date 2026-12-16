@@ -652,6 +652,7 @@ void EngineInterp::subframe_begin(uint32_t sub, uint32_t count) {
   saved_cmdlist_blob_.clear();
   vsh_seq_.clear();
   effect_lists_.clear();
+  placed_arrays_.clear();
   cl_seq_.clear();
   saved_vsh_.clear();
   saved_ram_.clear();
@@ -1618,6 +1619,10 @@ bool EngineInterp::jumps(float by, float before) {
 void EngineInterp::values_begin(uint32_t address, uint32_t count, uint32_t kind, uint32_t name) {
   const bool colours = kind == 1u;
   if (!active()) return;
+  if (kind == 3u) {
+    if (const uint32_t at = memory_.to_physical(address)) placed_arrays_.push_back({at, at + count * 4u});
+    return;
+  }
   SavedBytes saved{}; // always one, for the vsh_uniform_end() that follows: nothing to put back when nothing moved
   saved.addr = address;
   if (count && count <= 64u && address >= 0x00100000u && address < 0x38000000u) {
@@ -2182,6 +2187,8 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
       }
       if (!nfloats || size > stride) continue;
       const uint32_t phys = base + (vr[0x03 + l * 3u] & 0x0FFFFFFFu);
+      // placed by the game's override already (native 82, kind 3): blended again, its pictures moved by the square of the time
+      if (std::any_of(placed_arrays_.begin(), placed_arrays_.end(), [&](const auto& a) { return phys < a.second && phys + stride * (indexed ? 1u : vr[0x2A] + 1u) > a.first; })) continue;
       const uint64_t key = draw_key ^ (uint64_t{l + 1u} * 0xD6E8FEB86659FD93ull);
       const VtxSnap* prev = prev_cl_vtx_.find(key);
       if (!prev || prev->sig != sig) {

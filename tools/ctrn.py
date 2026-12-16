@@ -1,4 +1,4 @@
-﻿"""Runs a 3DS game natively: python tools/ctrn.py <decrypted rom.3ds> [options]
+ï»¿"""Runs a 3DS game natively: python tools/ctrn.py <decrypted rom.3ds> [options]
 The first run translates the game's code with 3dsrecomp and compiles it (a few minutes);
 the module is kept in a cache, by title ID and code, for the next runs.
 Options:
@@ -9,7 +9,7 @@ Options:
   --build-only       translate and compile, do not run
 The game's saves go to CTRN_USER_DIR (default: <cache>/user)."""
 
-import argparse, hashlib, os, re, shutil, struct, subprocess, sys, time
+import argparse, hashlib, os, re, shutil, struct, subprocess, sys, time, zlib
 from pathlib import Path
 
 import cheats  # cheats that patch the code (tools/cheats.py)
@@ -1021,6 +1021,31 @@ GAME_ENV = {
 }
 
 
+def packed_modules(rom, modules_dir):
+    """Super Smash Bros.: its 160 modules (a character, a stage, an item each) are packed in cro.sarc, each compressed.
+    All of them unpacked before the first translation, not one stop and one rebuild at each new one the game loads.
+    Returns whether one was missing."""
+    at, _ = romfs.level3(rom)
+    path, offset, size = romfs.read_tree(str(rom), at).files["cro.sarc"]
+    with open(path, "rb") as f:
+        f.seek(offset)
+        sarc = f.read(size)
+    modules_dir.mkdir(parents=True, exist_ok=True)
+    added = False
+    for found in re.finditer(rb"\x78[\x01\x5e\x9c\xda]", sarc):
+        try:
+            if zlib.decompressobj().decompress(sarc[found.start():], 0x84)[0x80:] != b"CRO0":
+                continue
+            cro = zlib.decompressobj().decompress(sarc[found.start():])
+        except zlib.error:
+            continue
+        name = cro[struct.unpack_from("<I", cro, 0x84)[0]:].split(b"\0", 1)[0].decode("ascii")
+        if not (modules_dir / f"{name}.cro").is_file():
+            (modules_dir / f"{name}.cro").write_bytes(cro)
+            added = True
+    return added
+
+
 # Verified native engine-level decoupled high-FPS overrides (30/60 Hz logic + live Original/60/120/144 FPS rendering).
 # Stored under tools/engine_overrides/<TITLE_ID>.c and installed automatically into <game>/natives/.
 ENGINE_PROFILES = {
@@ -1053,7 +1078,7 @@ ENGINE_PROFILES = {
     0x00040000000DCE00: ("mgwt_144hz.c",      30),  # Mario Golf: World Tour (EUR)
     0x00040000001C4D00: ("mpt100_144hz.c",    30),  # Mario Party: The Top 100 (EUR)
     0x0004000000188D00: ("mss_144hz.c",       30),  # Mario Sports Superstars (EUR)
-    0x00040000000BA900: ("pmdgti_144hz.c",    30),  # Pokémon Mystery Dungeon: Gates to Infinity (EUR)
+    0x00040000000BA900: ("pmdgti_144hz.c",    30),  # PokÃ©mon Mystery Dungeon: Gates to Infinity (EUR)
     0x0004000000054900: ("msl2012_144hz.c",   30),  # Mario & Sonic at the London 2012 Olympic Games (EUR)
     0x000400000017E300: ("msr2016_144hz.c",   30),  # Mario & Sonic at the Rio 2016 Olympic Games (EUR)
     0x000400000017EB00: ("hwl_144hz.c",       30),  # Hyrule Warriors Legends (EUR)
@@ -1066,6 +1091,7 @@ ENGINE_PROFILES = {
     0x000400000019AC00: ("ykw2_144hz.c",      30),  # Yo-kai Watch 2 Fleshy Souls (EUR), same code
     0x0004000000113100: ("fantasy_life_144hz.c", 30),  # Fantasy Life (EUR)
     0x00040000001D1A00: ("lm_144hz.c",        30),  # Luigi's Mansion (EUR)
+    0x00040000000EE000: ("ssb_144hz.c",       60),  # Super Smash Bros. for Nintendo 3DS (EUR)
 }
 
 
@@ -1160,7 +1186,7 @@ def main():
     # mods, as Luma3DS has them: <mods>/luma/titles/<id>/ (or <mods>/<id>/), its romfs folder and its code.ips
     # (or exefs/code.ips, as Citra has it); or several, each a folder of <mods>/<id>/ (tools/mods.py installs them
     # from GameBanana), applied in their names' order, a later one's files over an earlier one's, those holding a
-    # « desactive » file left out. <mods> is CTRN_MODS_DIR or %LOCALAPPDATA%/ctrnative/mods; CTRN_NO_MODS=1 plays
+    # Â« desactive Â» file left out. <mods> is CTRN_MODS_DIR or %LOCALAPPDATA%/ctrnative/mods; CTRN_NO_MODS=1 plays
     # the game as it is
     is_mod = lambda d: (d / "romfs").is_dir() or code_ips(d) is not None
     mod_dirs, mod_digest = [], ""
@@ -1424,7 +1450,8 @@ def main():
         natives_changed = True
     if found:
         print(f"[ctrn] graphics natives: {', '.join(f'{a:08X} ({n})' for a, n, _ in found)}", flush=True)
-    if new or natives_changed or not module.is_file():
+    modules_added = title_id == 0x00040000000EE000 and packed_modules(rom, modules_dir)  # Super Smash Bros. (EUR)
+    if new or natives_changed or modules_added or not module.is_file():
         build()
     # the GPU programs, translated ahead (picanative loads them at start); again when picanative changes
     shaders, translator = game / "shaders", args.host.parent / ("pn_shaders.exe" if os.name == "nt" else "pn_shaders")

@@ -205,7 +205,8 @@ public:
   void vsh_uniform_end();
   // `count` words the game is about to send from `address`, on their way between the two steps until vsh_uniform_end():
   // followed by that address, or by `name` when they are a copy on the stack. kind 1: RGBA8 words; 0: rows of 4 floats
-  // of texture matrices (a water's scroll); 2: any floats (places, colours, times), those that jump left at the step's.
+  // of texture matrices (a water's scroll); 2: any floats (places, colours, times), those that jump left at the step's;
+  // 3: a vertex array placed by the caller already, which the list pass leaves as it is for this image.
   void values_begin(uint32_t address, uint32_t count, uint32_t kind, uint32_t name);
   static bool jumps(float by, float before); // a value that moved by `by`, `before` at the step before
   // A piece of command list the game's step wrote (its effects), about to be drawn: each draw's values (its emitter's
@@ -581,6 +582,7 @@ private:
   std::unordered_map<uint64_t, Values> prev_values_, curr_values_; // by address and count (values_begin)
   std::unordered_map<uint64_t, Values> prev_effects_, curr_effects_; // by vertex buffer (effect_list)
   std::unordered_set<uint32_t> effect_lists_; // those placed in this image already
+  std::vector<std::pair<uint32_t, uint32_t>> placed_arrays_; // physical, from and to: values_begin's kind 3, this image's
   std::unordered_map<uint64_t, std::vector<Mtx34>> prev_vsh_pal_, curr_vsh_pal_;
   std::unordered_map<uint64_t, uint32_t> vsh_seq_;
   std::vector<SavedBytes> saved_vsh_;

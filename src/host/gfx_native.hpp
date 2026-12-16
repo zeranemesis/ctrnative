@@ -89,7 +89,7 @@ public:
     kEngineRows3DataKeyed = 78, // the same for kGfxRows3Data (no header)
     kEngineAhead = 79, // r0 0: does the game draw an image while the one before's list runs (CTRN_ENGINE_AHEAD)? 1: it goes to wait for that list
     kEngineStepRefreshes = 81, // r0: how many refreshes the game's step lasts (1 to 3), told by the game (EngineInterp::set_step_refreshes)
-    kEngineValuesBegin = 82, // r0 where, r1 how many words, r2 1: colours (RGBA8), 0: texture matrices, 2: any floats; +0x100: followed by the name r3 (a copy on the stack), not by r0; on their way until 69 (EngineInterp::values_begin)
+    kEngineValuesBegin = 82, // r0 where, r1 how many words, r2 1: colours (RGBA8), 0: texture matrices, 2: any floats, 3: a vertex array placed already (the list pass leaves it); +0x100: followed by the name r3 (a copy on the stack), not by r0; on their way until 69 (EngineInterp::values_begin)
     kEngineEffectList = 83, // r0 where, r1 bytes: the step's own piece of command list (its effects), about to be drawn (EngineInterp::effect_list)
     kEngineQuietJob = 80, // r0: 8 words, a request of the GPU's queue (id, its 7 words), run now without its interrupts (Gsp::run_quiet)
     kEngineWorkArea = 84, // r0: bytes wanted; r0: memory of the host's own the game and its GPU see, for the added images' commands, or 0 (Kernel::work_area)

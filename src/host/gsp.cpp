@@ -430,7 +430,9 @@ void Gsp::execute(const Job& job) {
       const uint32_t p = physical(start);
       Timed t{kind_seconds[3]};
       pn_memory_fill(engine_, p, p + (end - start), value, fill_width(d[6] >> (bank * 16)));
-      post(bank ? kPsc1 : kPsc0);
+      // two buffers filled by one request (colour and depth) end with one interrupt, PSC0: nngx counts one a request, and
+      // two made it take its list for finished, the requests added last never sent (Super Smash Bros.' top screen)
+      if (bank == 0 || !(d[0] && d[2] > d[0])) post(bank ? kPsc1 : kPsc0);
     }
     break;
   case 0x03: // DisplayTransfer(input, output, input dims, output dims, flags)
