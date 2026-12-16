@@ -107,6 +107,18 @@ void Cro::relocate(uint32_t target, uint8_t kind, uint32_t addend, uint32_t symb
   case 0: return;
   case 2: case 10: value = symbol + addend; break;
   case 3: value = symbol + addend - target_final; break;
+  case 28: { // a call written in place (Mario Sports Superstars' uniform_tennis), the code translated reads it back
+    const uint32_t old = memory_.read32(target);
+    const int32_t distance = static_cast<int32_t>(symbol + addend - target_final);
+    if ((symbol & 3) || distance < -0x2000000 || distance >= 0x2000000) {
+      std::printf("[host] ldr:ro: the call at %08x cannot reach %08x (Thumb code or too far), left as it was\n", target_final, symbol);
+      return;
+    }
+    // its own condition, always where the file has no instruction there
+    const uint32_t opcode = (old & 0x0F000000) == 0x0B000000 ? old & 0xFF000000 : 0xEB000000;
+    value = opcode | (static_cast<uint32_t>(distance) >> 2 & 0x00FFFFFF);
+    break;
+  }
   default: { // branches (4, 5, 6) and 42: no title seen using them; a wrong address would be worse than saying so
     static bool said = false;
     if (!said) std::printf("[host] ldr:ro: relocation type %u is not native yet\n", kind), said = true;
@@ -250,6 +262,9 @@ uint32_t Cro::fix(uint32_t base, uint32_t size, uint32_t level) {
   const uint32_t fixed = std::min((used + 0xFFF) & ~0xFFFu, size);
   for (uint32_t f = barrier; f <= kStaticRelocationTable; f += 8) set_field(base, f, base + fixed);
   set_field(base, kFixedSize, fixed);
+  // the mark of a module some tables of which are gone: the game reads it to unload one (Mario Sports Superstars'
+  // uniform_tennis: with "CRO0" it copied its data back into memory it had freed, leaving the tennis)
+  memory_.write_any(base + kMagic, "FIXD", 4);
   return fixed;
 }
 

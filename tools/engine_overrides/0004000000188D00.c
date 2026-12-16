@@ -300,13 +300,15 @@ static void mss_with_bones(Context *ctx, uint32_t entry, uint32_t batch, uint32_
     RETURN_TO(lr);
 }
 /* a mesh drawn batch after batch (r0 the mesh: +0x10 its batches, +0x14 how many; r2 the skeleton) */
-RECOMP_OVERRIDE_IN(uniform_core, 0x003BCCE8) {
-    if (g_mss_draw && ctx->r[14] != MSS_SENTINEL) {
-        mss_with_bones(ctx, 0x0079CCE8u, mem_read32(ctx, ctx->r[0] + 0x10u), mem_read32(ctx, ctx->r[0] + 0x14u), ctx->r[2]);
-        return;
+#define MSS_MESH(OVERRIDE, ORIGINAL, entry) \
+    OVERRIDE { \
+        if (g_mss_draw && ctx->r[14] != MSS_SENTINEL) { \
+            mss_with_bones(ctx, entry, mem_read32(ctx, ctx->r[0] + 0x10u), mem_read32(ctx, ctx->r[0] + 0x14u), ctx->r[2]); \
+            return; \
+        } \
+        CALL(ORIGINAL); \
     }
-    CALL(RECOMP_ORIGINAL_IN(uniform_core, 0x003BCCE8));
-}
+MSS_MESH(RECOMP_OVERRIDE_IN(uniform_core, 0x003BCCE8), RECOMP_ORIGINAL_IN(uniform_core, 0x003BCCE8), 0x0079CCE8u)
 /* one batch's palette (r2 the batch, r3 the skeleton) */
 RECOMP_OVERRIDE_IN(uniform_core, 0x003BD348) {
     if (g_mss_draw && ctx->r[14] != MSS_SENTINEL) {
@@ -428,23 +430,187 @@ RECOMP_OVERRIDE(0x001CDD84) {
 
 /* the graphics natives (tools/ctrn.py's GFX_NATIVES, found in the static module): the matrices the scene's draw writes
  * into the list, given to the host while it is under way (they run as the game's own code otherwise) */
-RECOMP_OVERRIDE(0x0010DDF4) {
+static int mss_send_3x4(Context *ctx) {
     const uint32_t from = ctx->r[1], bone = (from - g_mss_bones) / 0x30u;
-    if (g_mss_draw && !(g_mss_bones && bone < MSS_BONES && g_mss_bone[bone])) { /* not a bone placed already */
-        const uint32_t key = from + 0x20000u >= ctx->r[13] && from <= ctx->r[13] + 0x20000u ? mss_stack_name(ctx->r[14]) : 0u;
-        ctx->r[3] = key;
-        ctx->r[12] = key ? 77u : 21u;
-        SVC(0x0010DDF4u, 0xF0u);
-        if (ctx->r[12] != 0) RETURN_TO(ctx->r[14]);
+    if (!g_mss_draw || (g_mss_bones && bone < MSS_BONES && g_mss_bone[bone])) return 0; /* a bone placed already */
+    const uint32_t key = from + 0x20000u >= ctx->r[13] && from <= ctx->r[13] + 0x20000u ? mss_stack_name(ctx->r[14]) : 0u;
+    ctx->r[3] = key;
+    ctx->r[12] = key ? 77u : 21u;
+    return 1;
+}
+#define MSS_SEND(OVERRIDE, ORIGINAL, address, READY) \
+    OVERRIDE { \
+        if (READY) { \
+            SVC(address, 0xF0u); \
+            if (ctx->r[12] != 0) RETURN_TO(ctx->r[14]); \
+        } \
+        CALL(ORIGINAL); \
     }
-    CALL(RECOMP_ORIGINAL(0x0010DDF4));
+#define MSS_SEND_AS(number) (g_mss_draw && (ctx->r[12] = number, 1))
+MSS_SEND(RECOMP_OVERRIDE(0x0010DDF4), RECOMP_ORIGINAL(0x0010DDF4), 0x0010DDF4u, mss_send_3x4(ctx))
+MSS_SEND(RECOMP_OVERRIDE(0x0010DE30), RECOMP_ORIGINAL(0x0010DE30), 0x0010DE30u, MSS_SEND_AS(22u))
+
+/* The tennis and the golf (uniform_tennis.cro, uniform_golf.cro, loaded in uniform_core's place): Camelot's own engine, the
+ * one of Mario Tennis Open and Mario Golf: World Tour, whose overrides these are with this build's addresses. Their loop,
+ * once a step: the step, then the draw (called there only), a vector emptied, the ring's scenes closed, the recording ended,
+ * the frame's end (two refreshes of the display since the last one waited for, the list started, the pictures swapped).
+ * Here the step runs once and all the rest once per image shown, but for the step's last image, whose end is the game's. */
+typedef struct {
+    uint32_t draw, draw_lr, before, after, after_r0, emptied, close, record_end, end, start_lr; /* code */
+    uint32_t ring, refreshes; /* data: the ring's object, the display's refreshes counted and those at the last frame end */
+} MssSport;
+static const MssSport g_mss_tennis = {0x00582694u, 0x005A3B74u, 0x00591710u, 0x005F43B4u, 0x080111D8u, 0x006A8CB8u, 0x00693E58u,
+                                      0x006258C8u, 0x00588558u, 0x0058868Cu, 0x08015EB0u, 0x08015888u};
+static const MssSport g_mss_golf = {0x0057D3B4u, 0x005892F4u, 0x00580BB0u, 0x0060BED8u, 0x080111E0u, 0x0065A01Cu, 0x006CEA04u,
+                                    0x0063B8C0u, 0x0057FB24u, 0x0057FC58u, 0x080162A8u, 0x08015C80u};
+static uint32_t g_mss_sport_on = 0u;   /* the engine mode on at this step's draw */
+static uint32_t g_mss_sport_pass = 0u; /* the draw is called by this override */
+
+static int mss_call(Context *ctx, uint32_t entry, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
+    ctx->r[0] = a0, ctx->r[1] = a1, ctx->r[2] = a2, ctx->r[3] = a3;
+    return mss_call_arm(ctx, entry);
 }
 
-RECOMP_OVERRIDE(0x0010DE30) {
-    if (g_mss_draw) {
-        ctx->r[12] = 22u;
-        SVC(0x0010DE30u, 0xF0u);
-        if (ctx->r[12] != 0) RETURN_TO(ctx->r[14]);
-    }
-    CALL(RECOMP_ORIGINAL(0x0010DE30));
+/* what the loop does after the draw, up to the frame's end included */
+static int mss_sport_close(Context *ctx, const MssSport *s) {
+    if (!mss_call(ctx, s->after, s->after_r0, 0u, 0u, 0u) || !mss_call(ctx, s->emptied, 0u, 0u, 0u, 0u)) return 0;
+    const uint32_t ring = mem_read32(ctx, s->ring + 0x20u);
+    const uint32_t count = (mem_read32(ctx, ring + 0x334u) - mem_read32(ctx, ring + 0x330u)) >> 2;
+    mem_write32(ctx, ctx->r[13], 0u); /* the stack argument */
+    if (!mss_call(ctx, s->close, mem_read32(ctx, s->ring + 0x18u), mem_read32(ctx, mem_read32(ctx, s->ring + 0xCu) + 0x18u),
+                  count > 1u ? 1u : 0u, 0u) ||
+        !mss_call(ctx, s->record_end, mem_read32(ctx, s->ring + 0x20u), 0u, 0u, 0u)) return 0;
+    /* without its wait, its swap of the pictures put back (one swap a step) */
+    const uint32_t last = mem_read32(ctx, s->refreshes + 4u);
+    const uint32_t swap0 = mem_read32(ctx, MSS_G_NNGX + 0x14Cu), swap1 = mem_read32(ctx, MSS_G_NNGX + 0x150u);
+    mem_write32(ctx, s->refreshes + 4u, mem_read32(ctx, s->refreshes) - 2u);
+    const int ok = mss_call(ctx, s->end, 0u, 0u, 0u, 0u);
+    mem_write32(ctx, s->refreshes + 4u, last);
+    mem_write32(ctx, MSS_G_NNGX + 0x14Cu, swap0);
+    mem_write32(ctx, MSS_G_NNGX + 0x150u, swap1);
+    return ok;
 }
+
+static void mss_sport_draw(Context *ctx, const MssSport *s) {
+    const uint32_t a0 = ctx->r[0], a1 = ctx->r[1], a2 = ctx->r[2], a3 = ctx->r[3], lr = ctx->r[14];
+    ctx->r[12] = 50u; /* engine mode on? (marks it used by the game) */
+    SVC(s->draw, 0xF0u);
+    g_mss_sport_on = ctx->r[12] ? ctx->r[0] : 0u;
+    uint32_t sub_count = 1u;
+    if (g_mss_sport_on) {
+        /* the frame end's own wait, before the step's first image: shown earlier, it was the step's too soon */
+        while ((int32_t)(mem_read32(ctx, s->refreshes) - mem_read32(ctx, s->refreshes + 4u)) < 2)
+            if (!mss_call(ctx, 0x002BCE5Cu, 0x401u, 0u, 0u, 0u)) return; /* nngxWaitVSync */
+        ctx->r[0] = 12u; /* every value placed where the game reads it */
+        ctx->r[12] = 51u;
+        SVC(s->draw, 0xF0u);
+        sub_count = ctx->r[0] ? ctx->r[0] : 1u;
+    }
+    for (uint32_t sub = 0; sub < sub_count; ++sub) {
+        const uint32_t last = sub + 1u == sub_count;
+        if (g_mss_sport_on) {
+            ctx->r[0] = sub, ctx->r[1] = sub_count;
+            ctx->r[12] = 52u;
+            SVC(s->draw, 0xF0u);
+            g_mss_draw = 1u, ++g_mss_gen;
+        }
+        g_mss_sport_pass = 1u;
+        int ok = !sub || mss_call(ctx, s->before, 0u, 0u, 0u, 0u); /* the loop did it for the first */
+        if (ok) ok = mss_call(ctx, s->draw, a0, a1, a2, a3);
+        g_mss_draw = 0u, g_mss_sport_pass = 0u;
+        if (!ok) return;
+        if (last) break;
+        if (!mss_sport_close(ctx, s)) return;
+        ctx->r[12] = 63u; /* straight to the last image when late */
+        SVC(s->draw, 0xF0u);
+        if (ctx->r[2] && sub + 1u < sub_count - 1u) sub = sub_count - 2u;
+    }
+    RETURN_TO(lr);
+}
+
+/* The right eye's requests (28 bytes each: kind, then for a transfer, kind 3, source, destination, sizes) left out of the
+ * list while the 3D slider is at 0, that picture never shown: those after the top screen's first transfer up to its second,
+ * to another picture, the bottom screen's (320 wide out) coming next. Nothing is left out of a list not laid out that way. */
+static void mss_sport_one_eye(Context *ctx) {
+    enum { WORDS = 7, MOST = 60 };
+    const uint32_t list = mem_read32(ctx, MSS_G_NNGX + 0x9Cu);
+    if (!list || mem_read8(ctx, MSS_G_NNGX + 0x11u) || mem_read32(ctx, 0x1FF81080u)) return;
+    const uint32_t count = mem_read32(ctx, list + 0x20u), requests = mem_read32(ctx, list + 0x18u);
+    if (!requests || count > MOST || mem_read32(ctx, list + 0x24u) || mem_read32(ctx, list + 0x28u)) return;
+    uint32_t top[2] = {0u, 0u}, tops = 0u;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t request = requests + i * WORDS * 4u;
+        if ((mem_read32(ctx, request) & 0xFFu) != 3u) continue;
+        if (mem_read32(ctx, request + 16u) >> 16 == 0x0140u) break;
+        if (tops == 2u) return;
+        top[tops++] = request;
+    }
+    if (tops != 2u || mem_read32(ctx, top[0] + 8u) == mem_read32(ctx, top[1] + 8u) ||
+        mem_read32(ctx, top[0] + 16u) != mem_read32(ctx, top[1] + 16u)) return;
+    const uint32_t gone = top[1] - top[0], end = requests + count * WORDS * 4u;
+    for (uint32_t at = top[1] + WORDS * 4u; at < end; at += 4u) mem_write32(ctx, at - gone, mem_read32(ctx, at));
+    mem_write32(ctx, list + 0x20u, count - gone / (WORDS * 4u));
+}
+
+/* the list started, by the frame's end of every image: run, waited for and shown at once */
+static void mss_sport_started(Context *ctx, uint32_t start) {
+    const uint32_t lr = ctx->r[14];
+    int ok = mss_call_arm(ctx, 0x002BCDC0u); /* nngxWaitCmdlistDone */
+    ctx->r[12] = 53u; /* subframe_end */
+    SVC(start, 0xF0u);
+    if (!ok) return;
+    ctx->r[0] = 7u; /* the picture this image's transfer made, into the host's queue */
+    ctx->r[12] = 54u;
+    SVC(start, 0xF0u);
+    RETURN_TO(lr);
+}
+
+#define MSS_SPORT(sport, DRAW, DRAW_ORIGINAL, START, START_ORIGINAL, start) \
+    DRAW { \
+        if (!g_mss_sport_pass && ctx->r[14] == sport.draw_lr) { \
+            mss_sport_draw(ctx, &sport); \
+            return; \
+        } \
+        CALL(DRAW_ORIGINAL); \
+    } \
+    START { \
+        const uint32_t lr = ctx->r[14]; \
+        if (g_mss_sport_on && !g_mss_sport_start && lr == sport.start_lr) { \
+            mss_sport_one_eye(ctx); \
+            g_mss_sport_start = 1u; \
+            const int ok = mss_call_arm(ctx, start); \
+            g_mss_sport_start = 0u; \
+            if (!ok) return; \
+            ctx->r[14] = lr; \
+            mss_sport_started(ctx, start); \
+            return; \
+        } \
+        CALL(START_ORIGINAL); \
+    }
+static uint32_t g_mss_sport_start = 0u; /* the list's start is called by this override */
+MSS_MESH(RECOMP_OVERRIDE_IN(uniform_tennis, 0x001A20A4), RECOMP_ORIGINAL_IN(uniform_tennis, 0x001A20A4), 0x007210A4u)
+MSS_PANE(RECOMP_OVERRIDE_IN(uniform_tennis, 0x001603C8), RECOMP_ORIGINAL_IN(uniform_tennis, 0x001603C8), 0x006DF3C8u, 0u, 0u)
+MSS_PANE(RECOMP_OVERRIDE_IN(uniform_tennis, 0x00160420), RECOMP_ORIGINAL_IN(uniform_tennis, 0x00160420), 0x006DF420u, 0xA8u, 4u)
+MSS_PANE(RECOMP_OVERRIDE_IN(uniform_tennis, 0x00160478), RECOMP_ORIGINAL_IN(uniform_tennis, 0x00160478), 0x006DF478u, 0xACu, 2u)
+MSS_SPORT(g_mss_tennis, RECOMP_OVERRIDE_IN(uniform_tennis, 0x00003694), RECOMP_ORIGINAL_IN(uniform_tennis, 0x00003694),
+          RECOMP_OVERRIDE_IN(uniform_tennis, 0x000A6F60), RECOMP_ORIGINAL_IN(uniform_tennis, 0x000A6F60), 0x00625F60u)
+MSS_SEND(RECOMP_OVERRIDE_IN(uniform_tennis, 0x000BE5D8), RECOMP_ORIGINAL_IN(uniform_tennis, 0x000BE5D8), 0x0063D5D8u, mss_send_3x4(ctx))
+MSS_SEND(RECOMP_OVERRIDE_IN(uniform_tennis, 0x000C5D68), RECOMP_ORIGINAL_IN(uniform_tennis, 0x000C5D68), 0x00644D68u, mss_send_3x4(ctx))
+MSS_SEND(RECOMP_OVERRIDE_IN(uniform_tennis, 0x000BE614), RECOMP_ORIGINAL_IN(uniform_tennis, 0x000BE614), 0x0063D614u, MSS_SEND_AS(22u))
+MSS_SEND(RECOMP_OVERRIDE_IN(uniform_tennis, 0x000C5DEC), RECOMP_ORIGINAL_IN(uniform_tennis, 0x000C5DEC), 0x00644DECu, MSS_SEND_AS(22u))
+MSS_SEND(RECOMP_OVERRIDE_IN(uniform_tennis, 0x000C5E38), RECOMP_ORIGINAL_IN(uniform_tennis, 0x000C5E38), 0x00644E38u, MSS_SEND_AS(23u))
+MSS_SEND(RECOMP_OVERRIDE_IN(uniform_tennis, 0x000C5D30), RECOMP_ORIGINAL_IN(uniform_tennis, 0x000C5D30), 0x00644D30u, MSS_SEND_AS(27u))
+MSS_SEND(RECOMP_OVERRIDE_IN(uniform_tennis, 0x000C5CA8), RECOMP_ORIGINAL_IN(uniform_tennis, 0x000C5CA8), 0x00644CA8u, MSS_SEND_AS(28u))
+MSS_MESH(RECOMP_OVERRIDE_IN(uniform_golf, 0x00107FB4), RECOMP_ORIGINAL_IN(uniform_golf, 0x00107FB4), 0x00682FB4u)
+MSS_PANE(RECOMP_OVERRIDE_IN(uniform_golf, 0x00188BC0), RECOMP_ORIGINAL_IN(uniform_golf, 0x00188BC0), 0x00703BC0u, 0u, 0u)
+MSS_PANE(RECOMP_OVERRIDE_IN(uniform_golf, 0x00188C18), RECOMP_ORIGINAL_IN(uniform_golf, 0x00188C18), 0x00703C18u, 0xA8u, 4u)
+MSS_PANE(RECOMP_OVERRIDE_IN(uniform_golf, 0x00188C70), RECOMP_ORIGINAL_IN(uniform_golf, 0x00188C70), 0x00703C70u, 0xACu, 2u)
+MSS_SPORT(g_mss_golf, RECOMP_OVERRIDE_IN(uniform_golf, 0x000023B4), RECOMP_ORIGINAL_IN(uniform_golf, 0x000023B4),
+          RECOMP_OVERRIDE_IN(uniform_golf, 0x000C0F58), RECOMP_ORIGINAL_IN(uniform_golf, 0x000C0F58), 0x0063BF58u)
+MSS_SEND(RECOMP_OVERRIDE_IN(uniform_golf, 0x000EC264), RECOMP_ORIGINAL_IN(uniform_golf, 0x000EC264), 0x00667264u, mss_send_3x4(ctx))
+MSS_SEND(RECOMP_OVERRIDE_IN(uniform_golf, 0x000FA384), RECOMP_ORIGINAL_IN(uniform_golf, 0x000FA384), 0x00675384u, mss_send_3x4(ctx))
+MSS_SEND(RECOMP_OVERRIDE_IN(uniform_golf, 0x000EC2A0), RECOMP_ORIGINAL_IN(uniform_golf, 0x000EC2A0), 0x006672A0u, MSS_SEND_AS(22u))
+MSS_SEND(RECOMP_OVERRIDE_IN(uniform_golf, 0x000FA408), RECOMP_ORIGINAL_IN(uniform_golf, 0x000FA408), 0x00675408u, MSS_SEND_AS(22u))
+MSS_SEND(RECOMP_OVERRIDE_IN(uniform_golf, 0x000FA454), RECOMP_ORIGINAL_IN(uniform_golf, 0x000FA454), 0x00675454u, MSS_SEND_AS(23u))
+MSS_SEND(RECOMP_OVERRIDE_IN(uniform_golf, 0x000FA34C), RECOMP_ORIGINAL_IN(uniform_golf, 0x000FA34C), 0x0067534Cu, MSS_SEND_AS(27u))
+MSS_SEND(RECOMP_OVERRIDE_IN(uniform_golf, 0x000FA2C4), RECOMP_ORIGINAL_IN(uniform_golf, 0x000FA2C4), 0x006752C4u, MSS_SEND_AS(28u))
