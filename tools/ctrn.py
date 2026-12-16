@@ -1093,6 +1093,8 @@ ENGINE_PROFILES = {
     0x00040000001D1A00: ("lm_144hz.c",        30),  # Luigi's Mansion (EUR)
     0x00040000001CB200: ("captain_toad_144hz.c", 30),  # Captain Toad: Treasure Tracker (EUR)
     0x00040000000EE000: ("ssb_144hz.c",       60),  # Super Smash Bros. for Nintendo 3DS (EUR)
+    0x0004000000164800: ("pksm_144hz.c",      30),  # Pokemon Sun (EUR)
+    0x00040000001B5000: ("pkusum_144hz.c",    30),  # Pokemon Ultra Sun (EUR)
 }
 
 
