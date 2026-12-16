@@ -606,7 +606,9 @@ private:
   std::unordered_map<uint64_t, Mtx34> prev_mtx34_, curr_mtx34_;
   std::unordered_map<uint32_t, uint32_t> mtx34_uses_; // in the image being drawn
   uint64_t mtx34_key(uint32_t src) { return uint64_t{mtx34_uses_[src]++} << 32 | src; }
-  std::unordered_map<uint32_t, Mtx44> prev_mtx44_, curr_mtx44_;
+  // the different matrices sent from an address in one image, in order: a game may make all its projections (a level, its
+  // score, the bottom screen) one after the other at the same place (Super Mario Maker)
+  std::unordered_map<uint32_t, std::vector<Mtx44>> prev_mtx44_, curr_mtx44_, image_mtx44_;
   std::unordered_map<uint64_t, Vec4> prev_lights_, curr_lights_;
   struct CamSample {
     Mtx34 view;

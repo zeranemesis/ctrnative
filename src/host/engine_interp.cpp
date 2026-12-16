@@ -308,6 +308,7 @@ uint32_t EngineInterp::tick_start() {
     curr_mtx34_.clear();
     prev_mtx44_.clear();
     curr_mtx44_.clear();
+    image_mtx44_.clear();
     prev_lights_.clear();
     curr_lights_.clear();
     prev_cam_views_.clear();
@@ -644,6 +645,7 @@ void EngineInterp::subframe_begin(uint32_t sub, uint32_t count) {
   alpha_ = count == tick_alphas_.size() ? tick_alphas_[sub] : is_last_ ? 1.0f : static_cast<float>(sub + 1) / static_cast<float>(count);
   light_seq_ = 0;
   mtx34_uses_.clear();
+  image_mtx44_.clear();
   cmdlist_pass_idx_ = 0;
   saved_cmdlist_spans_.clear();
   saved_cmdlist_blob_.clear();
@@ -1436,10 +1438,18 @@ bool EngineInterp::write_mtx44_cmd(uint32_t dst, uint32_t src, uint32_t header, 
   float cur[4][4];
   memory_.read(src, cur, sizeof cur);
   const bool heap = is_heap_addr(src, sp);
-  if (heap && noted()) {
-    Mtx44 m{};
-    std::memcpy(m.m, cur, sizeof cur);
-    curr_mtx44_[src] = m;
+  const auto find_in = [&](const std::vector<Mtx44>& all) {
+    return static_cast<size_t>(std::find_if(all.begin(), all.end(), [&](const Mtx44& m) { return std::memcmp(m.m, cur, sizeof cur) == 0; }) - all.begin());
+  };
+  size_t rank = 0;
+  if (heap) {
+    auto& sent = image_mtx44_[src];
+    if ((rank = find_in(sent)) == sent.size()) {
+      Mtx44 m{};
+      std::memcpy(m.m, cur, sizeof cur);
+      sent.push_back(m);
+      if (noted()) curr_mtx44_[src] = sent; // each image in exact_: the last one drawn
+    }
   }
   if (!placed()) {
     write_pica_mtx44_cmd(memory_, dst, header, cur);
@@ -1448,16 +1458,18 @@ bool EngineInterp::write_mtx44_cmd(uint32_t dst, uint32_t src, uint32_t header, 
   const auto pit = patched_mtx44_.find(src);
   const bool already_patched = pit != patched_mtx44_.end() && std::memcmp(cur, pit->second.data(), 64) == 0;
   if (heap && !already_patched) {
-    if (const auto it = prev_mtx44_.find(src); it != prev_mtx44_.end()) {
+    // one the step before had too stayed still, whatever came in before it
+    if (const auto it = prev_mtx44_.find(src); it != prev_mtx44_.end() && rank < it->second.size() && find_in(it->second) == it->second.size()) {
+      const Mtx44& prev = it->second[rank];
       float out[4][4];
       bool ok = true;
       for (int i = 0; i < 4 && ok; ++i)
         for (int k = 0; k < 4; ++k) {
-          if (!std::isfinite(cur[i][k]) || std::fabs(cur[i][k] - it->second.m[i][k]) > 5.0f) {
+          if (!std::isfinite(cur[i][k]) || std::fabs(cur[i][k] - prev.m[i][k]) > 5.0f) {
             ok = false;
             break;
           }
-          out[i][k] = it->second.m[i][k] + (cur[i][k] - it->second.m[i][k]) * alpha_;
+          out[i][k] = prev.m[i][k] + (cur[i][k] - prev.m[i][k]) * alpha_;
         }
       if (ok) {
         write_pica_mtx44_cmd(memory_, dst, header, out);
