@@ -100,6 +100,7 @@ private:
     uint32_t d[7];
     bool skip;
     bool right; // a transfer to the right eye's picture only
+    uint32_t top; // a copy (0x04) to the top screen's picture: which
     std::shared_ptr<EngineInterp::Restore> put_back; // a list the engine mode patched: its memory, put back after its run
   };
   void execute(const Job& job);  // a request's work and its interrupts (post)
@@ -134,6 +135,7 @@ private:
   void note_top(uint32_t left, uint32_t right);
   bool right_only(uint32_t output) const;
   bool right_eye(uint32_t output) const;
+  void note_copy(Job& job) const;
   std::array<std::pair<uint32_t, uint32_t>, 2> waiting_{};
   std::array<bool, 2> has_waiting_{};
 };

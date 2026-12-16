@@ -1099,6 +1099,7 @@ ENGINE_PROFILES = {
     0x000400000014F200: ("achhd_144hz.c",       30),  # Animal Crossing: Happy Home Designer (EUR)
     0x0004000000179500: ("fire_emblem_fates_144hz.c",60),  # Fire Emblem Fates (Birthright)
     0x00040000001B4100: ("fire_emblem_echoes_144hz.c",60),  # Fire Emblem Echoes: Shadows of Valentia
+    0x0004000000076500: ("luigis_mansion_2_144hz.c",30),  # Luigi's Mansion 2
 }
 
 

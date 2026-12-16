@@ -122,6 +122,15 @@ bool Gsp::right_eye(uint32_t output) const {
          std::find(top_left_.begin(), top_left_.end(), output) == top_left_.end();
 }
 
+// the top screen's picture may be copied to it, no transfer, from some lines before what the screen shows (Luigi's Mansion 2)
+void Gsp::note_copy(Job& job) const {
+  const uint32_t output = physical(job.d[1]), width = job.d[4] & 0xFFFF, gap = job.d[4] >> 16;
+  const uint64_t end = output + (width ? uint64_t(job.d[2]) * (width + gap) / width : job.d[2]);
+  const auto in = [&](uint32_t picture) { return picture >= output && picture < end; };
+  for (const uint32_t picture : top_right_) if (in(picture)) job.top = picture, job.right = true;
+  for (const uint32_t picture : top_left_) if (in(picture)) job.top = picture, job.right = false;
+}
+
 bool Gsp::right_only(uint32_t output) const {
   static const bool keep = std::getenv("CTRN_KEEP_RIGHT_EYE") != nullptr;
   return !keep && !stereo_ && right_eye(output);
@@ -401,6 +410,7 @@ void Gsp::run_quiet(uint32_t id, const uint32_t* d) {
     job.skip = right_only(physical(d[1]));
     job.right = (d[3] >> 16) == 0x0190u && right_eye(physical(d[1]));
   }
+  if (id == 0x04) note_copy(job);
   quiet_ = true;
   execute(job);
   quiet_ = false;
@@ -451,7 +461,10 @@ void Gsp::execute(const Job& job) {
     // the bottom screen's picture: 320 lines of 240 pixels, or of 256 (Mario Kart 7)
     if (!job.skip && (d[3] == 0x014000F0u || d[3] == 0x01400100u)) made_bottom_.store(physical(d[1]), std::memory_order_relaxed);
     // the top screen's: 400 lines (240 wide, or 480 with both eyes as Mario Golf makes it)
-    if (!job.skip && (d[3] >> 16) == 0x0190u) (job.right ? made_top_right_ : made_top_any_).store(physical(d[1]), std::memory_order_relaxed);
+    // not a light's blur, as high but 256 wide and never shown (Metroid Prime: Federation Force)
+    if (!job.skip && (d[3] >> 16) == 0x0190u &&
+        ((d[3] & 0xFFFFu) != 0x0100u || job.right || std::find(top_left_.begin(), top_left_.end(), physical(d[1])) != top_left_.end()))
+      (job.right ? made_top_right_ : made_top_any_).store(physical(d[1]), std::memory_order_relaxed);
     if (!job.skip && show_pictures.load(std::memory_order_relaxed) && on_picture) {
       if (d[3] == 0x019000F0u || d[3] == 0x032000F0u) made_top_ = physical(d[1]);
       if (d[3] == 0x014000F0u && made_top_) { // the bottom screen's: the image is whole
@@ -465,6 +478,7 @@ void Gsp::execute(const Job& job) {
     break;
   case 0x04: // TextureCopy(input, output, size, input gap, output gap)
     { Timed t{kind_seconds[6]}; pn_texture_copy(engine_, physical(d[0]), physical(d[1]), d[2], d[3], d[4]); }
+    if (job.top) (job.right ? made_top_right_ : made_top_any_).store(job.top, std::memory_order_relaxed);
     post(kPpf);
     break;
   case 0x108: // FlushDataCache(address, size), from handle()
@@ -530,7 +544,8 @@ void Gsp::run_ring() {
       job.right = (d[3] >> 16) == 0x0190u && right_eye(physical(d[1]));
       break;
     }
-    case 0x02: case 0x04: break;
+    case 0x04: note_copy(job); break;
+    case 0x02: break;
     default: continue; // 0x05 CacheFlush: memory is coherent
     }
     if (at_once) {
