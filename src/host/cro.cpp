@@ -1,4 +1,5 @@
 #include "cro.hpp"
+#include "savestate.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -489,6 +490,37 @@ void Cro::unload(uint32_t base) {
   }
   if (crs_) unregister_module(base);
   unrebase(base);
+}
+
+// ---- save states ----
+
+void Cro::save(Writer& w) const {
+  w.put(crs_), w.put(loading_base_), w.put(loading_data_), w.put(uint32_t(modules_.size()));
+  for (const Module& m : modules_) {
+    w.str(m.name), w.put(m.base), w.put(m.size), w.put(uint8_t(m.auto_link));
+    w.put(uint32_t(m.exports.size()));
+    for (auto& [name, address] : m.exports) w.str(name), w.put(address);
+    w.vec(m.indexed_exports), w.vec(m.segments);
+  }
+  w.put(uint32_t(unresolved_.size()));
+  for (auto& s : unresolved_) w.str(s);
+}
+
+void Cro::load(Reader& r) {
+  r.get(crs_), r.get(loading_base_), r.get(loading_data_);
+  modules_.clear();
+  for (uint32_t n = r.get<uint32_t>(); n-- && r.ok;) {
+    Module m;
+    m.name = r.str(), r.get(m.base), r.get(m.size), m.auto_link = r.get<uint8_t>();
+    for (uint32_t k = r.get<uint32_t>(); k-- && r.ok;) {
+      std::string name = r.str();
+      m.exports[name] = r.get<uint32_t>();
+    }
+    r.vec(m.indexed_exports), r.vec(m.segments);
+    modules_.push_back(std::move(m));
+  }
+  unresolved_.clear();
+  for (uint32_t n = r.get<uint32_t>(); n-- && r.ok;) unresolved_.push_back(r.str());
 }
 
 } // namespace host

@@ -1,4 +1,5 @@
 #include "y2r.hpp"
+#include "savestate.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -188,6 +189,27 @@ bool Y2r::handle(Kernel& kernel, uint32_t* c) {
   }
   default: return false;
   }
+}
+
+// ---- save states ----
+
+void Y2r::collect(Writer& w) { w.id(done_); }
+
+void Y2r::save(Writer& w) {
+  const auto at = w.begin("Y2R ");
+  w.put(w.id_of(done_.get()));
+  w.put(input_format), w.put(output_format), w.put(rotation), w.put(block), w.put(width), w.put(lines), w.put(alpha);
+  w.raw(coefficients, sizeof coefficients), w.put(y), w.put(u), w.put(v), w.put(yuyv), w.put(out), w.put(uint8_t(interrupt_));
+  w.end(at);
+}
+
+bool Y2r::load(Reader& r) {
+  if (!r.section("Y2R ")) return false;
+  done_ = r.object_as<Event>(r.get<uint32_t>());
+  r.get(input_format), r.get(output_format), r.get(rotation), r.get(block), r.get(width), r.get(lines), r.get(alpha);
+  r.raw(coefficients, sizeof coefficients), r.get(y), r.get(u), r.get(v), r.get(yuyv), r.get(out);
+  interrupt_ = r.get<uint8_t>();
+  return r.section_done("Y2R ");
 }
 
 } // namespace host

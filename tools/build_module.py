@@ -7,6 +7,7 @@ from pathlib import Path
 
 FLAGS = ["-O2", "-ffp-contract=off", "-fno-math-errno", "-w"]  # the game's float results, bit for bit
 LIBC = Path(__file__).resolve().parent / "libc"
+OVTEXT = Path(__file__).resolve().parent / "ovtext.h"
 
 
 def standalone(compiler):
@@ -52,6 +53,9 @@ def main():
     objects = module.parent / (module.stem + "-objects")
     objects.mkdir(parents=True, exist_ok=True)
     flags = FLAGS + (["-fPIC"] if module.suffix == ".so" else []) + args.flags.split()  # -fPIC: a shared library on Linux and Android
+    # CTRN_CC_FLAGS, CTRN_LINK_FLAGS: a compiler that has no target or library of its own (the one an Android device
+    # carries: its headers, its C runtime and the system's libraries given here)
+    flags += os.environ.get("CTRN_CC_FLAGS", "").split()
     alone = module.suffix == ".dll" and standalone(args.compiler)
     if alone:
         print("Visual Studio's C library not found: the game is built with tools/libc and Windows' ucrtbase.dll", flush=True)
@@ -65,6 +69,8 @@ def main():
     todo, files = [], {}
     for source in sources:
         obj, h = objects / (source.stem + ".o"), digest(source, recomp)
+        if source.parent.name == "hand":
+            h += "-ovtext2"  # compiled into the sections of hand-written code (OVTEXT)
         if known.get(source.name) == h and obj.is_file():
             files[source.name] = h
         else:
@@ -75,7 +81,10 @@ def main():
         source, obj, h = item
         log = obj.with_suffix(".log")
         with log.open("w", encoding="utf-8") as out:
-            subprocess.run([args.compiler, *flags, "-I", str(recomp), "-c", str(source), "-o", str(obj)],
+            # the functions written by hand (overrides) in a section of their own: a save state is taken only while no
+            # game thread is in one (the host finds them by their place, ovtext.h)
+            hand = ["-include", str(OVTEXT)] if source.parent.name == "hand" else []
+            subprocess.run([args.compiler, *flags, *hand, "-I", str(recomp), "-c", str(source), "-o", str(obj)],
                            stdout=out, stderr=subprocess.STDOUT, check=True)
         return source.name, h
 
@@ -93,10 +102,12 @@ def main():
         print((objects / (Path(failed[0]).stem + ".log")).read_text(encoding="utf-8", errors="replace")[:3000], flush=True)
         sys.exit(f"{len(failed)} files failed to compile (see the .log next to each object in {objects}): "
                  + " ".join(sorted(failed)[:10]) + (" ..." if len(failed) > 10 else ""))
+    # the section of hand-written code in every module, overrides or not (ovmark.c)
+    subprocess.run([args.compiler, *flags, "-c", str(OVTEXT.with_name("ovmark.c")), "-o", str(objects / "ovmark.obj")], check=True)
     rsp = objects / "objects.rsp"
-    rsp.write_text("\n".join('"' + (objects / (s.stem + ".o")).as_posix() + '"' for s in sources))
+    rsp.write_text("\n".join('"' + p.as_posix() + '"' for p in [objects / (s.stem + ".o") for s in sources] + [objects / "ovmark.obj"]))
     temporary = module.with_name("pending-" + module.name)
-    link = []
+    link = os.environ.get("CTRN_LINK_FLAGS", "").split()
     if alone:  # lld (LLVM's), no C runtime: tools/libc/crt.c and an import library of ucrtbase.dll made by llvm-dlltool
         tools = Path(shutil.which(args.compiler) or args.compiler).parent
         subprocess.run([args.compiler, *flags, "-c", str(LIBC / "crt.c"), "-o", str(objects / "crt.o")], check=True)

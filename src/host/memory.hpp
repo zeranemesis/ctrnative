@@ -56,6 +56,9 @@ public:
   void write(uint32_t address, const void* from, uint32_t size);
   // as the system writes: read-only pages too (ldr:ro relocating a module's code); unmapped bytes are dropped
   bool write_any(uint32_t address, const void* from, uint32_t size);
+  // save states (savestate.hpp): every byte of physical memory and the game's mappings, written and put back
+  void save(class Writer& w) const;
+  bool load(class Reader& r);
 
 private:
   uint32_t maps_ = 0;

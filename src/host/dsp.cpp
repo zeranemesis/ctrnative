@@ -1,4 +1,5 @@
 #include "dsp.hpp"
+#include "savestate.hpp"
 #include "aac.hpp"
 
 #include <algorithm>
@@ -891,5 +892,74 @@ void Dsp::audio_frame() {
 }
 
 std::vector<int16_t> Dsp::take_output() { return std::exchange(state_->output, {}); }
+
+// ---- save states ----
+
+namespace {
+void save_voice(Writer& w, const Voice& v) {
+  w.put(uint8_t(v.enabled)), w.put(v.sync_count), w.put(v.rate), w.put(v.format), w.put(uint8_t(v.stereo));
+  w.put(v.interpolation), w.put(v.filters.simple), w.put(v.filters.biquad), w.put(v.gain), w.put(v.ramp);
+  w.put(v.coefficients), w.put(v.history), w.vec(v.queue), w.put(v.playing), w.vec(v.decoded);
+  w.put(uint8_t(v.decoded_from.has_value()));
+  if (v.decoded_from) {
+    const AdpcmSource& a = *v.decoded_from;
+    w.vec(a.data), w.put(uint64_t(a.count)), w.put(a.coefficients), w.put(a.start), w.put(a.end);
+  }
+  w.put(v.remaining), w.put(v.length), w.put(v.fraction), w.put(v.current_buffer_id), w.put(v.last_buffer_id);
+  w.put(uint8_t(v.buffer_update)), w.put(v.position), w.put(v.frame), w.put(uint8_t(v.ran_out_at_frame_end));
+}
+void load_voice(Reader& r, Voice& v) {
+  v = Voice{};
+  v.enabled = r.get<uint8_t>(), r.get(v.sync_count), r.get(v.rate), r.get(v.format), v.stereo = r.get<uint8_t>();
+  r.get(v.interpolation), r.get(v.filters.simple), r.get(v.filters.biquad), r.get(v.gain), r.get(v.ramp);
+  r.get(v.coefficients), r.get(v.history), r.vec(v.queue), r.get(v.playing), r.vec(v.decoded);
+  if (r.get<uint8_t>()) {
+    AdpcmSource a;
+    r.vec(a.data), a.count = size_t(r.get<uint64_t>()), r.get(a.coefficients), r.get(a.start), r.get(a.end);
+    v.decoded_from = std::move(a);
+  }
+  r.get(v.remaining), r.get(v.length), r.get(v.fraction), r.get(v.current_buffer_id), r.get(v.last_buffer_id);
+  v.buffer_update = r.get<uint8_t>(), r.get(v.position), r.get(v.frame), v.ran_out_at_frame_end = r.get<uint8_t>();
+}
+} // namespace
+
+void Dsp::collect(Writer& w) {
+  w.id(state_->semaphore_event);
+  for (auto& e : state_->interrupt_events) w.id(e);
+}
+
+// shortcut: the AAC decoder starts again (a stream being decoded goes on from its next request); upgrade if a
+// game's AAC sound breaks across a load
+void Dsp::save(Writer& w) {
+  const State& s = *state_;
+  const auto at = w.begin("DSP ");
+  w.put(uint8_t(s.component_loaded)), w.put(uint8_t(s.running)), w.put(w.id_of(s.semaphore_event.get()));
+  w.put(uint32_t(s.interrupt_events.size()));
+  for (auto& e : s.interrupt_events) w.put(w.id_of(e.get()));
+  w.put(s.semaphore_mask), w.put(s.semaphore_value);
+  for (auto& pipe : s.pipes) w.vec(pipe);
+  for (auto& v : s.voices) save_voice(w, v);
+  w.put(s.mixer.volume), w.put(s.mixer.aux), w.put(uint8_t(s.mixer.stereo)), w.put(s.mixer.mixes);
+  w.end(at);
+}
+
+bool Dsp::load(Reader& r) {
+  State& s = *state_;
+  if (!r.section("DSP ")) return false;
+  s.component_loaded = r.get<uint8_t>(), s.running = r.get<uint8_t>();
+  s.semaphore_event = r.object_as<Event>(r.get<uint32_t>());
+  s.interrupt_events.clear();
+  for (uint32_t n = r.get<uint32_t>(); n-- && r.ok;) s.interrupt_events.push_back(r.object(r.get<uint32_t>()));
+  r.get(s.semaphore_mask), r.get(s.semaphore_value);
+  for (auto& pipe : s.pipes) r.vec(pipe);
+  for (auto& v : s.voices) load_voice(r, v);
+  r.get(s.mixer.volume), r.get(s.mixer.aux);
+  s.mixer.stereo = r.get<uint8_t>();
+  r.get(s.mixer.mixes);
+  s.output.clear();
+  s.aac.~Aac();
+  new (&s.aac) Aac();
+  return r.section_done("DSP ");
+}
 
 } // namespace host

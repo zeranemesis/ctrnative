@@ -6,6 +6,7 @@
 #include <SDL3/SDL.h>
 #include <android/native_window_jni.h>
 #include <jni.h>
+#include <sys/stat.h>
 
 #include "picanative/api.h"
 
@@ -112,13 +113,30 @@ static void look_for_update() {
 
 // the game was chosen in the menu: when it stops (host_main ends the process just after), the menu again
 static bool g_from_menu = false;
-void ctrn_android_game_over() {
+static std::string g_base, g_name;
+static std::vector<std::pair<std::string, std::string>> g_settings; // the menu's, for the game started again
+void ctrn_android_game_over(const std::string& why) {
+  // code the game reached that is not translated yet (a function, a module it unpacked), as the PC's launcher learns
+  // it: apprendre.txt tells the menu, which prepares the game again with it, then starts it again
+  if (why.rfind("no recompiled code at ", 0) == 0 || (why.rfind("module ", 0) == 0 && why.ends_with(" saved for translation"))) {
+    {
+      // then the settings it ran with (a test's copy of the saves among them), the same once it starts again
+      std::ofstream learn(g_base + "/apprendre.txt");
+      learn << g_name << '\n' << why << '\n';
+      for (const auto& [key, value] : g_settings) learn << key << '=' << value << '\n';
+    }
+    std::printf("[android] to learn: %s\n", why.c_str());
+    return start_again();
+  }
   if (g_from_menu) start_again(); // a test run (jeu.txt): the app just stops
 }
 
 extern "C" __attribute__((visibility("default"))) int SDL_main(int, char**) {
   const char* storage = SDL_GetAndroidExternalStoragePath();
   const std::string base = storage ? storage : ".";
+  // the last run's output kept (host.log.1): a game's, once the menu that comes after it has started
+  std::rename((base + "/host.log").c_str(), (base + "/host.log.1").c_str());
+  umask(007); // what the game writes (saves, captures, logs) readable by adb too (their group), as what it pushed
   std::freopen((base + "/host.log").c_str(), "w", stdout);
   std::setvbuf(stdout, nullptr, _IOLBF, 0);
   dup2(fileno(stdout), 2); // stderr too
@@ -140,10 +158,12 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int, char**) {
     std::ifstream from_menu(base + "/menu.txt");
     std::ifstream chosen(base + "/jeu.txt");
     std::string line;
-    if (std::getline(chosen, line)) { // a test run
+    // apprendre.txt: the last run stopped at code not translated yet: the menu first, which learns it (even in a test run)
+    const bool to_learn = std::filesystem::exists(base + "/apprendre.txt");
+    if (!to_learn && std::getline(chosen, line)) { // a test run
       while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
       if (!line.empty()) name = line;
-    } else if (std::getline(from_menu, line)) {
+    } else if (!to_learn && std::getline(from_menu, line)) {
       name = line;
       for (std::string setting; std::getline(from_menu, setting);)
         if (const auto equals = setting.find('='); equals != std::string::npos)
@@ -168,6 +188,7 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int, char**) {
     }
   }
   const std::string game = name == "sm3dl" ? base : base + "/" + name;
+  g_base = base, g_name = name, g_settings = menu_settings;
   // game.env: what tools/ctrn.py found in the game's code for its natives (CTRN_COMMAND_CURSOR), made with the
   // module; env.txt: settings and test runs, read after it (the app's, then the game's own)
   read_settings(game + "/game.env");
@@ -178,11 +199,13 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int, char**) {
   setenv("CTRN_ROM", (game + "/rom.3ds").c_str(), 0);
   setenv("CTRN_USER_DIR", (game + "/user").c_str(), 0);
   setenv("PICANATIVE_CACHE_DIR", (game + "/cache").c_str(), 0);
+  setenv("CTRN_MODULES_DIR", (game + "/modules").c_str(), 0); // modules the game unpacks, saved for the menu to learn
   setenv("CTRN_SYSDATA", (base + "/sysdata").c_str(), 0); // the console's system data: <title id>.romfs (the PC's sysdata folders)
   // the player's amiibo dumps (the in-game menu goes through them) and the crash reports: one folder each for every game
   setenv("CTRN_AMIIBO_DIR", (base + "/amiibo").c_str(), 0);
   setenv("CTRN_REPORT_DIR", (base + "/rapports-plantage").c_str(), 0);
   setenv("PN_PAD_MAP", (base + "/manette.txt").c_str(), 0); // the gamepad's buttons the player chose, for every game
+  setenv("PN_MOTION_CAL", (base + "/capteurs.txt").c_str(), 0); // the motion sensors' calibration, lying flat
   {
     std::error_code ignored;
     std::filesystem::create_directories(base + "/amiibo", ignored);

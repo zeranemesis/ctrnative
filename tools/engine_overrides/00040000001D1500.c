@@ -1,4 +1,5 @@
 #include "overrides.h"
+#include <stdlib.h>
 
 /*
  * Mario & Luigi: Superstar Saga + Bowser's Minions (EUR, 00040000001B9000) - engine mode: the step's list replayed
@@ -559,4 +560,21 @@ RECOMP_OVERRIDE(0x0028780C) {
     for (uint32_t w = 0; w < 8u; ++w) ctx->r[4 + w] = keep[w];
     ctx->r[13] = keep[8];
     RETURN_TO(saved_lr);
+}
+
+/* TEST teleport (bench-ref/zones-jeux.py): MLBIS_TP=<nth call>:<map>[:<point>] (hex), the nth call of the room
+ * request 0x00219438 (r1 the map, r2 the entry point, FFFF its default) asks for that room instead: the 3rd, from a
+ * new game with A pressed, is the first room played (598 of the 712 maps give a picture: agent-mlbis/salles-ok.txt) */
+RECOMP_OVERRIDE(0x00219438) {
+    static uint32_t calls = 0u;
+    const char *tp = getenv("MLBIS_TP");
+    if (tp) {
+        char *end;
+        const unsigned long nth = strtoul(tp, &end, 10);
+        if (*end == ':' && nth == ++calls) {
+            ctx->r[1] = (uint32_t)strtoul(end + 1, &end, 16);
+            ctx->r[2] = *end == ':' ? (uint32_t)strtoul(end + 1, NULL, 16) : 0xFFFFu;
+        }
+    }
+    CALL(RECOMP_ORIGINAL(0x00219438));
 }

@@ -1009,6 +1009,14 @@ def natives_source(found, cursor=None):
     return "\n".join(out)
 
 
+# a game's own host settings, in its game.env and the launch's environment (checked on that game only):
+# CTRN_TRUST_FLUSHES: textures kept until the game flushes its cache over them (Animal Crossing: Welcome amiibo, 78
+# captures from the train to the town the same as without, 2 images a second more walking)
+GAME_ENV = {
+    0x0004000000198F00: {"CTRN_TRUST_FLUSHES": "1"},  # Animal Crossing: New Leaf - Welcome amiibo (EUR)
+}
+
+
 # Verified native engine-level decoupled high-FPS overrides (30/60 Hz logic + live Original/60/120/144 FPS rendering).
 # Stored under tools/engine_overrides/<TITLE_ID>.c and installed automatically into <game>/natives/.
 ENGINE_PROFILES = {
@@ -1051,6 +1059,8 @@ ENGINE_PROFILES = {
     0x0004000000167800: ("ykw1_144hz.c",      30),  # Yo-kai Watch (EUR)
     0x000400000019AB00: ("ykw2_144hz.c",      30),  # Yo-kai Watch 2 Bony Spirits (EUR)
     0x000400000019AC00: ("ykw2_144hz.c",      30),  # Yo-kai Watch 2 Fleshy Souls (EUR), same code
+    0x0004000000113100: ("fantasy_life_144hz.c", 30),  # Fantasy Life (EUR)
+    0x00040000001D1A00: ("lm_144hz.c",        30),  # Luigi's Mansion (EUR)
 }
 
 
@@ -1246,7 +1256,7 @@ def main():
                     *mod_args]
         subprocess.run(generate, check=True)
         # code the translation stopped in the middle of: its next instruction a function of its own, translated again
-        known = {int(word, 16) for word in hints.read_text().split()}
+        known = {int(word, 16) for word in hints.read_text().split() if "+" not in word}
         if cuts := [a for a in cut_hints(game / "recomp") if a not in known]:
             print(f"[ctrn] {len(cuts)} places the translation left in the middle of code: hints, translating again",
                   flush=True)
@@ -1324,9 +1334,13 @@ def main():
               flush=True)
     hints.touch()  # 3dsrecomp refuses a missing --hints file, and a game may have none
     # what the code's own patterns say 3dsrecomp cannot find; a cache made before a pattern was known gets it too
-    known = {int(word, 16) for word in hints.read_text().split()} if hints.is_file() else set()
+    known = {int(word, 16) for word in hints.read_text().split() if "+" not in word} if hints.is_file() else set()
     constructors, tables = constructor_hints(code, text_start), jump_table_hints(code, text_start)
-    new = [a for a in dict.fromkeys(constructors + tables + hook_starts) if a not in known]
+    # what earlier runs of the same code learned (tools/known_hints/<id>-<code>.txt, from the PC's caches): a
+    # first preparation (an Android device's) gets them at once, not one stop and one rebuild each
+    shipped = HERE / "known_hints" / f"{base_game.name}.txt"
+    learned = [int(word, 16) for word in shipped.read_text().split()] if shipped.is_file() else []
+    new = [a for a in dict.fromkeys(constructors + tables + hook_starts + learned) if a not in known]
     if new:
         print(f"[ctrn] {len(constructors)} C++ constructors, {len(tables)} jump table targets in the code: "
               f"{len(new)} new hints", flush=True)
@@ -1346,6 +1360,7 @@ def main():
         env_lines.append(f"CTRN_COMMAND_CURSOR={cursor:08X}\n")
     if engine_profile is not None:
         env_lines.append(f"CTRN_ENGINE_TICK_HZ={engine_profile[1]}\n")
+    env_lines += [f"{k}={v}\n" for k, v in GAME_ENV.get(title_id, {}).items()]
     (game / "game.env").write_text("".join(env_lines), newline="\n")
     # only the natives checked on this game (a game works first): CTRN_ALL_NATIVES=1 takes them all, to check them
     checked = CHECKED_NATIVES.get(title_id, set())
@@ -1387,15 +1402,16 @@ def main():
                    f"    RETURN_TO(back);\n"
                    f"}}\n")
     natives_dir.mkdir(exist_ok=True)
-    if engine_profile is not None:
-        override_src = HERE / "engine_overrides" / f"{title_id:016X}.c"
-        override_dst = natives_dir / engine_profile[0]
-        if override_src.is_file():
-            want = override_src.read_text(encoding="utf-8")
-            have = override_dst.read_text(encoding="utf-8") if override_dst.is_file() else ""
-            if have != want:
-                override_dst.write_text(want, encoding="utf-8")
-                natives_changed = True
+    override_src = HERE / "engine_overrides" / f"{title_id:016X}.c"
+    # a game's overrides without a high-FPS profile (a test's teleport): installed the same, its rate left alone
+    if override_src.is_file() and (engine_profile is not None or code_rom == rom):
+        override_dst = natives_dir / (engine_profile[0] if engine_profile is not None else "overrides.c")
+        want = override_src.read_text(encoding="utf-8")
+        have = override_dst.read_text(encoding="utf-8") if override_dst.is_file() else ""
+        if have != want:
+            override_dst.write_text(want, encoding="utf-8")
+            natives_changed = True
+        if engine_profile is not None:
             print(f"[ctrn] native high-FPS engine profile: {engine_profile[0]} (native {engine_profile[1]} Hz)", flush=True)
     old = (natives_dir / "gfx_natives.c").read_text() if (natives_dir / "gfx_natives.c").is_file() else ""
     if old != source:
@@ -1407,6 +1423,8 @@ def main():
         build()
     # the GPU programs, translated ahead (picanative loads them at start); again when picanative changes
     shaders, translator = game / "shaders", args.host.parent / ("pn_shaders.exe" if os.name == "nt" else "pn_shaders")
+    if os.environ.get("CTRN_PN_SHADERS"):  # an Android device: its own, beside no host (the app is the host)
+        translator = Path(os.environ["CTRN_PN_SHADERS"])
     # again when the search finds more (SHADER_SEARCH): what it found before, and the programs the game translated
     # as it went (played-*.shbin, written by picanative), stay
     searched, found_again = game / "shaders.search", False
@@ -1453,6 +1471,8 @@ def main():
     env = dict(os.environ)
     if engine_profile is not None:
         env.setdefault("CTRN_ENGINE_TICK_HZ", str(engine_profile[1]))
+    for k, v in GAME_ENV.get(title_id, {}).items():
+        env.setdefault(k, v)
     fps_choice = args.fps or env.get("CTRN_FPS")
     if fps_choice is not None:
         fps_norm = str(fps_choice).strip().lower()
@@ -1524,6 +1544,7 @@ def main():
         run = subprocess.Popen([str(args.host), str(module), *game_args], env=env, stdout=subprocess.PIPE,
                                text=True, errors="replace")
         missing = None
+        loaded = {}  # the game's CRO modules this run, by name: where the host placed them
         saved = None
         saved_code = None
         jump = None
@@ -1538,6 +1559,8 @@ def main():
                 missing = int(m.group(1), 16)
             if m := re.search(r"stopped after \d+ frames: module (\S+) saved for translation", line):
                 saved = m.group(1)
+            if m := re.search(r"ldr:ro: module (\S+) loaded at ([0-9a-f]{8})", line):
+                loaded[m.group(1)] = int(m.group(2), 16)
             if m := re.search(r"stopped after \d+ frames: code (\S+) saved for translation", line):
                 saved_code = m.group(1)
         code_returned = run.wait()
@@ -1574,12 +1597,26 @@ def main():
             env["CTRN_MODULES_REBUILT"] = ";".join(filter(None, [env.get("CTRN_MODULES_REBUILT"), saved]))
             build()
             continue
+        # in a CRO module of the RomFS, translated with the game: a hint <module>+<offset> (3dsrecomp, apply_module_hints)
+        # shortcut: the module placed nearest below it taken as its owner (modules have no size here); upgrade if two
+        # modules ever leave a gap a missing address falls in
+        if missing is not None and not text_start <= missing < text_start + text_pages * 0x1000 and \
+                (owners := [(base, name) for name, base in loaded.items() if base <= missing < base + 0x1000000]):
+            base, name = max(owners)
+            hint = f"{name}+{missing - base:08X}"
+            if hint in hints.read_text().split():
+                sys.exit(f"[ctrn] {hint} is a hint already and still not translated: 3dsrecomp needs a fix")
+            print(f"[ctrn] {missing:08X} was not translated: {hint} added to the hints, rebuilding", flush=True)
+            with hints.open("a") as f:
+                f.write(hint + "\n")
+            build()
+            continue
         if missing is None or not text_start <= missing < text_start + text_pages * 0x1000:
             if missing is not None:
                 print(f"[ctrn] {missing:08X} is outside the game's code (a loaded module, data): no hint for it",
                       flush=True)
             sys.exit(code_returned)
-        if missing in [int(word, 16) for word in hints.read_text().split()]:
+        if missing in [int(word, 16) for word in hints.read_text().split() if "+" not in word]:
             sys.exit(f"[ctrn] {missing:08X} is a hint already and still not translated: 3dsrecomp needs a fix")
         print(f"[ctrn] {missing:08X} was not translated: added to the hints, rebuilding", flush=True)
         with hints.open("a") as f:

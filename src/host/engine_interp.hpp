@@ -3,6 +3,7 @@
 #include "memory.hpp"
 
 #include <array>
+#include <memory>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -46,6 +47,7 @@ public:
   uint32_t subframes() const { return subframes_.load(std::memory_order_relaxed); }
   void set_target_hz(double hz);
   bool enabled() const { return target_hz_.load(std::memory_order_relaxed) > 0.0; }
+  void request_reset() { reset_requested_.store(true, std::memory_order_relaxed); } // a save state put back
   void mark_used_by_game() { used_by_game_.store(true, std::memory_order_relaxed); }
   bool used_by_game() const { return used_by_game_.load(std::memory_order_relaxed); }
   bool active() const { return enabled() && in_frame_; }
@@ -64,9 +66,13 @@ public:
   void set_exact(bool on) { exact_ = on; }
   // a step whose images the game draws itself: the lists are not paired by rank any more (left on by a replayed step
   // before it, the pairing placed the matrices of the images drawn a second time, one step late)
-  void drawn_by_game() { cmdlist_mode_ = false, palettes_only_ = false, but_matrices_ = false; }
+  void drawn_by_game() { cmdlist_mode_ = false, palettes_only_ = false, but_matrices_ = false, vectors_only_ = false; }
   // the game draws each image and the lists run go through the list pass for their bone palettes only (native 51, 8)
-  void drawn_by_game_palettes() { cmdlist_mode_ = true, palettes_only_ = true, but_matrices_ = false, pure_replay_ = false; }
+  void drawn_by_game_palettes() { cmdlist_mode_ = true, palettes_only_ = true, but_matrices_ = false, vectors_only_ = false, pure_replay_ = false; }
+  // the game draws each image, every matrix and palette placed by the natives, and the list pass blends only what the
+  // game writes once a step that no native sees: the 1-2 vec4 uniforms (fades), the panel blocks and the vertex arrays
+  // (native 51, 11: Level-5's Yo-kai Watch, its fades a colour sent once a step)
+  void drawn_by_game_vectors() { drawn_by_game_palettes(), but_matrices_ = true, vectors_only_ = true; }
   // the same, the list pass blending all but the 3x4 and 4x4 matrices (native 51, 9): the vertex arrays, vectors and
   // panel blocks the game writes once a step (Mario Party The Top 100's ropes), and the matrices the game copies into
   // its list itself (a one-bone palette, its size a 3x4's); the ones the natives write are theirs to place
@@ -111,6 +117,8 @@ public:
   // still had its list to start, and the game, waiting for the next one, lost a whole refresh all the same.
   // the game's override draws the bottom screen at a step's last image only (native 75): the host shows the last
   // bottom picture made, not the one of the buffers the game swaps to
+  // the game's step, as many refreshes long (native 81): its rate from the next step on, not measured
+  void set_step_refreshes(uint32_t q) { told_q_ = q; }
   void set_bottom_kept() { bottom_kept_.store(true, std::memory_order_relaxed); }
   bool bottom_kept() const { return enabled() && bottom_kept_.load(std::memory_order_relaxed); }
   // the game's override puts each image back in the buffers the game will swap to a step later (native 54, r0 = 7):
@@ -177,6 +185,13 @@ public:
   // Called by Gsp::run_ring() right before/after pn_command_list() with the physical address.
   bool cmdlist_begin(uint32_t phys_addr, uint32_t size);
   void cmdlist_end();
+  // the memory a patched list needs put back, taken to be put back after its run elsewhere (the GPU worker)
+  struct Restore {
+    std::vector<std::array<uint32_t, 3>> spans; // physical address, offset in blob, size
+    std::vector<uint8_t> blob;
+  };
+  std::shared_ptr<Restore> cmdlist_take();
+  void cmdlist_restore(const Restore& r);
 
   // Called right before procDraw_() for sub-frame `sub` of `count`.
   // Temporarily patches active Camera matrices in guest RAM when !is_last so lights, billboards, and culling
@@ -314,6 +329,7 @@ private:
   bool step_told_ = false; // this game's override calls step_waiting()
   std::atomic<bool> bottom_kept_{false}, top_made_{false};
   float told_ms_ = 0;
+  uint32_t told_q_ = 0;
   uint32_t told_counted_ = 0, told_needed_ = 0; // the game's own count of refreshes since its last step, and a step's
   std::atomic<int64_t> told_ns_{0};
   std::atomic<int64_t> refresh_due_ns_{0}, refresh_period_ns_{0};
@@ -344,11 +360,13 @@ private:
   bool noted() const { return is_last_ || exact_; }
   std::vector<float> tick_alphas_;
   bool hidden_last_ = false, prev_hidden_ = false;
+  int shown_sub_ = -1; // the step's last image shown, -1 at the step's start
   double display_phase_ = 0.0; // where the display's next refresh falls in the next step (of a step); 0: not yet
   uint32_t plan_tick(bool single);
   bool cmdlist_mode_ = false;
   bool palettes_only_ = false; // the list pass blends the bone palettes only, the rest placed by the game's draw
   bool but_matrices_ = false;  // with palettes_only_: the list pass blends all but the matrices the natives placed
+  bool vectors_only_ = false;  // with but_matrices_: no matrix nor palette blended by the list pass (native 51, 11)
   std::atomic<bool> hold_step_{false}; // set_hold_step (read by the pacer's thread)
   std::unordered_set<uint32_t> placed_at_; // but_matrices_: where in the list (physical) the natives put this image's matrices
   bool placed_by_step_ = false;            // set_placed_by_step: placed_at_ holds the whole step's
@@ -539,6 +557,9 @@ private:
   Clock::time_point next_present_{};
   double tick_period_s_ = 1.0 / 30.0;
   double ema_sub_s_ = 0.004;
+#if defined(__ANDROID__)
+  bool island_tour_ = false;
+#endif
   uint64_t ticks_ = 0;
   uint64_t subframes_drawn_ = 0;
   uint64_t subframes_skipped_ = 0;

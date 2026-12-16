@@ -1,4 +1,5 @@
 #include "csnd.hpp"
+#include "savestate.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -425,6 +426,29 @@ bool Csnd::handle(Thread&, uint32_t* c) {
     return true;
   default: return false; // 0x0004 PlaySoundDirectly
   }
+}
+
+// ---- save states ----
+
+void Csnd::collect(Writer& w) { w.id(mutex_), w.id(block_); }
+
+void Csnd::save(Writer& w) {
+  const auto at = w.begin("CSND");
+  w.put(w.id_of(mutex_.get())), w.put(w.id_of(block_.get()));
+  w.put(channels_), w.put(mask_register_), w.put(capture_mask_register_), w.raw(capture_used_, sizeof capture_used_);
+  w.put(master_offset_), w.put(channel_offset_), w.put(capture_offset_), w.put(channel_mask_), w.put(capture_mask_);
+  w.put(uint8_t(fade_scheduled_)), w.put(fade_step_), w.put(fade_wait_us_);
+  w.end(at);
+}
+
+bool Csnd::load(Reader& r) {
+  if (!r.section("CSND")) return false;
+  mutex_ = r.object_as<Mutex>(r.get<uint32_t>()), block_ = r.object_as<SharedMemory>(r.get<uint32_t>());
+  r.raw(channels_, sizeof channels_), r.get(mask_register_), r.get(capture_mask_register_), r.raw(capture_used_, sizeof capture_used_);
+  r.get(master_offset_), r.get(channel_offset_), r.get(capture_offset_), r.get(channel_mask_), r.get(capture_mask_);
+  fade_scheduled_ = r.get<uint8_t>();
+  r.get(fade_step_), r.get(fade_wait_us_);
+  return r.section_done("CSND");
 }
 
 } // namespace host

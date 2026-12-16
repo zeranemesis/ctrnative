@@ -1,4 +1,5 @@
 #include "gsp.hpp"
+#include "savestate.hpp"
 #include "profiler.hpp"
 #include "trace.hpp"
 
@@ -264,6 +265,7 @@ void Gsp::work() {
   }
   int64_t hint_ns = 0;
   int hint_lists = 0;
+  const bool per_image = std::getenv("CTRN_MPIT_DIRECT") != nullptr;
 #endif
   for (;;) {
     Job job;
@@ -281,7 +283,8 @@ void Gsp::work() {
 #endif
       static const int look_us = std::getenv("CTRN_GPU_WORKER_LOOK_US") ? std::atoi(std::getenv("CTRN_GPU_WORKER_LOOK_US")) : usual_look_us;
       for (const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(look_us);
-           pending_.load(std::memory_order_relaxed) == 0 && std::chrono::steady_clock::now() < until;)
+           pending_.load(std::memory_order_relaxed) == 0 && !image_over_.load(std::memory_order_relaxed) &&
+           std::chrono::steady_clock::now() < until;)
         std::this_thread::yield();
       std::unique_lock<std::mutex> hold(jobs_mutex_);
       jobs_wake_.wait(hold, [&] { return !jobs_.empty() || leaving_.load(); });
@@ -311,11 +314,21 @@ void Gsp::work() {
       waited += std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
     }
     execute(job);
+    if (job.put_back) engine_interp_->cmdlist_restore(*job.put_back);
     if (log) pn_unlock(engine_);
 #if defined(__ANDROID__)
-    if (hint_session) { // every 7 lists (about an image): the time they took
-      hint_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - hint_from).count();
-      if (job.id == 0x01 && ++hint_lists == 7) hint_report(hint_session, std::max<int64_t>(hint_ns, 1)), hint_ns = 0, hint_lists = 0;
+    if (hint_session) {
+      const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - hint_from).count();
+      hint_ns += elapsed;
+      const bool top = job.id == 3 && !job.skip && !job.right && job.d[3] == 0x019000F0u;
+      if (job.id == 1) ++hint_lists;
+      // Island Tour submits dozens of short lists per image. Count the work
+      // between top transfers, with a bound for offscreen-only sequences.
+      if (per_image ? (top || hint_lists >= 96) : hint_lists == 7) {
+        hint_report(hint_session, std::max<int64_t>(hint_ns, 1));
+        hint_ns = 0;
+        hint_lists = 0;
+      }
     }
 #endif
     if (log) {
@@ -497,9 +510,15 @@ void Gsp::run_ring() {
     case 0x01: { // ProcessCommandList(address, size)
       const uint32_t cva = d[0] & ~7u, csz = d[1] & ~3u;
       if (trace::on()) trace::submitted(m, cva, csz);
-      // a list the engine mode patches in the game's memory around its run: at once, the memory put back after
-      if (engine_interp_ && engine_interp_->cmdlist_mode()) drain(), at_once = true;
+      // a list the engine mode patches in the game's memory around its run: the worker idle first (none of its lists
+      // read while this one is patched), then run by the worker, which puts the memory back after it and before the
+      // list's interrupt, as the console's GPU reads a list while the game goes on (the game's thread did all its
+      // lists itself before: half its time in Mario Party: The Top 100 on the AYN Thor, the worker idle meanwhile).
+      // CTRN_LIST_AT_ONCE=1: on the game's thread as before.
+      static const bool lists_at_once = std::getenv("CTRN_LIST_AT_ONCE") != nullptr;
+      if (engine_interp_ && engine_interp_->cmdlist_mode()) drain(), at_once = at_once || lists_at_once;
       patched = engine_interp_ && engine_interp_->cmdlist_begin(physical(cva), csz);
+      if (patched && !at_once) job.put_back = engine_interp_->cmdlist_take();
       if (patched || !engine_interp_ || !engine_interp_->in_intermediate()) dirty_since_transfer_ = true;
       break;
     }
@@ -532,12 +551,25 @@ void Gsp::run_ring() {
     } else {
       {
         std::lock_guard<std::mutex> hold(jobs_mutex_);
-        jobs_.push_back(job), ++pending_;
+        jobs_.push_back(job), ++pending_, image_over_.store(false, std::memory_order_relaxed);
       }
       if (!trip_asked_.load()) trip_asked_ = trip_now();
       if (const int64_t given = trip_given_.exchange(0)) trip_[2] += trip_now() - given;
       jobs_wake_.notify_one();
     }
+  }
+}
+
+
+void Gsp::cpu_flushed(uint32_t address, uint32_t size) {
+  if (threaded_ || deferring(engine_interp_)) {
+    Job job{};
+    job.id = 0x108, job.d[0] = physical(address), job.d[1] = size;
+    { std::lock_guard<std::mutex> hold(jobs_mutex_); jobs_.push_back(job), ++pending_, image_over_.store(false, std::memory_order_relaxed); }
+    jobs_wake_.notify_one();
+  } else {
+    Timed t{kind_seconds[1]};
+    pn_cpu_flushed(engine_, physical(address), size);
   }
 }
 
@@ -618,7 +650,7 @@ bool Gsp::handle(Thread& thread, uint32_t* c) {
     if (threaded_ || deferring(engine_interp_)) { // in its place among the lists: asked for here, it waited for the list the worker was running
       Job job{};
       job.id = 0x108, job.d[0] = physical(c[1]), job.d[1] = c[2];
-      { std::lock_guard<std::mutex> hold(jobs_mutex_); jobs_.push_back(job), ++pending_; }
+      { std::lock_guard<std::mutex> hold(jobs_mutex_); jobs_.push_back(job), ++pending_, image_over_.store(false, std::memory_order_relaxed); }
       jobs_wake_.notify_one();
     } else {
       Timed t{kind_seconds[1]};
@@ -685,6 +717,31 @@ bool Gsp::handle(Thread& thread, uint32_t* c) {
   }
   default: return false;
   }
+}
+
+// ---- save states ----
+// with the kernel's lock and the worker drained (drain): its queue empty, every interrupt out
+
+void Gsp::collect(Writer& w) { w.id(block_), w.id(event_); }
+
+void Gsp::save(Writer& w) {
+  const auto at = w.begin("GSP ");
+  w.put(w.id_of(block_.get())), w.put(w.id_of(event_.get())), w.put(block_handle_);
+  w.put(uint8_t(held_)), w.put(uint8_t(force_black_)), w.put(uint8_t(dirty_since_transfer_)), w.put(made_top_);
+  w.put(made_bottom_.load()), w.put(made_top_any_.load()), w.put(made_top_right_.load());
+  w.vec(top_left_), w.vec(top_right_), w.raw(&waiting_, sizeof waiting_), w.put(has_waiting_);
+  w.end(at);
+}
+
+bool Gsp::load(Reader& r) {
+  if (!r.section("GSP ")) return false;
+  block_ = r.object_as<SharedMemory>(r.get<uint32_t>()), event_ = r.object(r.get<uint32_t>());
+  r.get(block_handle_);
+  held_ = r.get<uint8_t>(), force_black_ = r.get<uint8_t>(), dirty_since_transfer_ = r.get<uint8_t>();
+  r.get(made_top_);
+  made_bottom_ = r.get<uint32_t>(), made_top_any_ = r.get<uint32_t>(), made_top_right_ = r.get<uint32_t>();
+  r.vec(top_left_), r.vec(top_right_), r.raw(&waiting_, sizeof waiting_), r.get(has_waiting_);
+  return r.section_done("GSP ");
 }
 
 } // namespace host

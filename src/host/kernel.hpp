@@ -107,6 +107,9 @@ struct Thread : Object {
   Clock::time_point wake_at = Clock::time_point::max();
   uint32_t result0 = 0, result1 = 0; // what the blocking svc returns when it wakes
   Clock::time_point running_since{};
+  // a loop with no call, where the last looks at the scheduler found it (give_way's rest for the idle priority)
+  uint32_t spin_pc = 0, spins = 0, yields = 0;
+  Clock::time_point spun_since{};
   // threads on their own host threads (no fibers): the core is this thread's (hand_to), read without the lock by
   // wait_for_core, which looks for it a moment before sleeping when the thread's last wait was a short one (a
   // sleeping thread's wake took the AYN Thor longer than the wait itself: seven a picture, for the game's GPU
@@ -114,6 +117,20 @@ struct Thread : Object {
   std::atomic<bool> core_given{false};
   bool waits_short = false;
   uint32_t last_pc = 0; // the last address the host loop dispatched, for a bad-pc report
+  // save states: the svc it last called (what a wait returns when it wakes, put in its registers by a thread made
+  // again from a save state), whether it stopped with hand-written code on its stack (no safe point), and whether it
+  // was made again waiting (its results then in its registers when it runs)
+  uint32_t last_svc = 0;
+  bool on_hand_code = false, results_owed = false;
+  // fixed step: where it gave the core up, for what the host does when it gets it back (a thread made again does it
+  // first): 0 elsewhere, 1 a wait (block), 2 a slice spent (spend_slice); both fit its next slice (fit_slice)
+  uint8_t stopped_in = 0;
+  bool restartable = false; // stopped at an override's first question to the host: run again from its entry when made again
+  // its host registers where it last let the core go (Windows' CONTEXT), from which a save state unwinds its stack to
+  // look for hand-written code; captured only where the module has some (set_hand_code)
+  alignas(16) unsigned char stop_context[1232];
+  bool stop_captured = false;
+  uintptr_t hand_frame = 0; // the frame of hand-written code found there (an offset in its section), for the log
 };
 
 // What a service answers: the command buffer is at TLS + 0x80; returns false
@@ -153,6 +170,8 @@ public:
   std::function<bool(uint32_t address)> on_missing_code;
   // the instruction cache invalidated over [address, address + size) (svc 0x93, 0x94): code written may run now
   std::function<void(uint32_t address, uint32_t size)> on_code_written;
+  // the game's Store/FlushProcessDataCache (address, size): what its CPU wrote, for the GPU to see
+  std::function<void(uint32_t address, uint32_t size)> on_cache_flushed;
   bool game_code(uint32_t address) const { return address >= code_.text && address < code_.end; }
   // what the game asked of the 3DS system: svcs by number and return address,
   // service requests by service and command (what is left to make native)
@@ -204,7 +223,10 @@ public:
   // what the more urgent threads do meanwhile (the GPU's interrupts it brings, handled at once; the sound thread they
   // held up a whole audio frame lost a buffer's end, Pokémon X's stream then added a buffer still queued: a frozen
   // game). Less urgent threads still move time on (one polling memory waits for it)
-  void set_time_still(const Thread* drawing) { time_still_ = drawing; }
+  // `self`, the thread asking (the drawing one): its slice so far is charged as it ran, still or not; charged at the
+  // slice's end by what held then, an image's whole drawing was (Pokémon Super Mystery Dungeon: steps of one refresh
+  // became two, 795 steps in 1500 refreshes against 855)
+  void set_time_still(const Thread* drawing, Thread& self);
   bool still_for(const Thread& t) const { return time_still_ && t.priority <= time_still_->priority; }
   // the percentage of the system core the application's threads may have (APT SetAppCpuTimeLimit), with the lock
   uint32_t core1_limit = 0;
@@ -215,6 +237,22 @@ public:
   // runs guest code that calls no svc to its return, on the host's thread, in the game's memory (Rosalina's code
   // Luma runs in its own process: the function unpacking a plugin); false when it cannot (no code, an svc)
   bool call(uint32_t function, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t& result);
+
+  // save states (savestate.hpp). The module's hand-written code: a thread stopped with it on its stack holds state
+  // only that C code has, so no save state is taken while one is (a thread made again starts from its registers).
+  void set_hand_code(uintptr_t begin, uintptr_t end) { hand_begin_ = begin, hand_end_ = end; }
+  uint64_t elapsed_ns() const { return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(now() - start_).count()); }
+  bool save_states() const { return hand_end_ != 0 && fibers_; }
+  // with the lock: no game thread runs from the next switch on, once none is in hand-written code when `safe`; true
+  // once that is so (false past the limit, or the run stopped); thaw lets them run again
+  // keep: not there yet, the freeze stays asked for (the threads go on and stop at their next safe places; fixed step,
+  // where no thread runs while the host waits here)
+  bool freeze(std::unique_lock<std::mutex>& lock, bool safe, std::chrono::milliseconds limit, bool keep = false);
+  void thaw();
+  void say_unsafe() const; // the log: which threads were in hand-written code, and where
+  void collect(class Writer& w); // its objects named, before the others'
+  void save(class Writer& w);    // the objects all named, then its own state (frozen, with the lock)
+  bool load(class Reader& r);    // the same back; the threads made again (frozen, with the lock)
 
 private:
   friend struct Callbacks;
@@ -244,6 +282,12 @@ private:
   void virtual_keeper(std::unique_lock<std::mutex>& lock);
   Clock::time_point now() const; // the host's clock, or the game's virtual one
   void map_tls(Thread& thread);
+  uintptr_t hand_begin_ = 0, hand_end_ = 0;
+  bool hand_code_on_stack(const Thread& thread) const;
+  void note_stop(Thread& self);
+  std::atomic<int> freeze_{0}; // 0 none, 1 any moment, 2 a safe one (save states); read by svc 0xF0 without the lock
+  bool freeze_ready() const;
+  std::condition_variable frozen_;
 
   Memory& memory_;
   const Module& module_;
@@ -296,6 +340,7 @@ private:
   bool holding_ = false; // fixed step: the running thread spent its slice up to the host's target and waits for it
   bool host_turn_ = false; // fixed step: the host's target reached, the host at its turn; no game thread gets the core
   const Thread* time_still_ = nullptr; // set_time_still
+  uint32_t still_sleeps_ = 0; // the sleeps not slept in this image added between two steps (SleepThread)
   std::condition_variable reached_;
   Clock::time_point idle_since_{};
   Clock::time_point keeper_until_ = Clock::time_point::max(); // when the real-time timekeeper wakes by itself

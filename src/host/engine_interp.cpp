@@ -16,6 +16,9 @@
 namespace host {
 
 EngineInterp::EngineInterp(Memory& memory) : memory_(memory) {
+#if defined(__ANDROID__)
+  island_tour_ = std::getenv("CTRN_MPIT_DIRECT") != nullptr;
+#endif
   if (const char* thz = std::getenv("CTRN_ENGINE_TICK_HZ")) {
     const double v = std::atof(thz);
     if (v >= 15.0 && v <= 120.0) native_tick_hz_ = v;
@@ -214,6 +217,20 @@ void EngineInterp::interp_mtx34(const Mtx34& a, const Mtx34& b, float alpha, flo
       return;
     }
   }
+  // a 2D picture on whole pixels (no turn, its size and x, y whole numbers at both steps): on its way, on whole pixels
+  // still (Mini-Land's hint text, 128 x 32, rising a pixel every third step: at 106.4 its letters showed grey)
+  const auto on_pixels = [](const float (*m)[4]) {
+    for (int i = 0; i < 3; ++i)
+      for (int k = 0; k < 4; ++k)
+        if ((k < 3 && k != i && m[i][k] != 0.0f) || ((i < 2 || k < 3) && m[i][k] != std::floor(m[i][k]))) return false;
+    return true;
+  };
+  if (on_pixels(a.m) && on_pixels(b.m) && a.m[0][0] == b.m[0][0] && a.m[1][1] == b.m[1][1] && a.m[2][2] == b.m[2][2]) {
+    std::memcpy(out, b.m, sizeof a.m);
+    for (int i = 0; i < 3; ++i) out[i][3] = a.m[i][3] + (b.m[i][3] - a.m[i][3]) * alpha;
+    out[0][3] = std::round(out[0][3]), out[1][3] = std::round(out[1][3]); // its depth as it goes
+    return;
+  }
   if (a.rigid && b.rigid && a.mirrored == b.mirrored) {
     float dotq = std::fabs(a.q.x * b.q.x + a.q.y * b.q.y + a.q.z * b.q.z + a.q.w * b.q.w);
     if (dotq < 0.50f) { // > 120 deg jump = camera cut or actor respawn -> snap cleanly
@@ -325,6 +342,14 @@ uint32_t EngineInterp::tick_start(bool cmdlist_mode) {
     active_baked_patches_.clear();
   }
   const auto now = Clock::now();
+  // the game's own word on its step's length (native 81: 1 to 3 refreshes), taken at once, in fixed step too: Fire
+  // Emblem Awakening's menus step 30 times a second, its map 60; measured, the change came 24 steps late, never in
+  // fixed step, and on Android not at all to a slower rate than the one it started with
+  if (told_q_ >= 1 && told_q_ <= 3 && static_cast<int>(60.0 / native_tick_hz_ + 0.5) != static_cast<int>(told_q_)) {
+    native_tick_hz_ = 60.0 / told_q_;
+    image_cap_ = 0, single_steps_ = 0, same_q_ = 0;
+    set_target_hz(target_hz());
+  }
   if (ticks_ > 0 && !fixed_step_) {
     const double dt = std::chrono::duration<double>(now - tick_time_).count();
     if (dt > 0.008 && dt < 0.050) tick_period_s_ = std::clamp(tick_period_s_ * 0.85 + dt * 0.15, 0.0120, 0.0360);
@@ -337,7 +362,7 @@ uint32_t EngineInterp::tick_start(bool cmdlist_mode) {
     // end (its last image done a refresh before): one the host was too slow for is no other rate.
     // CTRN_ENGINE_TICK_FIXED=1: the rate it was started with, always.
     static const bool tick_fixed = std::getenv("CTRN_ENGINE_TICK_FIXED") != nullptr;
-    if (exact_ && !tick_fixed && dt < 0.25) {
+    if (exact_ && !tick_fixed && !told_q_ && dt < 0.25) {
       const int64_t period_ns = refresh_period_ns_.load(std::memory_order_relaxed);
       const double refresh_s = period_ns > 0 ? static_cast<double>(period_ns) * 1e-9 : 1.0 / 59.834;
       const int q = static_cast<int>(dt / refresh_s + 0.5), now_q = static_cast<int>(60.0 / native_tick_hz_ + 0.5);
@@ -535,10 +560,25 @@ uint32_t EngineInterp::plan_tick(bool single) {
           image_cap_ < std::max(1u, (full * 2 + 2) / 3))
         image_cap_ = std::max(1u, (full * 2 + 2) / 3), single_steps_ = static_cast<uint32_t>(native_tick_hz_ + 0.5); // back up by one level
     }
-    if (tick_alphas_.size() > image_cap_) tick_alphas_.erase(tick_alphas_.begin(), tick_alphas_.end() - image_cap_);
+    if (tick_alphas_.size() > image_cap_) {
+#if defined(__ANDROID__)
+      if (island_tour_ && image_cap_ > 1) {
+        // Space the surviving poses across the step instead of keeping
+        // only its tail (e.g. 1/2, 1 instead of 3/4, 1 at two images).
+        tick_alphas_.resize(image_cap_);
+        for (uint32_t k = 0; k < image_cap_; ++k)
+          tick_alphas_[k] = static_cast<float>(k + 1) / image_cap_;
+      } else
+#endif
+        tick_alphas_.erase(tick_alphas_.begin(), tick_alphas_.end() - image_cap_);
+    }
   }
   if (tick_alphas_.empty()) tick_alphas_.push_back(1.0f);
   else if (tick_alphas_.back() >= 0.98f) tick_alphas_.back() = 1.0f;
+  else if (single_steps_ == 0) // no refresh at the step's end: the last one an image between the two steps as the others, the
+    // step's own drawn after it, not shown (shown at 0.83 of the step, Gates to Infinity's walk was a pixel ahead there
+    // and still at the next step's first; while the images are capped, as before)
+    tick_alphas_.push_back(1.0f), hidden_last_ = true;
   return static_cast<uint32_t>(tick_alphas_.size());
 }
 
@@ -792,9 +832,20 @@ void EngineInterp::subframe_present(int mode) {
   }
   shown_tick_ = mode > 0 && mode != 3 ? image_tick_ : prev_image_tick_;
   ++subframes_drawn_;
-  if (mode == 2 && !palettes_only_) pure_replay_ = true; // a list drawn again for each image is no replay
+  // Island Tour presents a freshly drawn list via mode 7 (mapped to 2).
+  // Its vertices and textures can change between images of a single step.
+  if (mode == 2 && !palettes_only_) {
+#if defined(__ANDROID__)
+    pure_replay_ = !island_tour_;
+#else
+    pure_replay_ = true;
+#endif
+  }
   // the step's last image when no refresh of the display falls on it: drawn, never shown
-  const bool hidden = is_last_ && hidden_last_;
+  // shown all the same when the images just before it were given up (skipped to the last, or not drawn: London 2012's match,
+  // 2 images of 5 fit): hidden, the screen kept the step's second image for three refreshes
+  const bool hidden = is_last_ && hidden_last_ && shown_sub_ + 2 >= static_cast<int>(cur_count_);
+  shown_sub_ = is_last_ ? -1 : static_cast<int>(cur_sub_idx_);
   if (mode > 0 && mode != 3) {
     if (on_present_ && !hidden) on_present_(alpha_, is_last_, mode);
   } else {
@@ -873,7 +924,11 @@ uint64_t EngineInterp::subframe_pace(bool& skip_to_last, bool by_first_refresh) 
   }
   static const bool no_projection = std::getenv("CTRN_TEST_NO_PROJECTION") != nullptr; // a test's switch
   (void)ends_s, (void)by_s, (void)no_projection; // kept for the log: giving images up on this estimate dropped ones that fitted
-  const bool too_many = left >= 2 && elapsed_s + left * ema_sub_s_ > tick_period_s_ + 0.0025;
+  // Given up when the next image and the step's own would not end in time, not when all those left would not: the
+  // ones that fit are made first (Animal Crossing walking, an image 6 ms instead of 4 for a moment: 7 ms into the step
+  // with 5 left, all those between were given up where 3 fitted; 170 steps of 2 images in 263 s). CTRN_TOO_MANY_ALL=1: all.
+  static const bool all_left = std::getenv("CTRN_TOO_MANY_ALL") != nullptr;
+  const bool too_many = left >= 2 && elapsed_s + (all_left ? left : 2u) * ema_sub_s_ > tick_period_s_ + 0.0025;
   // CTRN_BUDGET_REFRESH_US=n: the images left given up when they would end later than n microseconds after the
   // refresh that ends the step (negative: before it). For a game whose update comes before its images and whose
   // images are long (each waits for the GPU): it starts counting late and the guard above lets them through. Set
@@ -1296,6 +1351,15 @@ bool EngineInterp::write_mtx34_cmd(uint32_t dst, uint32_t src, uint32_t header, 
   if (but_matrices_) placed_at_.insert(memory_.to_physical(dst));
   float cur[3][4];
   memory_.read(src, cur, sizeof cur);
+#if defined(__ANDROID__)
+  // Island Tour EUR: the material routine at 0x207038 sends a texture
+  // transform. A change of atlas row (e.g. 7/8 -> 0) is discrete. Blending
+  // across rows made the spectators and the characters' faces jump.
+  if (island_tour_ && lr == 0x002075F4u) {
+    write_pica_mtx34_cmd(memory_, dst, header, cur);
+    return true;
+  }
+#endif
   const bool heap = key || is_heap_addr(src, sp);
   if (key) src = key; // followed by the name given, not by where its copy lies
   const uint64_t at = heap ? mtx34_key(src) : 0;
@@ -1815,6 +1879,9 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
   };
   static thread_local std::vector<MovedM34> moved_m34;
   moved_m34.clear();
+  // the earlier ones found again as they were (a matrix that did not move): no other's to take (below)
+  static thread_local std::vector<uint64_t> kept_m34;
+  kept_m34.clear();
 
   auto is_affine_row3 = [](const float r[4]) {
     return std::fabs(r[0]) < 1e-4f && std::fabs(r[1]) < 1e-4f && std::fabs(r[2]) < 1e-4f &&
@@ -1889,7 +1956,9 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
       const uint32_t samples = std::min(nverts, 32u);
       for (uint32_t s = 0; s < samples; ++s) {
         const uint8_t* p = cur + uint64_t{s} * nverts / samples * stride;
-        for (uint32_t b = 0; b < size; ++b) h = (h ^ p[b]) * 0x100000001B3ull;
+        uint32_t b = 0; // by words (a quarter of the multiplies): only ever compared with itself a step later
+        for (uint32_t w; b + 4u <= size; b += 4u) std::memcpy(&w, p + b, 4), h = (h ^ w) * 0x100000001B3ull;
+        for (; b < size; ++b) h = (h ^ p[b]) * 0x100000001B3ull;
       }
       const bool moved = prev->phys != phys || (prev->hash && prev->hash != h);
       if (g_moved_dbg_on && record_curr) ++g_moved_dbg[6u << 8 | (prev->phys != phys ? 2u : moved ? 1u : 0u)][0];
@@ -2075,7 +2144,10 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
           else vr[r - 0x200u] = (vr[r - 0x200u] & ~bits) | ((k ? ws[i + 1u + k] : first) & bits);
         }
       }
-      if (reg == 0x2C0u) {
+      // a command writing 0x2C0 on to 0x2C1.. (consecutive): the index, then the data (Donkey Kong Country Returns 3D's
+      // [index, 0x804F02C0, a vec4] for each row of its matrices): the data as a write of 0x2C1
+      const bool lead = reg == 0x2C0u && consec && extra >= 3u && extra <= 8u;
+      if (reg == 0x2C0u && !lead) {
         cur_f32 = (first >> 31) != 0;
         cur_reg = first & 0xFFu;
       } else if (reg == 0x22Eu || reg == 0x22Fu) {
@@ -2094,15 +2166,18 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
           }
         }
         if (jumped) break;
-      } else if (reg >= 0x2C1u && reg <= 0x2C8u && (!consec || (reg + extra <= 0x2C8u))) {
-        const uint32_t nwords = extra + 1u;
+      } else if (lead || (reg >= 0x2C1u && reg <= 0x2C8u && (!consec || (reg + extra <= 0x2C8u)))) {
+        if (lead) cur_f32 = (first >> 31) != 0, cur_reg = first & 0xFFu;
+        const uint32_t nwords = lead ? extra : extra + 1u;
+        const uint32_t dfirst = lead ? ws[i + 2u] : first; // the data's first word; word k after it at ws[dbase + k]
+        const uint32_t dbase = lead ? i + 2u : i + 1u;
         const bool is_f24 = !cur_f32;
         const uint32_t wpr = is_f24 ? 3u : 4u;
         const uint32_t nvec4 = (nwords % wpr == 0u) ? (nwords / wpr) : 0u;
-        const bool mtx_ours = !palettes_only_ || (but_matrices_ && !placed_at_.count(cur_phys + static_cast<uint32_t>(i * 4u)));
+        const bool mtx_ours = !palettes_only_ || (but_matrices_ && !vectors_only_ && !placed_at_.count(cur_phys + static_cast<uint32_t>(i * 4u)));
         const bool is_m34 = mtx_ours && (nvec4 == 3u);
         const bool is_m44 = mtx_ours && (nvec4 == 4u);
-        const bool is_pal = (nvec4 >= 6u && nvec4 <= 96u && (nvec4 % 3u) == 0u);
+        const bool is_pal = !vectors_only_ && (nvec4 >= 6u && nvec4 <= 96u && (nvec4 % 3u) == 0u);
         const bool is_vec = (!palettes_only_ || but_matrices_) && (vec_mask & 1) && (nvec4 == 1u || nvec4 == 2u);
         const bool is_blk = (!palettes_only_ || but_matrices_) && (vec_mask & 4) && !is_f24 && nvec4 >= 5u && nvec4 <= 32u && !is_pal;
         if (g_moved_dbg_on && build_cache && !(is_m34 || is_m44 || is_pal || is_vec || is_blk)) ++g_moved_dbg[4u << 8 | (nwords & 0xFFu)][1];
@@ -2115,15 +2190,15 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
             base_key = (base_key ^ (address & 0x0FFFFFFFu)) * 0x9E3779B97F4A7C15ull;
           const uint32_t ord = cl_seq_.next_seq(base_key);
           const uint64_t key = base_key ^ (uint64_t{ord} * 0x9E3779B97F4A7C15ull);
-          const uint32_t phys_w0 = cur_phys + static_cast<uint32_t>(i * 4u);
-          const uint32_t phys_rest = cur_phys + static_cast<uint32_t>((i + 2u) * 4u);
+          const uint32_t phys_w0 = cur_phys + static_cast<uint32_t>((lead ? dbase : dbase - 1u) * 4u);
+          const uint32_t phys_rest = cur_phys + static_cast<uint32_t>((dbase + 1u) * 4u);
 
           auto decode_rows = [&](float* out_rows) {
             if (is_f24) {
               for (uint32_t r = 0; r < nvec4; ++r) {
-                const uint32_t s0 = (r == 0u) ? first : ws[i + 1u + r * 3u];
-                const uint32_t s1 = ws[i + 1u + r * 3u + 1u];
-                const uint32_t s2 = ws[i + 1u + r * 3u + 2u];
+                const uint32_t s0 = (r == 0u) ? dfirst : ws[dbase + r * 3u];
+                const uint32_t s1 = ws[dbase + r * 3u + 1u];
+                const uint32_t s2 = ws[dbase + r * 3u + 2u];
                 out_rows[r * 4u + 0u] = decode_f24(s2 & 0xFFFFFFu);
                 out_rows[r * 4u + 1u] = decode_f24(((s1 & 0xFFFFu) << 8) | (s2 >> 24));
                 out_rows[r * 4u + 2u] = decode_f24(((s0 & 0xFFu) << 16) | (s1 >> 16));
@@ -2134,7 +2209,7 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
             for (uint32_t r = 0; r < nvec4; ++r) {
               for (uint32_t c = 0; c < 4u; ++c) {
                 const uint32_t widx = r * 4u + (3u - c);
-                const uint32_t w = (widx == 0u) ? first : ws[i + 1u + widx];
+                const uint32_t w = (widx == 0u) ? dfirst : ws[dbase + widx];
                 std::memcpy(&out_rows[r * 4u + c], &w, 4);
               }
             }
@@ -2146,6 +2221,7 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
             const Mtx34* prev = !is_last_ ? prev_cl_mtx34_.find(key) : nullptr;
             if (prev && std::memcmp(prev->m, cur, sizeof cur) == 0) {
               // Static matrix: copy already-decomposed Mtx34 directly into curr_cl_mtx34_ (0 decompose!)
+              kept_m34.push_back(key);
               ++cmdlist_hits_;
               ++hits_in_pass;
               if (record_curr) curr_cl_mtx34_.emplace_or_assign(key, *prev);
@@ -2394,6 +2470,14 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
     auto earlier = [&](uint64_t base, int ord) -> const Mtx34* {
       return ord < 0 ? nullptr : prev_cl_mtx34_.find(base ^ (uint64_t(static_cast<uint32_t>(ord)) * kOrd));
     };
+    std::sort(kept_m34.begin(), kept_m34.end());
+    // one of another order: not one still there as it was (an object appearing next to one that stayed: Gates to
+    // Infinity's dungeon, a new one drawn sliding from the next square, a dark streak)
+    auto earlier_free = [&](uint64_t base, int ord) -> const Mtx34* {
+      return ord < 0 || std::binary_search(kept_m34.begin(), kept_m34.end(), base ^ (uint64_t(static_cast<uint32_t>(ord)) * kOrd))
+                 ? nullptr
+                 : earlier(base, ord);
+    };
     auto apart = [](const float a[3][4], const float b[3][4], const float* less = nullptr) {
       const float dx = a[0][3] - b[0][3] - (less ? less[0] : 0.0f), dy = a[1][3] - b[1][3] - (less ? less[1] : 0.0f),
                   dz = a[2][3] - b[2][3] - (less ? less[2] : 0.0f);
@@ -2439,7 +2523,7 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
           float best = INFINITY;
           int best_ord = 0;
           for (int k = -8; k <= 8; ++k)
-            if (const Mtx34* other = earlier(base, static_cast<int>(m.ord) + k))
+            if (const Mtx34* other = earlier_free(base, static_cast<int>(m.ord) + k))
               if (const float d = apart(m.cur, other->m); d < best) prev = other, best = d, best_ord = static_cast<int>(m.ord) + k;
           if (prev && best > 0.25f * room(base, best_ord, *prev)) prev = nullptr;
           for (size_t o = n > from + 16 ? n - 16 : from; prev && o < to && o <= n + 16; ++o) // another that moved (of the places around) is nearer to it: theirs
@@ -2490,6 +2574,20 @@ void EngineInterp::cmdlist_end() {
   }
   saved_cmdlist_spans_.clear();
   saved_cmdlist_blob_.clear();
+}
+
+std::shared_ptr<EngineInterp::Restore> EngineInterp::cmdlist_take() {
+  auto r = std::make_shared<Restore>();
+  r->spans.reserve(saved_cmdlist_spans_.size());
+  for (const auto& s : saved_cmdlist_spans_) r->spans.push_back({s.phys, s.offset, s.size});
+  r->blob.swap(saved_cmdlist_blob_);
+  saved_cmdlist_spans_.clear();
+  return r;
+}
+
+void EngineInterp::cmdlist_restore(const Restore& r) {
+  for (auto it = r.spans.rbegin(); it != r.spans.rend(); ++it)
+    if (uint8_t* ptr = memory_.physical((*it)[0], (*it)[2])) std::memcpy(ptr, r.blob.data() + (*it)[1], (*it)[2]);
 }
 
 void EngineInterp::report() const {

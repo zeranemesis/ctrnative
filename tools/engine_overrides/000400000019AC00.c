@@ -82,7 +82,9 @@ RECOMP_OVERRIDE(0x0010A6D8) {
         return;
     }
 
-    ctx->r[0] = 2u; /* 2: drawn by the game, one image per refresh of the display, each matrix placed as sent */
+    /* 11: drawn by the game, each matrix placed as sent, the lists' colours sent once a step (the fades) blended by the
+     * host in each list run (frozen a step at a time with 2) */
+    ctx->r[0] = 11u;
     ctx->r[12] = 51u;
     SVC(0x0010A6D8u, 0xF0u);
     const uint32_t count = ctx->r[0] ? ctx->r[0] : 1u;
@@ -98,9 +100,7 @@ RECOMP_OVERRIDE(0x0010A6D8) {
         ctx->r[0] = app, ctx->r[1] = mask;
         const int ok = ykw_run(ctx, 0x0010A6D8u, RECOMP_ORIGINAL(0x0010A6D8));
         g_ykw_draw = 0u;
-        ctx->r[12] = 53u;
-        SVC(0x0010A6D8u, 0xF0u);
-        if (!ok) return;
+        if (!ok) { ctx->r[12] = 53u; SVC(0x0010A6D8u, 0xF0u); return; }
 
         /* ready, run, waited for, shown (the renderer's wait before and after the run, then the graphics' vt+0x1C) */
         if (!ykw_call(ctx, 0x0022F07Cu, YKW_RENDER, 0u)) return;
@@ -109,6 +109,8 @@ RECOMP_OVERRIDE(0x0010A6D8) {
         if (!ykw_call(ctx, 0x0022F07Cu, YKW_RENDER, 0u)) return;
         g_ykw_skip_present = 0u;
         if (!ykw_call(ctx, 0x005EA9E0u, YKW_GFX, mask)) return;
+        ctx->r[12] = 53u; /* the image's end once its list ran: the host's list pass sees it inside the image */
+        SVC(0x0010A6D8u, 0xF0u);
 
         ctx->r[0] = 5u; /* 5: the image just shown, into the host's queue, shown from there at the display's own pace */
         ctx->r[12] = 54u;

@@ -48,6 +48,10 @@ public:
   // zeros, as a console offline with nothing to report, said once in the log; false for the core services
   // (files, GPU, sound, applets, inputs), whose wrong answers would corrupt the game. CTRN_STRICT=1: never
   bool answer_neutrally(const std::string& service, uint32_t* command);
+  // save states (savestate.hpp): collect names its kernel objects, save and load its state
+  void collect(class Writer& w);
+  void save(class Writer& w);
+  bool load(class Reader& r, Kernel& kernel);
 
 private:
   bool apt(Kernel& kernel, Thread& thread, uint32_t* command);
