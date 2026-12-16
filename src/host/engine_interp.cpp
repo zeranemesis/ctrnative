@@ -210,9 +210,14 @@ void EngineInterp::interp_mtx34(const Mtx34& a, const Mtx34& b, float alpha, flo
   const auto too_far = [](float d, float mg) { return !std::isfinite(d) || d > std::max(500.0f, 0.35f * mg); };
   if (too_far(dist, mag)) {
     float ea[3], eb[3], da = 0, db = 0;
-    const bool still = pivot(a.m, ea, da) && pivot(b.m, eb, db) && std::fabs(da / db - 1.0f) < 0.25f &&
-                       !too_far(std::sqrt((eb[0] - ea[0]) * (eb[0] - ea[0]) + (eb[1] - ea[1]) * (eb[1] - ea[1]) + (eb[2] - ea[2]) * (eb[2] - ea[2])),
-                            std::max({100.0f, std::fabs(ea[0]), std::fabs(ea[1]), std::fabs(ea[2]), std::fabs(eb[0]), std::fabs(eb[1]), std::fabs(eb[2])}));
+    bool still = pivot(a.m, ea, da) && pivot(b.m, eb, db) && std::fabs(da / db - 1.0f) < 0.25f;
+    if (still) { // at the matrix's own scale: a picture 7.5 times its size gone 1200 units away (Sticker Star's title,
+                 // a sticker from the left edge to the right) moved its point by 160, and crossed the screen
+      const float scale = std::cbrt(std::fabs(db));
+      for (int i = 0; i < 3; ++i) ea[i] *= scale, eb[i] *= scale;
+      still = !too_far(std::sqrt((eb[0] - ea[0]) * (eb[0] - ea[0]) + (eb[1] - ea[1]) * (eb[1] - ea[1]) + (eb[2] - ea[2]) * (eb[2] - ea[2])),
+                       std::max({100.0f, std::fabs(ea[0]), std::fabs(ea[1]), std::fabs(ea[2]), std::fabs(eb[0]), std::fabs(eb[1]), std::fabs(eb[2])}));
+    }
     if (!still) {
       std::memcpy(out, b.m, sizeof a.m);
       return;
@@ -231,6 +236,11 @@ void EngineInterp::interp_mtx34(const Mtx34& a, const Mtx34& b, float alpha, flo
     std::memcpy(out, b.m, sizeof a.m);
     for (int i = 0; i < 3; ++i) out[i][3] = a.m[i][3] + (b.m[i][3] - a.m[i][3]) * alpha;
     out[0][3] = std::round(out[0][3]), out[1][3] = std::round(out[1][3]); // its depth as it goes
+    return;
+  }
+  if (a.rigid && b.rigid && a.mirrored != b.mirrored) { // turned over (a sprite facing the other way): at once, moving on;
+    std::memcpy(out, b.m, sizeof a.m);                  // blended, it was a sliver halfway (Dream Team's Luigis)
+    for (int i = 0; i < 3; ++i) out[i][3] = a.m[i][3] + (b.m[i][3] - a.m[i][3]) * alpha;
     return;
   }
   if (a.rigid && b.rigid && a.mirrored == b.mirrored) {

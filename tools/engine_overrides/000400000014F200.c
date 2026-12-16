@@ -313,6 +313,10 @@ RECOMP_OVERRIDE(0x00308968) { /* a text */
     if (!hhd_drawing() || ctx->r[14] == 0x001BF8F8u) CALL(RECOMP_ORIGINAL(0x00308968));
     else hhd_pane(ctx, 0x00308968u);
 }
+RECOMP_OVERRIDE(0x00308430) { /* a window: its frame left behind by its text a step long */
+    if (!hhd_drawing() || ctx->r[14] == 0x001BF8F8u) CALL(RECOMP_ORIGINAL(0x00308430));
+    else hhd_pane(ctx, 0x00308430u);
+}
 /* a picture's four colours */
 RECOMP_OVERRIDE(0x0030879C) {
     if (!hhd_drawing() || ctx->r[14] == 0x001BF8F8u) {

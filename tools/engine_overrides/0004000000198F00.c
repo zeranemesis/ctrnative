@@ -95,6 +95,25 @@ static int acwa_image(Context *ctx, uint32_t app) {
     return ok;
 }
 
+/* The layouts put on the screens' lists (r0 the lists, r1 the layout, r2 which screen) by the step's logic: the fades, the
+ * loading icon. A draw empties the lists: they are put back for each image after the step's first (only one image in five
+ * was darkened by a fade). */
+static uint32_t g_laid[16][3], g_nlaid;
+RECOMP_OVERRIDE(0x00568EC4) {
+    if (g_engine && !g_in && !g_last && g_nlaid < 16u) {
+        for (uint32_t k = 0; k < 3u; ++k) g_laid[g_nlaid][k] = ctx->r[k];
+        ++g_nlaid;
+    }
+    CALL(RECOMP_ORIGINAL(0x00568EC4));
+}
+static int acwa_lay_again(Context *ctx) {
+    for (uint32_t i = 0; i < g_nlaid; ++i) {
+        for (uint32_t k = 0; k < 3u; ++k) ctx->r[k] = g_laid[i][k];
+        if (!acwa_call(ctx, 0x00568EC4u)) return 0;
+    }
+    return 1;
+}
+
 /* the frame's draw (vt+0x68, r0 = the application) */
 RECOMP_OVERRIDE(0x0024EC80) {
     const uint32_t lr = ctx->r[14], app = ctx->r[0];
@@ -108,6 +127,7 @@ RECOMP_OVERRIDE(0x0024EC80) {
     g_engine = ctx->r[12] && g_bypass != 2u && ctx->r[0];
     const uint32_t refreshes = mem_read32(ctx, app + 0x70u);
     if (!g_engine || refreshes < 1u || refreshes > 3u) {
+        g_nlaid = 0u;
         ctx->r[0] = app, ctx->r[14] = lr;
         CALL(RECOMP_ORIGINAL(0x0024EC80));
         return;
@@ -126,7 +146,13 @@ RECOMP_OVERRIDE(0x0024EC80) {
         ctx->r[1] = sub_count;
         ctx->r[12] = 52u;
         SVC(0x0024EC80u, 0xF0u);
-        if (ctx->r[1]) { /* the last: the frame's own, handed to the host after its run */
+        const uint32_t last = ctx->r[1];
+        g_in = 1u;
+        const int laid = !sub || acwa_lay_again(ctx);
+        g_in = 0u;
+        if (!laid) return;
+        if (last) { /* the frame's own, handed to the host after its run */
+            g_nlaid = 0u;
             g_last = 1u;
             ctx->r[0] = app, ctx->r[14] = lr;
             CALL(RECOMP_ORIGINAL(0x0024EC80));
