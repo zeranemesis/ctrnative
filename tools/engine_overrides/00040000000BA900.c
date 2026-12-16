@@ -1,4 +1,5 @@
 #include "overrides.h"
+#include <math.h>
 #include <stdlib.h>
 
 /*
@@ -15,8 +16,8 @@
  * only (gti_parts) and the present with no wait (r1 = r2 = 0, the last present's tick put back as 0 then as it was,
  * the refresh count it keeps too); the step's last one lets go of what the step's images drew (the 2D queues, the
  * screens' flags; the loop's 0x0049B3C0: the requests, the sprites), and the loop's own present runs an empty list,
- * the game's pace kept. The host places the matrices and uniforms of each image's list between the two steps
- * (native 51, 9).
+ * the game's pace kept. What moves is placed between the two steps as the game sends it
+ * (the second half of this file); the host blends the vertex arrays the step writes, alone (native 51, 12).
  * The loop's present's empty list waited for before the step's images (gti_finish): each image's lists the same.
  * The step's last image made as the others: made by the loop's own draw it showed the step before's 2D (the text
  * one step behind the images before it).
@@ -28,6 +29,8 @@
 #define GTI_PACE 0x008EC490u         /* +8: 30 steps a second; +0x18: the last present's tick (8 bytes) */
 
 static uint32_t g_in;     /* an image made by this override */
+static uint32_t g_drawing; /* the images' draws, the step's last one's too */
+static uint32_t g_step;   /* counts the steps */
 static uint32_t g_bypass; /* test: the original, whatever the engine mode */
 static uint32_t g_said;   /* the refreshes the step's present waits */
 
@@ -80,11 +83,6 @@ static int gti_finish(Context *ctx, uint32_t dev) {
     ctx->r[0] = mem_read32(ctx, dev + 0x4C0u);
     return gti_call(ctx, 0x00190FF8u);
 }
-
-/* the matrices the draw writes into the list are the game's own: the host places each image's list between the two
- * steps' (native 51, 9). Sent to the host as the draw went (natives 21, 22, 77), they were placed twice: the matrices
- * copied on the stack, named by their call and rank, paired with another object's (Pikachu standing up and its shadow
- * darkening in the images between two steps) */
 
 /* the 2D queues an image before the step's last drew (0x0049EBD0): their counts, put back after its parts; g_mine: the
  * step's last image made here too, the loop's own draw skipped */
@@ -168,9 +166,10 @@ RECOMP_OVERRIDE(0x004967B0) {
     ctx->r[0] = mem_read32(ctx, GTI_PACE + 8u) ? 2u : 1u;
     ctx->r[12] = 81u;
     SVC(0x004967B0u, 0xF0u);
-    ctx->r[0] = 9u;
+    ctx->r[0] = 12u;
     ctx->r[12] = 51u;
     SVC(0x004967B0u, 0xF0u);
+    ++g_step;
     const uint32_t sub_count = ctx->r[0] ? ctx->r[0] : 1u;
 
     for (uint32_t sub = 0; sub < sub_count; ++sub) {
@@ -183,9 +182,9 @@ RECOMP_OVERRIDE(0x004967B0) {
         const uint32_t seen = mem_read32(ctx, dev + 0x4C4u), waits = mem_read32(ctx, dev + 0x4C8u);
         g_in = 1u;
         ctx->r[0] = a0, ctx->r[1] = a1, ctx->r[4] = loop;
-        g_frames_on = !last, g_frames = 0u;
+        g_frames_on = !last, g_frames = 0u, g_drawing = 1u;
         int ok = gti_call(ctx, 0x004967B0u) && gti_parts(ctx, a0, !last);
-        g_frames_on = 0u;
+        g_frames_on = 0u, g_drawing = 0u;
         gti_frames_back(ctx);
         if (ok) {
             mem_write32(ctx, GTI_PACE + 0x18u, 0u), mem_write32(ctx, GTI_PACE + 0x1Cu, 0u); /* no 17 ms spin */
@@ -284,4 +283,124 @@ RECOMP_OVERRIDE(0x0049EBD0) {
 RECOMP_OVERRIDE(0x00496850) {
     g_mine = 0u;
     CALL(RECOMP_ORIGINAL(0x00496850));
+}
+
+/* What moves is placed as the game sends it, followed by where the game reads it, or by the object it is of when it is
+ * read from a copy on the stack: nothing is found again by its rank in the list. */
+enum { GTI_SCROLLS = 0u, GTI_COLOURS = 1u, GTI_FLOATS = 2u };
+static inline uint32_t gti_name(uint32_t object, uint32_t part) { return ((object * 0x9E3779B1u) ^ (part * 0x85EBCA77u)) | 1u; }
+static void gti_place(Context *ctx, uint32_t at, uint32_t words, uint32_t kind, uint32_t name) {
+    uint32_t keep[4];
+    for (uint32_t w = 0; w < 4u; ++w) keep[w] = ctx->r[w];
+    ctx->r[0] = at, ctx->r[1] = words, ctx->r[2] = kind | (name ? 0x100u : 0u), ctx->r[3] = name;
+    ctx->r[12] = 82u;
+    ctx->host->svc(ctx, 0xF0u);
+    for (uint32_t w = 0; w < 4u; ++w) ctx->r[w] = keep[w];
+}
+static void gti_put_back(Context *ctx) {
+    const uint32_t r0 = ctx->r[0], r1 = ctx->r[1];
+    ctx->r[12] = 69u;
+    ctx->host->svc(ctx, 0xF0u);
+    ctx->r[0] = r0, ctx->r[1] = r1;
+}
+/* a matrix or a vector read from the stack, by its sender: 0: read where the object keeps it */
+static uint32_t gti_stack_name(Context *ctx) {
+    if (ctx->r[1] - (ctx->r[13] - 0x20000u) >= 0x40000u) return 0u;
+    return gti_name(ctx->r[14], 3u); /* one a screen: the 2D's projection, the fog's */
+}
+static int gti_rows(Context *ctx, uint32_t native) {
+    if (!g_drawing || ctx->r[14] == 0x004A675Cu) return 0; /* a sprite's matrix: placed below, at 0x004A6BE0 */
+    const uint32_t name = gti_stack_name(ctx), r3 = ctx->r[3];
+    ctx->r[3] = name;
+    ctx->r[12] = name && native == 21u ? 77u : native;
+    ctx->host->svc(ctx, 0xF0u);
+    ctx->r[3] = r3;
+    return ctx->r[12] != 0u;
+}
+/* n rows of 4 floats (r1, advanced past them) sent w first (r0), with the command's header (r2) after the first number,
+ * or without */
+static void gti_send(Context *ctx, uint32_t n, int header, uint32_t kind, uint32_t name) {
+    const uint32_t from = ctx->r[1], to = ctx->r[0];
+    gti_place(ctx, from, n * 4u, kind, name);
+    for (uint32_t w = 0; w < n * 4u; ++w) {
+        const uint32_t at = (w & ~3u) + 3u - (w & 3u);
+        mem_write32(ctx, to + (header && at ? at + 1u : at) * 4u, mem_read32(ctx, from + w * 4u));
+    }
+    if (header) mem_write32(ctx, to + 4u, ctx->r[2]);
+    gti_put_back(ctx);
+    ctx->r[1] = from + n * 16u;
+}
+/* a texture going round by more than an eighth of it a step (the host's limit for a scroll, native 82), as fast as the
+ * step before; a picture changed for the next one jumps once, then stays */
+static int gti_fast_scroll(Context *ctx, uint32_t name) {
+    static struct { uint32_t name, step; float at[2], by[2]; int fast; } seen[1024];
+    const uint32_t h = (name >> 8) & 1023u;
+    if (seen[h].name == name && seen[h].step == g_step) return seen[h].fast;
+    const int followed = seen[h].name == name && seen[h].step + 1u == g_step;
+    int fast = followed, big = 0;
+    for (uint32_t k = 0; k < 2u; ++k) {
+        const union { uint32_t u; float f; } at = {mem_read32(ctx, ctx->r[1] + 12u + k * 16u)};
+        const float by = followed ? at.f - seen[h].at[k] : 0.0f;
+        fast &= fabsf(by - seen[h].by[k]) <= 0.1f * fabsf(by) + 1e-4f, big |= fabsf(by) > 0.125f;
+        seen[h].at[k] = at.f, seen[h].by[k] = by;
+    }
+    seen[h].name = name, seen[h].step = g_step;
+    return seen[h].fast = fast && big;
+}
+/* a material's texture coordinates, sent by 0x004235C4 (r6 the material, r4 which of the three) from the stack: a scroll
+ * (the mapping 0, by the texture's own coordinates) goes round its texture, the others follow the camera */
+static int gti_texture(Context *ctx, uint32_t n, int header) {
+    if (!g_drawing || (ctx->r[14] != 0x00423BD4u && ctx->r[14] != 0x00423BB4u)) return 0;
+    const uint32_t m = ctx->r[6] + 0x16Cu + ctx->r[4] * 0x58u, name = gti_name(m, 4u);
+    const uint32_t kind = mem_read8(ctx, m + 4u) || gti_fast_scroll(ctx, name) ? GTI_FLOATS : GTI_SCROLLS;
+    gti_send(ctx, n, header, kind, name);
+    return 1;
+}
+RECOMP_OVERRIDE(0x002134E4) { /* 3x4 */
+    if (gti_rows(ctx, 21u)) RETURN_TO(ctx->r[14]);
+    CALL(RECOMP_ORIGINAL(0x002134E4));
+}
+RECOMP_OVERRIDE(0x0021362C) { /* 3x4 */
+    if (gti_texture(ctx, 3u, 1) || gti_rows(ctx, 21u)) RETURN_TO(ctx->r[14]);
+    CALL(RECOMP_ORIGINAL(0x0021362C));
+}
+RECOMP_OVERRIDE(0x002135F4) { /* 3x4, no header */
+    if (gti_rows(ctx, 27u)) RETURN_TO(ctx->r[14]);
+    CALL(RECOMP_ORIGINAL(0x002135F4));
+}
+RECOMP_OVERRIDE(0x00213520) { /* 4x4 */
+    if (gti_rows(ctx, 22u)) RETURN_TO(ctx->r[14]);
+    CALL(RECOMP_ORIGINAL(0x00213520));
+}
+RECOMP_OVERRIDE(0x002136B0) { /* 4x4 */
+    if (gti_rows(ctx, 22u)) RETURN_TO(ctx->r[14]);
+    CALL(RECOMP_ORIGINAL(0x002136B0));
+}
+RECOMP_OVERRIDE(0x0021356C) { /* a vec4, no header: a material's colours, the fog's */
+    if (g_drawing) {
+        gti_send(ctx, 1u, 0, GTI_FLOATS, gti_stack_name(ctx));
+        RETURN_TO(ctx->r[14]);
+    }
+    CALL(RECOMP_ORIGINAL(0x0021356C));
+}
+RECOMP_OVERRIDE(0x002135A0) { /* two vec4, no header */
+    if (gti_texture(ctx, 2u, 0)) RETURN_TO(ctx->r[14]);
+    CALL(RECOMP_ORIGINAL(0x002135A0));
+}
+/* a sprite's world matrix (r1, the sprite's own) copied into the renderer (r0, + 0x54, sent by 0x004A675C for every
+ * sprite, flag + 0x4D0): placed here, where it is the sprite's. Placed as sent, the shadows on the ground, drawn in
+ * another order once two characters passed each other, went to each other's place. */
+RECOMP_OVERRIDE(0x004A6BE0) {
+    if (!g_drawing) {
+        CALL(RECOMP_ORIGINAL(0x004A6BE0));
+        return;
+    }
+    const uint32_t renderer = ctx->r[0], from = ctx->r[1];
+    ctx->r[0] = 0x56u, ctx->r[1] = 4u, ctx->r[2] = from, ctx->r[3] = ctx->r[14], ctx->r[12] = 68u;
+    ctx->host->svc(ctx, 0xF0u);
+    for (uint32_t w = 0; w < 16u; ++w) mem_write32(ctx, renderer + 0x54u + w * 4u, mem_read32(ctx, from + w * 4u));
+    gti_put_back(ctx);
+    mem_write8(ctx, renderer + 0x4D0u, 1u);
+    ctx->r[0] = renderer;
+    RETURN_TO(ctx->r[14]);
 }

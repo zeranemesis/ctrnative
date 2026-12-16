@@ -19,11 +19,11 @@
  * does it a step later, its two ring indexes put back, shown through the host's queue, the list's header put back
  * empty), the step's last by the game's own draw, its list run and shown at once the same way (the frame's end does
  * not run it again: run twice, the game took two steps a step). The host places each matrix the game sends where it
- * is at the image's time (by the address the game reads it from), and blends the skeletons' palettes in each list
- * run (native 51, 8: nw::gfx copies them whole into the list, no matrix call of their own; without it the poses
- * moved once a step).
+ * is at the image's time (by the address the game reads it from), and so are, where the game reads them: the skeletons'
+ * bones (below), the effects' camera, the 2D layouts' panes. Native 51, 12: nothing is blended in the list by rank (8,
+ * before: the palettes by rank went to the wrong mesh when the order changed, and the 2D moved once a step).
  * Each picture is given to the host's queue as soon as its list ran, the game's own way showing it at the next step's
- * end (its display a step behind its list): the host's queue holds the images a step (native 51, 8: hold_seconds),
+ * end (its display a step behind its list): the host's queue holds the images a step,
  * as the console.
  * A step without that draw (0x0076E5C8 said no) runs its own list once, its picture shown the same way.
  * nngx state 0x0034B648: +0x9C the bound list, +0x11 running, +0x12, +0xA0 the list run.
@@ -167,9 +167,8 @@ RECOMP_OVERRIDE_IN(uniform_core, 0x0035F378) {
         return;
     }
 
-    /* 8: the game draws every image, the matrices sent placed by the host, the skeletons' palettes (copied whole into
-     * the list, no matrix call of their own) blended by the host in each list run */
-    ctx->r[0] = 8u;
+    /* 12: the game draws every image, every value placed where it reads it (2 as well, but for the vertices the step writes) */
+    ctx->r[0] = 12u;
     ctx->r[12] = 51u;
     SVC(0x0073F378u, 0xF0u);
     const uint32_t sub_count = ctx->r[0] ? ctx->r[0] : 1u;
@@ -261,11 +260,177 @@ RECOMP_OVERRIDE(0x002BBBA4) {
     RETURN_TO(saved_lr);
 }
 
+/* The skeletons' palettes: nw::gfx makes each from the skeleton's world matrices (r2 or r3 +0x14, 0x30 bytes a bone) times
+ * the bones' inverse bind, on its stack, and copies it into the list itself. The bones the mesh reads are put where they
+ * are at the image's time while it does, and back after. A mesh's batches: +0 flags (1 bound bones, 2 bones as they are,
+ * neither: one bone sent through 0x0010DDF4), +2 how many, +4 their indexes (u16). */
+enum { MSS_BONES = 256 };
+static uint32_t g_mss_bones = 0u;          /* the skeleton's matrices whose bones below are placed already */
+static uint8_t g_mss_bone[MSS_BONES];
+static void mss_place_bones(Context *ctx, uint32_t batch, uint32_t *placed) {
+    if (!(mem_read8(ctx, batch) & 3u)) return;
+    const uint32_t n = mem_read16(ctx, batch + 2u);
+    for (uint32_t i = 0; i < n && i < 20u; ++i) {
+        const uint32_t bone = mem_read16(ctx, batch + 4u + i * 2u);
+        if (bone >= MSS_BONES || g_mss_bone[bone]) continue;
+        g_mss_bone[bone] = 1u, ++*placed;
+        ctx->r[0] = 0u, ctx->r[1] = 3u, ctx->r[2] = g_mss_bones + bone * 0x30u, ctx->r[3] = 0u;
+        ctx->r[12] = 68u;
+        SVC(0x0079D348u, 0xF0u);
+    }
+}
+/* `entry` called with the bones of `count` batches placed */
+static void mss_with_bones(Context *ctx, uint32_t entry, uint32_t batch, uint32_t count, uint32_t skeleton) {
+    uint32_t keep[4], placed = 0u;
+    const uint32_t lr = ctx->r[14];
+    for (uint32_t i = 0; i < 4u; ++i) keep[i] = ctx->r[i];
+    memset(g_mss_bone, 0, sizeof g_mss_bone);
+    g_mss_bones = mem_read32(ctx, skeleton + 0x14u);
+    for (uint32_t i = 0; i < count; ++i) mss_place_bones(ctx, batch + i * 0x34u, &placed);
+    for (uint32_t i = 0; i < 4u; ++i) ctx->r[i] = keep[i];
+    const int ok = mss_call_arm(ctx, entry);
+    const uint32_t result = ctx->r[0];
+    g_mss_bones = 0u;
+    for (; placed; --placed) {
+        ctx->r[12] = 69u;
+        SVC(0x0079D348u, 0xF0u);
+    }
+    if (!ok) return;
+    ctx->r[0] = result;
+    RETURN_TO(lr);
+}
+/* a mesh drawn batch after batch (r0 the mesh: +0x10 its batches, +0x14 how many; r2 the skeleton) */
+RECOMP_OVERRIDE_IN(uniform_core, 0x003BCCE8) {
+    if (g_mss_draw && ctx->r[14] != MSS_SENTINEL) {
+        mss_with_bones(ctx, 0x0079CCE8u, mem_read32(ctx, ctx->r[0] + 0x10u), mem_read32(ctx, ctx->r[0] + 0x14u), ctx->r[2]);
+        return;
+    }
+    CALL(RECOMP_ORIGINAL_IN(uniform_core, 0x003BCCE8));
+}
+/* one batch's palette (r2 the batch, r3 the skeleton) */
+RECOMP_OVERRIDE_IN(uniform_core, 0x003BD348) {
+    if (g_mss_draw && ctx->r[14] != MSS_SENTINEL) {
+        mss_with_bones(ctx, 0x0079D348u, ctx->r[2], 1u, ctx->r[3]);
+        return;
+    }
+    CALL(RECOMP_ORIGINAL_IN(uniform_core, 0x003BD348));
+}
+/* the effects' camera sent before their lists (r2 its projection, r3 its view, both read in place) */
+RECOMP_OVERRIDE_IN(uniform_core, 0x00017C50) {
+    const uint32_t lr = ctx->r[14];
+    if (g_mss_draw && lr != MSS_SENTINEL) {
+        uint32_t keep[4];
+        for (uint32_t i = 0; i < 4u; ++i) keep[i] = ctx->r[i];
+        for (uint32_t i = 2; i < 4u; ++i) {
+            ctx->r[0] = 0x55u, ctx->r[1] = 6u - i, ctx->r[2] = keep[i], ctx->r[3] = lr;
+            ctx->r[12] = 68u;
+            SVC(0x003F7C50u, 0xF0u);
+        }
+        for (uint32_t i = 0; i < 4u; ++i) ctx->r[i] = keep[i];
+        const int ok = mss_call_arm(ctx, 0x003F7C50u);
+        const uint32_t result = ctx->r[0];
+        for (uint32_t i = 0; i < 2u; ++i) {
+            ctx->r[12] = 69u;
+            SVC(0x003F7C50u, 0xF0u);
+        }
+        if (!ok) return;
+        ctx->r[0] = result;
+        RETURN_TO(lr);
+        return;
+    }
+    CALL(RECOMP_ORIGINAL_IN(uniform_core, 0x00017C50));
+}
+/* the 2D layouts' panes (r1; picture, window, text): what their draw reads, put where it is at the image's time: the world
+ * matrix (+0x48), the alpha (+0x46), the corners' colours (`colours`, `count`), the material's two colours (+0x6C) */
+static void mss_place_values(Context *ctx, uint32_t address, uint32_t words, uint32_t kind, uint32_t *placed) {
+    ctx->r[0] = address, ctx->r[1] = words, ctx->r[2] = kind, ctx->r[3] = 0u;
+    ctx->r[12] = 82u;
+    SVC(0x00282AFCu, 0xF0u);
+    ++*placed;
+}
+static uint32_t g_mss_pane = 0u; /* a pane's draw is under way: those it calls in turn are part of it */
+static void mss_with_pane(Context *ctx, uint32_t entry, uint32_t colours, uint32_t count) {
+    uint32_t keep[4], placed = 1u;
+    const uint32_t lr = ctx->r[14], pane = ctx->r[1];
+    for (uint32_t i = 0; i < 4u; ++i) keep[i] = ctx->r[i];
+    ctx->r[0] = pane;
+    if (!mss_call_arm(ctx, 0x001CE4E0u)) return; /* its material, or 0 */
+    const uint32_t material = ctx->r[0];
+    ctx->r[0] = 1u, ctx->r[1] = 3u, ctx->r[2] = pane + 0x48u, ctx->r[3] = lr;
+    ctx->r[12] = 68u;
+    SVC(0x00282AFCu, 0xF0u);
+    const uint32_t flags = mem_read32(ctx, pane + 0x44u);
+    mss_place_values(ctx, pane + 0x44u, 1u, 1u, &placed);
+    mem_write16(ctx, pane + 0x44u, (uint16_t)flags); /* the bytes beside the alpha as they are: flags */
+    mem_write8(ctx, pane + 0x47u, (uint8_t)(flags >> 24));
+    if (count) mss_place_values(ctx, pane + colours, count, 1u, &placed);
+    if (material) mss_place_values(ctx, material + 0x6Cu, 2u, 1u, &placed);
+    for (uint32_t i = 0; i < 4u; ++i) ctx->r[i] = keep[i];
+    g_mss_pane = 1u;
+    const int ok = mss_call_arm(ctx, entry);
+    g_mss_pane = 0u;
+    const uint32_t result = ctx->r[0];
+    for (; placed; --placed) {
+        ctx->r[12] = 69u;
+        SVC(0x00282AFCu, 0xF0u);
+    }
+    if (!ok) return;
+    ctx->r[0] = result;
+    RETURN_TO(lr);
+}
+#define MSS_PANE(OVERRIDE, ORIGINAL, entry, colours, count) \
+    OVERRIDE { \
+        if (g_mss_draw && !g_mss_pane && ctx->r[14] != MSS_SENTINEL) { \
+            mss_with_pane(ctx, entry, colours, count); \
+            return; \
+        } \
+        CALL(ORIGINAL); \
+    }
+/* the library's own draws, then the game's two (a shade, an outline...) */
+MSS_PANE(RECOMP_OVERRIDE(0x00282AA4), RECOMP_ORIGINAL(0x00282AA4), 0x00282AA4u, 0u, 0u)
+MSS_PANE(RECOMP_OVERRIDE(0x00282AFC), RECOMP_ORIGINAL(0x00282AFC), 0x00282AFCu, 0xA8u, 4u)
+MSS_PANE(RECOMP_OVERRIDE(0x00282B54), RECOMP_ORIGINAL(0x00282B54), 0x00282B54u, 0xACu, 2u)
+MSS_PANE(RECOMP_OVERRIDE_IN(uniform_core, 0x003433D4), RECOMP_ORIGINAL_IN(uniform_core, 0x003433D4), 0x007233D4u, 0u, 0u)
+MSS_PANE(RECOMP_OVERRIDE_IN(uniform_core, 0x003434A8), RECOMP_ORIGINAL_IN(uniform_core, 0x003434A8), 0x007234A8u, 0xA8u, 4u)
+MSS_PANE(RECOMP_OVERRIDE_IN(uniform_core, 0x0034357C), RECOMP_ORIGINAL_IN(uniform_core, 0x0034357C), 0x0072357Cu, 0xACu, 2u)
+MSS_PANE(RECOMP_OVERRIDE_IN(uniform_core, 0x00343670), RECOMP_ORIGINAL_IN(uniform_core, 0x00343670), 0x00723670u, 0xA8u, 4u)
+MSS_PANE(RECOMP_OVERRIDE_IN(uniform_core, 0x003438B0), RECOMP_ORIGINAL_IN(uniform_core, 0x003438B0), 0x007238B0u, 0xA8u, 4u)
+MSS_PANE(RECOMP_OVERRIDE_IN(uniform_core, 0x00343A2C), RECOMP_ORIGINAL_IN(uniform_core, 0x00343A2C), 0x00723A2Cu, 0u, 0u)
+/* a material's (r3) textures put on its pane: their moves, after its textures, 5 floats each (the steady ones only, not the
+ * jumps from a picture to the next) */
+RECOMP_OVERRIDE(0x001CD150) {
+    const uint32_t lr = ctx->r[14], material = ctx->r[3];
+    const uint32_t what = mem_read16(ctx, material + 0x74u), data = mem_read32(ctx, material + 0x78u);
+    if (g_mss_draw && lr != MSS_SENTINEL && data && (what >> 2 & 3u)) {
+        uint32_t keep[4], placed = 0u;
+        for (uint32_t i = 0; i < 4u; ++i) keep[i] = ctx->r[i];
+        mss_place_values(ctx, data + (what & 3u) * 0x20u, (what >> 2 & 3u) * 5u, 0u, &placed);
+        for (uint32_t i = 0; i < 4u; ++i) ctx->r[i] = keep[i];
+        const int ok = mss_call_arm(ctx, 0x001CD150u);
+        const uint32_t result = ctx->r[0];
+        ctx->r[12] = 69u;
+        SVC(0x001CD150u, 0xF0u);
+        if (!ok) return;
+        ctx->r[0] = result;
+        RETURN_TO(lr);
+        return;
+    }
+    CALL(RECOMP_ORIGINAL(0x001CD150));
+}
+/* the material ([sp]) keeps where its textures fall (+0x7C bit 3: worked out already), once a step: worked out at each image */
+RECOMP_OVERRIDE(0x001CDD84) {
+    if (g_mss_draw) {
+        const uint32_t material = mem_read32(ctx, ctx->r[13]);
+        if (mem_read16(ctx, material + 0x74u) >> 2 & 3u) mem_write8(ctx, material + 0x7Cu, mem_read8(ctx, material + 0x7Cu) & ~8u);
+    }
+    CALL(RECOMP_ORIGINAL(0x001CDD84));
+}
+
 /* the graphics natives (tools/ctrn.py's GFX_NATIVES, found in the static module): the matrices the scene's draw writes
  * into the list, given to the host while it is under way (they run as the game's own code otherwise) */
 RECOMP_OVERRIDE(0x0010DDF4) {
-    if (g_mss_draw) {
-        const uint32_t from = ctx->r[1];
+    const uint32_t from = ctx->r[1], bone = (from - g_mss_bones) / 0x30u;
+    if (g_mss_draw && !(g_mss_bones && bone < MSS_BONES && g_mss_bone[bone])) { /* not a bone placed already */
         const uint32_t key = from + 0x20000u >= ctx->r[13] && from <= ctx->r[13] + 0x20000u ? mss_stack_name(ctx->r[14]) : 0u;
         ctx->r[3] = key;
         ctx->r[12] = key ? 77u : 21u;
