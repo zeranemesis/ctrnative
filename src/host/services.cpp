@@ -1141,8 +1141,8 @@ bool Services::apt(Kernel& kernel, Thread& thread, uint32_t* c) {
   }
   case 0x0056: reply(c, command, {1}); return true;                      // GetScreenCapPostPermission
   case 0x0058: reply(c, command, {uint32_t(program_id), uint32_t(program_id >> 32)}); return true;
-  case 0x0101: case 0x0102: reply(c, command, {0}); return true;         // not a New 3DS
-  case 0x0103: reply(c, command, {1}); return true;                      // platform: 3DS
+  case 0x0101: case 0x0102: reply(c, command, {kernel.new_3ds() ? 1u : 0u}); return true; // a New 3DS?
+  case 0x0103: reply(c, command, {kernel.new_3ds() ? 3u : 1u}); return true; // GetApplicationRunningMode
   default: return false;
   }
 }
@@ -1552,7 +1552,7 @@ bool Services::cfg(Kernel& kernel, uint32_t* c) {
   case 0x0002: reply(c, command, {region}); return true;                   // SecureInfoGetRegion
   case 0x0003: reply(c, command, {0x33415A55, 0x00005255}); return true;   // GenHashConsoleUnique
   case 0x0004: reply(c, command, {region == 1 ? 1u : 0u}); return true;    // GetRegionCanadaUSA
-  case 0x0005: reply(c, command, {0}); return true;                        // GetSystemModel: old 3DS
+  case 0x0005: reply(c, command, {kernel.new_3ds() ? 2u : 0u}); return true; // GetSystemModel: old 3DS, or New
   case 0x0006: reply(c, command, {1}); return true;                        // not a 2DS
   default: return false;
   }
@@ -2689,7 +2689,7 @@ void Services::load_plugin(Kernel& kernel) {
   kernel.memory().all_writable(); // Luma's TryToLoadPlugin: the game's pages RWX first (the plugin patches its code)
   // Luma's kernel maps the physical memory at its address | 0x80000000 in every process (its hook runs there, the
   // plugin writes through it)
-  for (const auto [at, size] : {std::pair{Memory::kFcram, Memory::kFcramSize}, std::pair{Memory::kVram, Memory::kVramSize},
+  for (const auto [at, size] : {std::pair{Memory::kFcram, Memory::fcram_size}, std::pair{Memory::kVram, Memory::kVramSize},
                                 std::pair{Memory::kDspRam, Memory::kDspRamSize}, std::pair{Memory::kAxi, Memory::kAxiSize},
                                 std::pair{Memory::kGpuIo, Memory::kGpuIoSize}})
     kernel.memory().map(at | 0x80000000u, at, size, true);

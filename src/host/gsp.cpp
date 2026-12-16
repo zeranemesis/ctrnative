@@ -49,7 +49,7 @@ Gsp::Gsp(Kernel& kernel, pn_engine* engine)
 // a virtual address a title hands GSP (VRAM, the linear heap) to the physical one the GPU takes
 uint32_t Gsp::physical(uint32_t address) const {
   if (address >= 0x1F000000 && address < 0x1F600000) return Memory::kVram + (address - 0x1F000000);
-  if (const uint32_t linear = kernel_.linear_base(); address - linear < Memory::kFcramSize) return Memory::kFcram + (address - linear);
+  if (const uint32_t linear = kernel_.linear_base(); address - linear < Memory::fcram_size) return Memory::kFcram + (address - linear);
   // any other page of the process, through its page table (a plugin's own pictures in its heap at 0x06000000,
   // CTGP-7's)
   if (const uint32_t mapped = kernel_.memory().to_physical(address)) return mapped;

@@ -201,11 +201,10 @@ LONG WINAPI report_crash(EXCEPTION_POINTERS* e) {
 // pages with a drawing pending are read-only in the game's view; its first write there has the drawing written
 // first (pn_cpu_wrote), as on the console, then goes on. CTRN_NO_GUARD=1 turns it off.
 struct Guard {
-  static constexpr uint32_t kPages = host::Memory::kFcramSize >> 12;
   host::Kernel* kernel = nullptr;
   host::Memory* memory = nullptr;
   pn_engine* engine = nullptr;
-  std::vector<uint16_t> count = std::vector<uint16_t>(kPages); // pending ranges over each linear page
+  std::vector<uint16_t> count; // pending ranges over each linear page
   std::vector<std::pair<uint32_t, uint32_t>> ranges;              // the pending ranges themselves (physical, size)
   uint64_t faults = 0;
   uint32_t linear() const { return kernel->linear_base(); } // asked each time: a save state brings its own
@@ -225,7 +224,7 @@ void guard_protect(uint32_t page, bool guarded, uint32_t pages = 1) { // page: o
 // the game's again; false when the page is not one of ours
 bool guard_hit(uintptr_t at) {
   const uintptr_t linear = reinterpret_cast<uintptr_t>(g_guard.memory->fastmem()) + g_guard.linear();
-  if (at < linear || at >= linear + host::Memory::kFcramSize) return false;
+  if (at < linear || at >= linear + host::Memory::fcram_size) return false;
   const uint32_t page = static_cast<uint32_t>((at - linear) >> 12);
   auto lock = g_guard.kernel->lock();
   // the counts are the engine's hook's, which a present may call without the kernel's lock: under the engine's
@@ -256,12 +255,12 @@ bool guard_hit(uintptr_t at) {
 
 // picanative's pending ranges (physical), under the kernel's lock
 void guard_pending(void*, uint32_t address, uint32_t size, int pending) {
-  if (address < host::Memory::kFcram || address >= host::Memory::kFcram + host::Memory::kFcramSize || !size) return;
+  if (address < host::Memory::kFcram || address >= host::Memory::kFcram + host::Memory::fcram_size || !size) return;
   if (pending) g_guard.ranges.emplace_back(address, size);
   else if (const auto it = std::find(g_guard.ranges.begin(), g_guard.ranges.end(), std::make_pair(address, size)); it != g_guard.ranges.end())
     g_guard.ranges.erase(it);
   const uint32_t first = (address - host::Memory::kFcram) >> 12;
-  const uint32_t last = std::min((address - host::Memory::kFcram + size - 1) >> 12, g_guard.kPages - 1);
+  const uint32_t last = std::min((address - host::Memory::kFcram + size - 1) >> 12, static_cast<uint32_t>(g_guard.count.size()) - 1);
   uint32_t run = 0, run_pages = 0; // consecutive pages to change, in one call (a 384 KiB picture: 96 pages)
   for (uint32_t p = first; p <= last; ++p) {
     bool change = false;
@@ -301,7 +300,7 @@ void guard_writes(int signal, siginfo_t* info, void* context) {
   if (g_guard.memory) { // released by another thread meanwhile: the page writable again, the write retried
     const uintptr_t linear = reinterpret_cast<uintptr_t>(g_guard.memory->fastmem()) + g_guard.linear();
     const uintptr_t at = reinterpret_cast<uintptr_t>(info->si_addr);
-    if (info->si_code == SEGV_ACCERR && at - linear < host::Memory::kFcramSize &&
+    if (info->si_code == SEGV_ACCERR && at - linear < host::Memory::fcram_size &&
         !g_guard.count[(at - linear) >> 12]) {
       guard_protect(static_cast<uint32_t>((at - linear) >> 12), false);
       return;
@@ -459,6 +458,11 @@ int main(int argc, char** argv) {
   default: image.app_memory = 64u << 20; break;
   }
   // CTRN_APP_MEMORY_MB=n: another size, to tell a game short of memory from one that is broken (diagnosis only)
+  // a game for the New 3DS alone (title IDs 000400000F7xxxxx: Xenoblade Chronicles 3D, Fire Emblem Warriors): that
+  // console's memory. One that runs on both stays on the old 3DS, the one every game here is known to run on
+  image.new_3ds = exheader[0x20D] & 15 && (u32(exheader, 0x200) >> 24) == 0x0F;
+  if (image.new_3ds) host::Memory::fcram_size = 0x10000000, image.app_memory = ((exheader[0x20D] & 15) == 2 ? 178u : 124u) << 20;
+  g_guard.count.resize(host::Memory::fcram_size >> 12);
   if (const char* mb = std::getenv("CTRN_APP_MEMORY_MB")) image.app_memory = static_cast<uint32_t>(std::atoi(mb)) << 20;
   const std::string& title = rom.title;
   const uint64_t program_id = uint64_t{u32(exheader, 0x200)} | uint64_t{u32(exheader, 0x204)} << 32;
@@ -1191,7 +1195,7 @@ int main(int argc, char** argv) {
         return last_try;
       }
       gsp.drain();
-      pn_sync_for_cpu(engine, host::Memory::kFcram, host::Memory::kFcramSize);
+      pn_sync_for_cpu(engine, host::Memory::kFcram, host::Memory::fcram_size);
       pn_sync_for_cpu(engine, host::Memory::kVram, host::Memory::kVramSize);
       w.raw(kStateMagic, 8), w.put(kStateVersion), w.put(program_id), w.put(module.entry_count());
       kernel.collect(w), services.collect(w), gsp.collect(w), dsp.collect(w), csnd.collect(w), y2r.collect(w);
@@ -1252,7 +1256,7 @@ int main(int argc, char** argv) {
       if (!kernel.freeze(lock, false, std::chrono::milliseconds(3000))) return state_fails("le jeu ne s'arrete pas", L"Chargement impossible pour l'instant");
       gsp.drain();
       // from here the game as it was is gone: a file that fails now stops the run (the old state is not kept)
-      pn_cpu_wrote(engine, host::Memory::kFcram, host::Memory::kFcramSize);
+      pn_cpu_wrote(engine, host::Memory::kFcram, host::Memory::fcram_size);
       pn_cpu_wrote(engine, host::Memory::kVram, host::Memory::kVramSize);
       bool loaded = kernel.load(r) && memory.load(r) && module.load(r) && services.load(r, kernel) && gsp.load(r) &&
                           dsp.load(r) && csnd.load(r) && y2r.load(r) && r.section("MAIN");
@@ -1261,7 +1265,7 @@ int main(int argc, char** argv) {
       loaded = loaded && r.section_done("MAIN") && r.section("GPU ");
       std::vector<uint8_t> gpu;
       if (loaded) r.vec(gpu);
-      pn_cpu_flushed(engine, host::Memory::kFcram, host::Memory::kFcramSize);
+      pn_cpu_flushed(engine, host::Memory::kFcram, host::Memory::fcram_size);
       pn_cpu_flushed(engine, host::Memory::kVram, host::Memory::kVramSize);
       if (!loaded || !r.section_done("GPU ") || !pn_load_state(engine, gpu.data(), uint32_t(gpu.size()))) {
         state_say("etat " + std::to_string(slot) + " illisible: " + (r.error.empty() ? "GPU" : r.error));

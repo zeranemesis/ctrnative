@@ -338,10 +338,10 @@ void Kernel::load(const Image& image) {
   std::memcpy(name_, image.name, 8);
   image_ = image;
   // FCRAM: the application's, the system's (up to 32 MiB), the base region
-  const uint32_t app = image.app_memory, system = std::min(Memory::kFcramSize - app, 32u << 20);
+  const uint32_t app = image.app_memory, system = image.new_3ds ? Memory::fcram_size - app - (32u << 20) : std::min(Memory::fcram_size - app, 32u << 20);
   regions_[kApplication] = {Memory::kFcram, app, std::vector<bool>(app / 0x1000)};
   regions_[kSystem] = {Memory::kFcram + app, system, std::vector<bool>(system / 0x1000)};
-  const uint32_t base = Memory::kFcramSize - app - system;
+  const uint32_t base = Memory::fcram_size - app - system;
   regions_[kBase] = {Memory::kFcram + app + system, base, std::vector<bool>(base / 0x1000)};
 
   // the code, each segment from the top of the application's region, .text highest
@@ -388,6 +388,7 @@ void Kernel::load(const Image& image) {
   put32(0x10, 2);
   config[0x14] = 1, config[0x15] = 1; // retail unit
   put32(0x18, 0xF297);
+  if (image.new_3ds) put32(0x30, app == 178u << 20 ? 7 : 6); // the memory layout's number
   put32(0x40, app), put32(0x44, system), put32(0x48, base);
   config[0x62] = 0x34, config[0x63] = 0x02; // the FIRM's version, laid out as the kernel's
   put32(0x64, 2), put32(0x68, 0xF297);
@@ -1578,7 +1579,7 @@ void Kernel::svc(Thread& self, uint32_t number) {
             region.used[(physical - region.base) / 0x1000] = false;
       }
       memory_.unmap(addr0, size);
-      if (linear_base_ != kLinearNew && addr0 >= linear_base_ && addr0 - linear_base_ < Memory::kFcramSize) memory_.unmap(kLinearNew + (addr0 - linear_base_), size);
+      if (linear_base_ != kLinearNew && addr0 >= linear_base_ && addr0 - linear_base_ < Memory::fcram_size) memory_.unmap(kLinearNew + (addr0 - linear_base_), size);
       r[0] = kOk, r[1] = addr0;
     } else if (op == 4) { // map: alias addr1 at addr0
       const uint32_t physical = memory_.to_physical(addr1);
@@ -1610,7 +1611,7 @@ void Kernel::svc(Thread& self, uint32_t number) {
       if (!memory_.read_pages()[page]) return 0;
       if (a >= code_.text && a < code_.end) return (a < code_.text_end ? 5 : a < code_.ro_end ? 1 : 3) | 4 << 8;
       const uint32_t permission = memory_.write_pages()[page] ? 3 : 1;
-      if (a >= linear_base_ && a < linear_base_ + Memory::kFcramSize) return permission | 7 << 8;
+      if (a >= linear_base_ && a < linear_base_ + Memory::fcram_size) return permission | 7 << 8;
       if (a >= 0x0E000000 && a < 0x10000000) return permission | 11 << 8;
       return permission | 5 << 8;
     };

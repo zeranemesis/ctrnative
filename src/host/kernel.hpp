@@ -149,6 +149,7 @@ public:
     uint32_t stack_size;
     int priority;
     uint32_t app_memory; // bytes of FCRAM for the application
+    bool new_3ds;        // a game for the New 3DS alone: it is told it runs on one
     char name[8];        // the exheader's code set name (Luma's process name)
     uint64_t program_id; // the exheader's
     uint32_t kernel_version; // the exheader's (its kernel descriptors), 0: none
@@ -219,6 +220,7 @@ public:
   // the last `size` bytes of FCRAM, past the game's share, in its linear mapping (native 84): its address there, 0 when
   // taken. Always the same place, mapped again if a save state from before took it away
   uint32_t work_area(uint32_t size);
+  bool new_3ds() const { return image_.new_3ds; }
   uint32_t linear_base() const { return linear_base_; } // where FCRAM's start appears in the linear mapping
   // the guest code the running thread last entered, for diagnostics (read without the lock)
   uint32_t running_pc() const { return running_ ? running_->last_pc : 0; }

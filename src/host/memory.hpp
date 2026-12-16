@@ -15,7 +15,8 @@ namespace host {
 class Memory {
 public:
   // physical memory, as the console has it
-  static constexpr uint32_t kFcram = 0x20000000, kFcramSize = 0x08000000; // 128 MiB (old 3DS)
+  static constexpr uint32_t kFcram = 0x20000000;
+  static inline uint32_t fcram_size = 0x08000000; // 128 MiB; a game made for the New 3DS alone: 256 (main.cpp, before the Memory)
   static constexpr uint32_t kVram = 0x18000000, kVramSize = 0x00600000;   // 6 MiB
   static constexpr uint32_t kDspRam = 0x1FF00000, kDspRamSize = 0x00080000;
   static constexpr uint32_t kAxi = 0x1FF80000, kAxiSize = 0x00080000; // the configuration and shared pages
