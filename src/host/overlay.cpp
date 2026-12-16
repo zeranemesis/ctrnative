@@ -265,7 +265,6 @@ int state_key() {
   g_state_key = 0;
   return key;
 }
-void state_notice(const std::string&) {}
 
 bool overlay_run(Look& look, const std::function<void(const Look&)>& apply, const std::function<bool(unsigned&)>& frame) {
   HWND game = game_window();
@@ -487,6 +486,7 @@ bool keyboard_run(const KeyboardAsk& ask, std::u16string& text, int& button, con
 namespace host {
 std::function<void(const uint8_t*)> overlay_show;
 ::pn_window* overlay_window = nullptr;
+std::function<void(int, int)> overlay_slots;
 namespace {
 
 // after the look's rows, as on Windows: the amiibo on the console's reader, the gamepad's buttons, then the way back
@@ -635,8 +635,6 @@ int state_key() {
   return key;
 }
 
-void state_notice(const std::string& text) { SDL_ShowAndroidToast(text.c_str(), 0, -1, 0, 0); }
-
 bool overlay_run(Look& look, const std::function<void(const Look&)>& apply, const std::function<bool(unsigned&)>& frame) {
   if (!overlay_show) return true;
   int selected = 0, learning = -1; // learning: the console's control the gamepad gives now (kPad), -1: none
@@ -678,6 +676,7 @@ bool overlay_run(Look& look, const std::function<void(const Look&)>& apply, cons
       }
       apply(look);
     };
+    const int slot_before = g_slot;
     if (now & (1u << 6)) selected = (selected + kLeave) % (kLeave + 1);
     if (now & (1u << 7)) selected = (selected + 1) % (kLeave + 1);
     if (selected == kLeave && now & 1u) leave = true;
@@ -698,6 +697,7 @@ bool overlay_run(Look& look, const std::function<void(const Look&)>& apply, cons
     else if (selected < kLeave && now & (1u << 5)) change(-1);
     else if (selected < kLeave && now & (1u << 4 | 1u << 0)) change(1);
     if (leave || now & (1u << 1 | 1u << 3)) break;
+    if (now && (selected == kSave || selected == kLoad) && overlay_slots) overlay_slots(slot_before, g_slot);
     redraw = now != 0;
     SDL_Delay(15);
   }
@@ -877,7 +877,6 @@ bool keyboard_run(const KeyboardAsk& ask, std::u16string& text, int& button, con
 namespace host {
 bool overlay_asked(unsigned) { return false; }
 int state_key() { return 0; }
-void state_notice(const std::string&) {}
 bool overlay_run(Look&, const std::function<void(const Look&)>&, const std::function<bool(unsigned&)>&) { return true; }
 } // namespace host
 #endif

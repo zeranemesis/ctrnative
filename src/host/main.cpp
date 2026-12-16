@@ -20,10 +20,12 @@
 #include "services.hpp"
 #include "trace.hpp"
 #include "savestate.hpp"
+#include "state_ui.hpp"
 #include "y2r.hpp"
 
 #include <chrono>
 #include <filesystem>
+#include <future>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -740,6 +742,7 @@ int main(int argc, char** argv) {
   //   decoupled sub-frames directly from the game engine.
   // - All other 3DS games seamlessly use picanative's universal GPU frame interpolation via the presenter thread.
   std::atomic<double> active_present_hz{0.0};
+  host::StateUi state_ui(window); // what a save state shows over the game
   std::mutex shown_mutex;
   std::array<pn_screen, 2> shown_now{};
   double shown_at = 0; // the console's refresh they are of
@@ -859,6 +862,8 @@ int main(int argc, char** argv) {
           });
           lk.unlock();
           if (came) continue;
+          const bool animated = state_ui.active(); // a save state's, over a game that waits
+          if (animated) pn_window_present_again(window);
 #if defined(__ANDROID__)
           // No image for this refresh: the last one handed over again. With a picture every other refresh only (a
           // step's images but one given up), Android held each hand-over 11 to 13 ms, the renderer kept meanwhile:
@@ -872,7 +877,7 @@ int main(int argc, char** argv) {
           // Kart 7 on the AYN Thor: 16 of a game's 46 steps over 36 ms, the game's requests waiting up to 93 ms).
           static const auto rest = std::chrono::milliseconds(std::getenv("CTRN_PRESENT_AGAIN_REST_MS") ? std::atoll(std::getenv("CTRN_PRESENT_AGAIN_REST_MS")) : 250);
           const auto now_again = std::chrono::steady_clock::now();
-          if (again && engine_interp.exact() && now_again - shown_last < std::chrono::milliseconds(100) && now_again - held_last >= rest)
+          if (!animated && again && engine_interp.exact() && now_again - shown_last < std::chrono::milliseconds(100) && now_again - held_last >= rest)
             pn_window_present_again(window);
 #endif
           next_at += std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(1.0 / std::max(1.0, engine_interp.pace_hz())));
@@ -1137,7 +1142,8 @@ int main(int argc, char** argv) {
   double longest_gap = 0, usual_gap = 0;
   uint64_t late_pictures = 0;
   // save states (savestate.hpp): F5 saves the game as it is into the slot, F8 puts it back, F6 and F7 choose the slot
-  // (1 to 10); files in CTRN_USER_DIR/savestates/<title ID>/. Between two frames, with every game thread stopped
+  // (1 to 10); files in CTRN_USER_DIR/savestates/<title ID>/, each with its picture (.bmp: both screens at twice the
+  // console's size), shown by StateUi. Between two frames, with every game thread stopped
   // where none is inside hand-written code (Kernel::freeze). CTRN_SAVESTATE_AT=<frame>s or <frame>l (comma separated):
   // a save or a load of the slot at that frame, for tests
   kernel.set_hand_code(module.hand_code().first, module.hand_code().second);
@@ -1152,18 +1158,36 @@ int main(int argc, char** argv) {
   };
   const auto state_say = [&](const std::string& text) {
     std::fprintf(stderr, "[savestate] %s\n", text.c_str());
-    if (window) pn_window_title(window, (title + " - " + text).c_str());
-    host::state_notice(text);
   };
+  const auto state_fails = [&](const std::string& text, const wchar_t* shown) { state_say(text), state_ui.say(tr(shown)); };
+  const auto state_slots = [&](int from, int slot) {
+    std::array<std::filesystem::path, host::kStateSlots> files;
+    for (int i = 0; i < host::kStateSlots; ++i) files[size_t(i)] = state_file(i + 1);
+    state_ui.choose(from, slot, files);
+  };
+#if defined(__ANDROID__)
+  host::overlay_slots = state_slots;
+#endif
+  // a window of no screen, for the states' pictures: the two screens as they are, no filter nor effect. Made at the first
+  pn_window* state_camera = nullptr;
+  std::atomic<bool> state_write_failed{false}; // said by the main loop
+  std::future<void> state_writing; // the last state saved on its way to its file (waited for before another, and at the end)
   // false: no safe moment yet (a thread inside hand-written code), to try again at the next frame
   const auto save_state = [&](int slot, bool last_try) {
-    if (!kernel.save_states()) return state_say("sauvegarde d'etat impossible ici (module sans section ovtext, ou sans fibres)"), true;
+    if (!kernel.save_states())
+      return state_fails("sauvegarde d'etat impossible ici (module sans section ovtext, ou sans fibres)", L"Sauvegarde impossible ici"), true;
+    if (state_writing.valid()) state_writing.get();
+    const auto file = state_file(slot), picture = host::StateUi::picture_of(file);
+    const auto new_picture = std::filesystem::path(file).concat(".tmp.bmp");
+    std::error_code error;
+    std::filesystem::create_directories(file.parent_path(), error);
+    bool pictured = false;
     host::Writer w;
     {
       auto lock = kernel.lock();
       // fixed step: between two frames no game thread runs, so there is nothing to wait for
       if (!kernel.freeze(lock, true, std::chrono::milliseconds(guest_deadlines ? 0 : 20), guest_deadlines && !last_try)) {
-        if (last_try) kernel.say_unsafe(), state_say("pas de moment sur pour sauvegarder (code ecrit a la main en cours)");
+        if (last_try) kernel.say_unsafe(), state_fails("pas de moment sur pour sauvegarder (code ecrit a la main en cours)", L"Sauvegarde impossible pour l'instant");
         return last_try;
       }
       gsp.drain();
@@ -1180,25 +1204,38 @@ int main(int argc, char** argv) {
       pn_save_state(engine, gpu.data());
       w.vec(gpu);
       w.end(at);
+      if (!state_camera) state_camera = pn_offscreen_open(engine, 2);
+      pictured = state_camera && pn_window_shot(state_camera, gsp.screens().data(), new_picture.string().c_str());
       kernel.thaw();
     }
-    const auto file = state_file(slot);
-    std::error_code error;
-    std::filesystem::create_directories(file.parent_path(), error);
-    const auto temporary = std::filesystem::path(file).concat(".tmp");
-    std::ofstream out(temporary, std::ios::binary);
-    out.write(reinterpret_cast<const char*>(w.bytes.data()), std::streamsize(w.bytes.size()));
-    out.close();
-    if (!out || (std::filesystem::rename(temporary, file, error), error))
-      return state_say("etat " + std::to_string(slot) + " non ecrit: " + file.string()), true;
-    state_say("etat " + std::to_string(slot) + " sauvegarde (" + std::to_string(w.bytes.size() >> 20) + " Mo)");
+    state_ui.saved(slot, pictured ? new_picture : std::filesystem::path());
+    // the file written beside the game, which goes on (100 to 200 MB). The old state and its picture stay until then
+    state_writing = std::async(std::launch::async, [&, slot, file, picture, new_picture, pictured, bytes = std::move(w.bytes)] {
+      const auto temporary = std::filesystem::path(file).concat(".tmp");
+      std::ofstream out(temporary, std::ios::binary);
+      out.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
+      out.close();
+      std::error_code error;
+      if (!out || (std::filesystem::rename(temporary, file, error), error)) {
+        std::filesystem::remove(temporary, error), std::filesystem::remove(new_picture, error);
+        state_write_failed.store(true);
+        return state_say("etat " + std::to_string(slot) + " non ecrit: " + file.string());
+      }
+      if (pictured) std::filesystem::rename(new_picture, picture, error);
+      else std::filesystem::remove(picture, error); // not the state before's
+      state_say("etat " + std::to_string(slot) + " sauvegarde (" + std::to_string(bytes.size() >> 20) + " Mo)");
+    });
     return true;
   };
   int save_tries = 0; // a save asked and not taken yet: tried again at each frame, up to 5 s of them
+  int save_slot = 1;  // the slot it was asked for
   const auto load_state = [&](int slot) {
-    if (!kernel.save_states()) return state_say("chargement d'etat impossible ici");
-    std::ifstream in(state_file(slot), std::ios::binary);
-    if (!in) return state_say("etat " + std::to_string(slot) + " vide");
+    if (!kernel.save_states()) return state_fails("chargement d'etat impossible ici", L"Chargement impossible ici");
+    if (state_writing.valid()) state_writing.get();
+    const auto file = state_file(slot);
+    std::ifstream in(file, std::ios::binary);
+    if (!in) return state_fails("etat " + std::to_string(slot) + " vide", L"Emplacement vide");
+    state_ui.loading(slot, host::StateUi::picture_of(file));
     const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     host::Reader r(bytes.data(), bytes.size());
     char magic[8];
@@ -1207,12 +1244,12 @@ int main(int argc, char** argv) {
     const auto id = r.get<uint64_t>();
     const auto entries = r.get<uint32_t>();
     if (!r.ok || std::memcmp(magic, kStateMagic, 8) != 0 || version != kStateVersion)
-      return state_say("etat " + std::to_string(slot) + ": pas un etat de cette version de l'hote");
+      return state_fails("etat " + std::to_string(slot) + ": pas un etat de cette version de l'hote", L"État d'une autre version");
     if (id != program_id || entries != module.entry_count())
-      return state_say("etat " + std::to_string(slot) + ": d'un autre jeu ou d'un autre module");
+      return state_fails("etat " + std::to_string(slot) + ": d'un autre jeu ou d'un autre module", L"État d'une autre version");
     {
       auto lock = kernel.lock();
-      if (!kernel.freeze(lock, false, std::chrono::milliseconds(3000))) return state_say("le jeu ne s'arrete pas");
+      if (!kernel.freeze(lock, false, std::chrono::milliseconds(3000))) return state_fails("le jeu ne s'arrete pas", L"Chargement impossible pour l'instant");
       gsp.drain();
       // from here the game as it was is gone: a file that fails now stops the run (the old state is not kept)
       pn_cpu_wrote(engine, host::Memory::kFcram, host::Memory::kFcramSize);
@@ -1241,6 +1278,7 @@ int main(int argc, char** argv) {
 #endif
       kernel.thaw();
     }
+    state_ui.loaded(slot);
     state_say("etat " + std::to_string(slot) + " charge");
   };
   std::vector<std::pair<uint64_t, char>> state_tests;
@@ -1477,18 +1515,24 @@ int main(int argc, char** argv) {
         const char what = state_tests[i].second;
         state_tests.erase(state_tests.begin() + std::ptrdiff_t(i));
         if (what == 'l') load_state(state_slot);
-        else save_tries = 1;
+        else save_tries = 1, save_slot = state_slot;
         break;
       }
-    if (save_tries && save_state(state_slot, save_tries >= 300)) save_tries = 0;
-    else if (save_tries) ++save_tries;
+    if (save_tries && save_state(save_slot, save_tries >= 300)) save_tries = 0;
+    else if (save_tries && ++save_tries == 20) state_ui.say(tr(L"Sauvegarde en attente…")); // a third of a second already
+    if (state_write_failed.exchange(false)) state_ui.say(tr(L"Sauvegarde non écrite : disque plein ?"));
     if (int key = window ? host::state_key() : 0) {
       if (key / 100) state_slot = key / 100; // Android's menu: the slot chosen there with what it asks
       switch (key % 100) {
-      case 5: save_tries = 1; break;
+      case 5: save_tries = 1, save_slot = state_slot; break;
       case 8: load_state(state_slot); break;
-      case 6: state_slot = state_slot == 1 ? 10 : state_slot - 1, state_say("emplacement " + std::to_string(state_slot)); break;
-      case 7: state_slot = state_slot % 10 + 1, state_say("emplacement " + std::to_string(state_slot)); break;
+      case 6:
+      case 7: {
+        const int from = state_slot;
+        state_slot = key % 100 == 7 ? state_slot % host::kStateSlots + 1 : state_slot == 1 ? host::kStateSlots : state_slot - 1;
+        state_slots(from, state_slot);
+        break;
+      }
       default: break;
       }
     }
@@ -1995,6 +2039,7 @@ int main(int argc, char** argv) {
 #if defined(__ANDROID__)
   ctrn_android_game_over(why); // android.cpp: the menu again when the game was chosen there, or to learn
 #endif
+  if (state_writing.valid()) state_writing.get(); // the state just saved, all of it in its file
   host::report::finish(); // the output's pipe emptied first: _Exit used to kill its reader before the last lines were out
   std::_Exit(0); // game threads may still be parked: no unwinding them
 }
