@@ -57,8 +57,7 @@ static uint32_t g_mldt_part = 0u; /* the field's step function is to return befo
 static uint32_t g_mldt_draw = 0u; /* the override's own draw is under way: the matrices sent are the host's to place */
 static uint32_t g_mldt_world = 0u; /* where the world matrix last set was read from, 0 when from the stack */
 static void mldt_battle_names_step(void); /* a step's names of the world matrices begun (below) */
-static uint32_t g_mldt_ran = 0u;  /* the list the last step ran itself (nngx's object), 0 none */
-static uint32_t g_mldt_sent = 0u; /* that list was emptied after it: what the update put in it since is still to run */
+static uint32_t g_mldt_ran = 0u;  /* the list the last step ran itself, then emptied (nngx's object), 0 none */
 static uint32_t g_mldt_stop = 0u; /* mldt_call_arm also stops when the code reaches it (0: only at the sentinel) */
 
 static inline int mldt_call_arm_inner(Context *ctx, uint32_t entry) {
@@ -136,6 +135,30 @@ static inline int mldt_call(Context *ctx, uint32_t entry, uint32_t a0) {
     return mldt_call_arm(ctx, entry);
 }
 
+/* The list bound emptied for the next image. The loading thread sends the next screen's textures through it while the
+ * frame waits: what it added since the run (done at +0x28, added at +0x20) is run first, or those textures are lost. */
+static int mldt_clear(Context *ctx, uint32_t list) {
+    if (!mldt_call(ctx, MLDT_BIND, list)) return 0;
+    const uint32_t cl = mem_read32(ctx, MLDT_G_NNGX + 0x9Cu);
+    for (uint32_t turn = 0; ; ++turn) {
+        if (!mldt_call_arm(ctx, MLDT_WAIT)) return 0;
+        mem_write8(ctx, MLDT_G_NNGX + 0x12u, 0u); /* what comes from here waits for the next run */
+        if (mem_read32(ctx, cl + 0x28u) >= mem_read32(ctx, cl + 0x20u) || turn == 8u) break;
+        g_mldt_reenter = 1u;
+        const int ok = mldt_call_arm(ctx, MLDT_RUN);
+        g_mldt_reenter = 0u;
+        if (!ok) return 0;
+    }
+    return mldt_call_arm(ctx, MLDT_CLEAR);
+}
+/* A step drawn: the next update, or the next module, sends its textures and models through this list before the game runs
+ * it. Emptied, or they would be added to a list already run, never sent (a giant battle's models in pieces). */
+static int mldt_step_end(Context *ctx, uint32_t list) {
+    if (!mldt_clear(ctx, list)) return 0;
+    g_mldt_ran = mem_read32(ctx, MLDT_G_NNGX + 0x9Cu);
+    return 1;
+}
+
 /* nngxRunCmdlist() */
 RECOMP_OVERRIDE(0x0010C868) {
     const uint32_t saved_lr = ctx->r[14], cl = mem_read32(ctx, MLDT_G_NNGX + 0x9Cu);
@@ -143,10 +166,18 @@ RECOMP_OVERRIDE(0x0010C868) {
         CALL(RECOMP_ORIGINAL(0x0010C868));
         return;
     }
-    const uint32_t ran = g_mldt_ran, sent = g_mldt_sent;
-    g_mldt_ran = g_mldt_sent = 0u;
+    if (cl && cl != g_mldt_ran) { /* no picture for a screen (kind 3) in it, textures at most, so nothing to show: a battle step's second run, a loading (whose show is still the picture of the step before the last one) */
+        const uint32_t count = mem_read32(ctx, cl + 0x20u), req_arr = mem_read32(ctx, cl + 0x18u);
+        uint32_t q = 0u;
+        while (q < count && (mem_read32(ctx, req_arr + q * MLDT_REQ_WORDS * 4u) & 0xFFu) != 3u) ++q;
+        if (q == count) {
+            CALL(RECOMP_ORIGINAL(0x0010C868));
+            return;
+        }
+    }
+    const uint32_t ran = g_mldt_ran;
+    g_mldt_ran = 0u;
     if (ran && ran == cl) { /* the step before drew, ran and showed it, image by image */
-        if (!sent) RETURN_TO(saved_lr);
         CALL(RECOMP_ORIGINAL(0x0010C868)); /* the textures sent since; and, even empty, those still to come run as they are added */
         return;
     }
@@ -227,7 +258,96 @@ typedef struct { uint32_t va, n; uint8_t b[MLDT_QUAD_BYTES], ub[MLDT_QUAD_BYTES]
 static MldtQuad g_mldt_quad_prev[MLDT_QUADS], g_mldt_quad_cur[MLDT_QUADS], g_mldt_quad_kept[MLDT_QUADS];
 static uint32_t g_mldt_quad_prev_n = 0u, g_mldt_quad_kept_n = 0u;
 
+/* The particles of the effects (nw::gfx's sets, drawn by index): each value an array of floats, one place a particle for
+ * as long as it lives, written once a step by the update in the one of two buffers the GPU does not read. The places
+ * drawn at both steps are put at the image's time, then back. A set is found again by where its arrays lie (all as many
+ * places apart); a particle's place taken by another is told by its move, not the step before's. */
+enum { MLDT_SETS = 64, MLDT_SET_ARRAYS = 6, MLDT_SET_PLACES = 512, MLDT_SET_FLOATS = 32768 };
+typedef struct { uint32_t n, places, off, va[MLDT_SET_ARRAYS], words[MLDT_SET_ARRAYS]; uint8_t live[MLDT_SET_PLACES]; } MldtSet;
+typedef struct { MldtSet set[MLDT_SETS]; uint32_t n, used; float f[MLDT_SET_FLOATS]; } MldtSets; /* a step's */
+static MldtSets g_mldt_sets[3];
+static uint32_t g_mldt_sets_cur = 0u, g_mldt_sets_moved = 0u;
+
+static void mldt_set_drawn(Context *ctx, const uint32_t *vr) { /* vr: the vertex registers from 0x200 */
+    MldtSets *c = &g_mldt_sets[g_mldt_sets_cur];
+    const uint32_t count = vr[0x28], base = ((vr[0x00] & 0x0FFFFFFFu) << 3) - 0x0C000000u, at = base + (vr[0x27] & 0x0FFFFFFFu);
+    const uint64_t formats = vr[0x01] | (uint64_t)vr[0x02] << 32;
+    if (!count || count > MLDT_SET_PLACES || c->n == MLDT_SETS || at < 0x14000000u || at >= 0x1C000000u) return; /* FCRAM */
+    MldtSet *t = &c->set[c->n];
+    uint32_t words = 0u;
+    t->n = t->places = 0u;
+    for (uint32_t l = 0; l < 12u; ++l) {
+        const uint32_t hi = vr[0x05u + l * 3u], stride = (hi >> 16) & 0xFFu, id = vr[0x04u + l * 3u] & 0xFu;
+        if (!(hi >> 28)) continue;
+        const uint32_t nib = id < 12u ? (uint32_t)(formats >> (id * 4u)) & 0xFu : 0u;
+        if ((hi >> 28) != 1u || (nib & 3u) != 3u || stride != ((nib >> 2) + 1u) * 4u || t->n == MLDT_SET_ARRAYS) return;
+        t->va[t->n] = base + (vr[0x03u + l * 3u] & 0x0FFFFFFFu), words += t->words[t->n] = stride / 4u;
+        if (t->va[t->n] < 0x14000000u || t->va[t->n++] >= 0x1C000000u) return;
+    }
+    if (t->n < 2u) return;
+    for (uint32_t k = 0; k < c->n; ++k)
+        if (c->set[k].va[0] == t->va[0]) return; /* drawn on both screens */
+    memset(t->live, 0, sizeof t->live);
+    for (uint32_t k = 0; k < count; ++k) {
+        const uint32_t v = (vr[0x27] >> 31) ? mem_read16(ctx, at + k * 2u) : mem_read8(ctx, at + k);
+        if (v >= MLDT_SET_PLACES) return;
+        t->live[v] = 1u;
+        if (v >= t->places) t->places = v + 1u;
+    }
+    if (c->used + words * t->places > MLDT_SET_FLOATS) return;
+    t->off = c->used;
+    for (uint32_t a = 0; a < t->n; ++a)
+        for (uint32_t w = 0; w < t->places * t->words[a]; ++w) {
+            const uint32_t v = mem_read32(ctx, t->va[a] + w * 4u);
+            memcpy(&c->f[c->used++], &v, 4);
+        }
+    ++c->n;
+}
+static void mldt_sets_write(Context *ctx, float alpha, int back) {
+    const MldtSets *c = &g_mldt_sets[g_mldt_sets_cur], *p = &g_mldt_sets[(g_mldt_sets_cur + 2u) % 3u], *pp = &g_mldt_sets[(g_mldt_sets_cur + 1u) % 3u];
+    for (uint32_t k = 0; k < c->n; ++k) {
+        const MldtSet *t = &c->set[k], *b = 0, *bb = 0; /* this step's, the step before's, the one before it */
+        for (uint32_t j = 0; j < p->n && !b; ++j) {
+            const MldtSet *o = &p->set[j];
+            const int32_t apart = (int32_t)(t->va[0] - o->va[0]) / (int32_t)(t->words[0] * 4u);
+            uint32_t same = o->n == t->n && (uint32_t)(apart < 0 ? -apart : apart) >= t->places && apart > -4096 && apart < 4096;
+            for (uint32_t a = 0; a < t->n && same; ++a)
+                same = o->words[a] == t->words[a] && o->va[a] + (uint32_t)apart * t->words[a] * 4u == t->va[a];
+            if (same) b = o;
+        }
+        if (!b) continue;
+        for (uint32_t j = 0; j < pp->n && !bb; ++j)
+            if (pp->set[j].va[0] == t->va[0] && pp->set[j].n == t->n) bb = &pp->set[j];
+        for (uint32_t i = 0; i < t->places && i < b->places; ++i) {
+            if (!t->live[i] || !b->live[i]) continue;
+            const int known = bb && i < bb->places && bb->live[i];
+            uint32_t to = t->off, tb = b->off, tbb = known ? bb->off : 0u;
+            for (uint32_t a = 0; a < t->n; ++a) {
+                const uint32_t w = t->words[a];
+                const float *now = &c->f[to + i * w], *was = &p->f[tb + i * w], *old = known ? &pp->f[tbb + i * w] : 0;
+                float d2 = 0.0f, e2 = 0.0f, m2 = 0.0f;
+                for (uint32_t x = 0; x < w; ++x) {
+                    const float d = now[x] - was[x], e = old ? was[x] - old[x] : d;
+                    d2 += d * d, e2 += e * e, m2 += (d - e) * (d - e);
+                }
+                if (m2 > 0.5f * (d2 + e2) + 1e-6f) { /* not as it went on: another particle, or a value that jumps */
+                    if (!a) break;
+                } else if (d2 > 0.0f && d2 < 1e12f)
+                    for (uint32_t x = 0; x < w; ++x) {
+                        const float v = back ? now[x] : was[x] + (now[x] - was[x]) * alpha;
+                        uint32_t bits;
+                        memcpy(&bits, &v, 4);
+                        mem_write32(ctx, t->va[a] + (i * w + x) * 4u, bits);
+                    }
+                to += t->places * w, tb += b->places * w;
+                if (known) tbb += bb->places * w;
+            }
+        }
+    }
+}
+
 static void mldt_quads(Context *ctx, uint32_t alpha_bits, uint32_t is_last) {
+    g_mldt_sets[g_mldt_sets_cur].n = g_mldt_sets[g_mldt_sets_cur].used = 0u;
     const uint32_t cl = mem_read32(ctx, MLDT_G_NNGX + 0x9Cu);
     const uint32_t count = cl ? mem_read32(ctx, cl + 0x20u) : 0u, req_arr = cl ? mem_read32(ctx, cl + 0x18u) : 0u;
     uint32_t cur_n = 0u;
@@ -249,6 +369,7 @@ static void mldt_quads(Context *ctx, uint32_t alpha_bits, uint32_t is_last) {
                     else if (r == 0x23Au || r == 0x23Bu) jad = v;
                     else if ((r == 0x23Cu || r == 0x23Du) && jad && jsz && jsz < 0x10000u)
                         next = (jad << 3) - 0x0C000000u, next_words = jsz * 2u; /* FCRAM: the linear heap */
+                    if (r == 0x22Fu) mldt_set_drawn(ctx, vr);
                     if (r != 0x22Eu || vr[0x28] > 8u) continue; /* a draw of 8 vertices at most, not indexed */
                     const uint64_t formats = vr[0x01] | (uint64_t)vr[0x02] << 32;
                     for (uint32_t l = 0; l < 12u; ++l) {
@@ -287,10 +408,13 @@ static void mldt_quads(Context *ctx, uint32_t alpha_bits, uint32_t is_last) {
     if (is_last) { /* the step's own, kept for the next step's images */
         memcpy(g_mldt_quad_prev, g_mldt_quad_cur, sizeof(MldtQuad) * cur_n);
         g_mldt_quad_prev_n = cur_n;
+        g_mldt_sets_cur = (g_mldt_sets_cur + 1u) % 3u;
         return;
     }
     float alpha;
     memcpy(&alpha, &alpha_bits, 4);
+    mldt_sets_write(ctx, alpha, 0);
+    g_mldt_sets_moved = 1u;
     for (uint32_t k = 0; k < cur_n; ++k) {
         const MldtQuad *c = &g_mldt_quad_cur[k];
         const MldtQuad *p = 0;
@@ -305,6 +429,8 @@ static void mldt_quads(Context *ctx, uint32_t alpha_bits, uint32_t is_last) {
 }
 
 static void mldt_quads_back(Context *ctx) {
+    if (g_mldt_sets_moved) mldt_sets_write(ctx, 1.0f, 1);
+    g_mldt_sets_moved = 0u;
     for (uint32_t k = 0; k < g_mldt_quad_kept_n; ++k)
         for (uint32_t b = 0; b < g_mldt_quad_kept[k].n; ++b) mem_write8(ctx, g_mldt_quad_kept[k].va + b, g_mldt_quad_kept[k].b[b]);
     g_mldt_quad_kept_n = 0u;
@@ -369,13 +495,13 @@ static void mldt_step(Context *ctx) {
         const uint32_t is_last = ctx->r[1], alpha_bits = ctx->r[0];
 
         ok = 1;
-        if (sub) ok = mldt_call(ctx, MLDT_BIND, list) && mldt_call_arm(ctx, MLDT_CLEAR); /* f_001F2010 emptied the first */
+        if (sub) ok = mldt_clear(ctx, list); /* f_001F2010 emptied the first */
         if (ok) { /* the scene written: the function's frame as its push {r4-r8, lr} leaves it, r4 = fw */
             ctx->r[13] = saved_sp - 24u;
             for (uint32_t w = 0; w < 5u; ++w) mem_write32(ctx, ctx->r[13] + w * 4u, keep[w]);
             mem_write32(ctx, ctx->r[13] + 20u, MLDT_SENTINEL);
             ctx->r[4] = fw;
-            g_mldt_draw = 1u;
+            g_mldt_draw = 1u + is_last;
             ok = mldt_call_arm(ctx, MLDT_DRAW);
             g_mldt_draw = 0u;
         }
@@ -397,7 +523,7 @@ static void mldt_step(Context *ctx) {
             if (ctx->r[2] && sub + 1u < sub_count - 1u) sub = sub_count - 2u;
         }
     }
-    g_mldt_ran = mem_read32(ctx, MLDT_G_NNGX + 0x9Cu); /* the next step's f_001F2010 is not to run it again */
+    if (!mldt_step_end(ctx, list)) return;
     for (uint32_t w = 0; w < 8u; ++w) ctx->r[4 + w] = keep[w];
     ctx->r[13] = saved_sp;
     RETURN_TO(saved_lr);
@@ -413,11 +539,29 @@ RECOMP_OVERRIDE(0x002D4468) {
     CALL(RECOMP_ORIGINAL(0x002D4468));
 }
 
+/* A thing hidden by a scale of 0 (the credits' next scenery) is there, whole, at the step that shows it: its matrix is
+ * sent as it is in every image of that step, and of the one that hides it, or it would grow or shrink between the two. */
+enum { MLDT_ZEROS = 256 };
+static uint32_t g_mldt_zero[2][MLDT_ZEROS], g_mldt_zero_n[2], g_mldt_zero_cur = 0u;
+static int mldt_pops(Context *ctx, uint32_t src, uint32_t name) { /* name: the matrix's place, or its object's when made on the stack */
+    uint32_t any = 0u, c = g_mldt_zero_cur, i = 0u;
+    for (uint32_t k = 0; k < 12u; ++k)
+        if ((k & 3u) != 3u) any |= mem_read32(ctx, src + k * 4u) << 1;
+    if (!any) { /* shortcut: 256 a step at most, the others grow as before */
+        while (i < g_mldt_zero_n[c] && g_mldt_zero[c][i] != name) ++i;
+        if (i == g_mldt_zero_n[c] && i < MLDT_ZEROS) g_mldt_zero[c][g_mldt_zero_n[c]++] = name;
+        return 1;
+    }
+    c ^= 1u;
+    while (i < g_mldt_zero_n[c] && g_mldt_zero[c][i] != name) ++i;
+    return i < g_mldt_zero_n[c];
+}
+
 /* A 3x4 matrix written into a list after its index (r0 = the place, r1 = the matrix, r2 = the header word; the game
  * has the function twice): while the override draws, the host writes it where the matrix read from that address is
  * at the image's time. (Sent from a copy on the stack, and so left as they are: the textures' at 0x004CA0B8.) */
 RECOMP_OVERRIDE(0x0014285C) {
-    if (g_mldt_draw) {
+    if (g_mldt_draw && (!mldt_pops(ctx, ctx->r[1], ctx->r[1]) || g_mldt_draw == 2u)) {
         ctx->r[12] = 71u;
         SVC(0x0014285Cu, 0xF0u);
         if (ctx->r[12]) RETURN_TO(ctx->r[14]);
@@ -428,7 +572,7 @@ RECOMP_OVERRIDE(0x0014285C) {
 /* The same without a header: the bones of a skinned model after its first (0x004A91F4), each read from the model's
  * own array (native 27, which moves r1 past the matrix as the function does) */
 RECOMP_OVERRIDE(0x00142824) {
-    if (g_mldt_draw) {
+    if (g_mldt_draw && (!mldt_pops(ctx, ctx->r[1], ctx->r[1]) || g_mldt_draw == 2u)) {
         ctx->r[12] = 27u;
         SVC(0x00142824u, 0xF0u);
         if (ctx->r[12]) RETURN_TO(ctx->r[14]);
@@ -442,22 +586,24 @@ RECOMP_OVERRIDE(0x00142824) {
  * now and then (the castle's confetti: every 7 steps each entry takes over another's place and keeps its own
  * colour), in battle and in the field's flights (the clouds of the flight 17720 steps in) every other step or so:
  * each world matrix takes the name of the step before's nearest one (32 units at most in battle; 80 in the field: the flight's puffs rise 35 to 80 a step), its own entry's first, each
- * name once a step, else a new name (a jump, not a move: nothing drawn between the two places). */
+ * name once a step, else a new name (a jump, not a move: nothing drawn between the two places). Of two at one place
+ * (the two halos of a hole, when a new thing shifts the entries), the one of its size: only its own entry's may have grown. */
 static uint32_t g_mldt_battle; /* the battle course is drawing */
 enum { MLDT_BW = 512 };
-static struct { uint32_t from, name; float at[3]; } g_mldt_bw[2][MLDT_BW];
+static struct { uint32_t from, name; float at[3], size; } g_mldt_bw[2][MLDT_BW];
 static uint32_t g_mldt_bw_n[2], g_mldt_bw_cur, g_mldt_bw_next;
 
 static void mldt_battle_names_step(void) {
+    g_mldt_zero_cur ^= 1u, g_mldt_zero_n[g_mldt_zero_cur] = 0u;
     g_mldt_bw_cur ^= 1u;
     g_mldt_bw_n[g_mldt_bw_cur] = 0u;
 }
 
-static uint32_t mldt_battle_name(uint32_t from, const float at[3]) {
+static uint32_t mldt_battle_name(uint32_t from, const float at[3], float size) {
     const uint32_t c = g_mldt_bw_cur, p = c ^ 1u;
     for (uint32_t i = 0; i < g_mldt_bw_n[c]; ++i) /* sent again at another image of the step */
-        if (g_mldt_bw[c][i].from == from && !memcmp(g_mldt_bw[c][i].at, at, sizeof(float) * 3u)) return g_mldt_bw[c][i].name;
-    uint32_t best = 0u;
+        if (g_mldt_bw[c][i].from == from && !memcmp(g_mldt_bw[c][i].at, at, sizeof(float) * 3u) && g_mldt_bw[c][i].size == size) return g_mldt_bw[c][i].name;
+    uint32_t best = 0u, grown = 0u;
     const float most = g_mldt_battle ? 32.f : 80.f; /* in battle, the auras' wisps: 80 paired some with their neighbours */
     float best_d = most;
     for (uint32_t i = 0; i < g_mldt_bw_n[p]; ++i) {
@@ -470,27 +616,39 @@ static uint32_t mldt_battle_name(uint32_t from, const float at[3]) {
         uint32_t taken = 0u;
         for (uint32_t j = 0; j < g_mldt_bw_n[c] && !taken; ++j) taken = g_mldt_bw[c][j].name == g_mldt_bw[p][i].name;
         if (taken) continue;
-        if (g_mldt_bw[p][i].from == from) { best = g_mldt_bw[p][i].name; break; }
+        const float was = g_mldt_bw[p][i].size; /* squared */
+        const int alike = size <= 1.5f * was && was <= 1.5f * size;
+        if (g_mldt_bw[p][i].from == from) {
+            if (alike) { best = g_mldt_bw[p][i].name; break; }
+            grown = g_mldt_bw[p][i].name;
+        }
+        if (!alike) continue;
         if (d < best_d) best_d = d, best = g_mldt_bw[p][i].name;
     }
+    if (!best) best = grown;
     if (!best) best = 0xF0000003u + 4u * (g_mldt_bw_next++ & 0x3FFFFFFu);
     if (g_mldt_bw_n[c] < MLDT_BW) { /* shortcut: 512 objects a step at most, then the rest are not followed */
         uint32_t n = g_mldt_bw_n[c]++;
-        g_mldt_bw[c][n].from = from, g_mldt_bw[c][n].name = best;
+        g_mldt_bw[c][n].from = from, g_mldt_bw[c][n].name = best, g_mldt_bw[c][n].size = size;
         memcpy(g_mldt_bw[c][n].at, at, sizeof(float) * 3u);
     }
     return best;
 }
 
+static uint32_t mldt_place_name(Context *ctx, uint32_t from, uint32_t src) {
+    float at[3], size = 0.f;
+    for (uint32_t i = 0; i < 12u; ++i) {
+        const uint32_t bits = mem_read32(ctx, src + 4u * i);
+        float v;
+        memcpy(&v, &bits, 4);
+        if ((i & 3u) == 3u) at[i >> 2] = v;
+        else size += v * v;
+    }
+    return mldt_battle_name(from, at, size);
+}
 static uint32_t mldt_world_name(Context *ctx, uint32_t src) {
     const uint32_t from = g_mldt_world & ~1u;
-    if (!from) return 0u;
-    float at[3];
-    for (uint32_t i = 0; i < 3u; ++i) {
-        const uint32_t bits = mem_read32(ctx, src + 12u + 16u * i);
-        memcpy(&at[i], &bits, 4);
-    }
-    return mldt_battle_name(from, at);
+    return from ? mldt_place_name(ctx, from, src) : 0u;
 }
 
 /* In battle the shadows (and the menu's icons) are sent one after the other from one object's matrix (f_00136978's
@@ -510,7 +668,7 @@ static uint32_t mldt_rank_name(uint32_t src) {
 }
 
 RECOMP_OVERRIDE(0x001273B4) {
-    if (g_mldt_draw) {
+    if (g_mldt_draw && (!mldt_pops(ctx, ctx->r[1], ctx->r[1]) || g_mldt_draw == 2u)) {
         const uint32_t world = ctx->r[14] == 0x0011174Cu;
         const uint32_t ranked = g_mldt_battle && ctx->r[14] == MLDT_STATE_SENT;
         const uint32_t name = world ? mldt_world_name(ctx, ctx->r[1]) : ranked ? mldt_rank_name(ctx->r[1]) : 0u;
@@ -577,6 +735,15 @@ RECOMP_OVERRIDE(0x0052D750) {
     CALL(RECOMP_ORIGINAL(0x0052D750));
 }
 
+/* The game's own function at entry run nested, so that what follows it is done even when the time slice ends inside
+ * (CALL would return from the override there). Its override is entered again: it takes the flag back and lets it run. */
+static uint32_t g_mldt_again = 0u;
+static int mldt_again(void) {
+    const uint32_t again = g_mldt_again;
+    g_mldt_again = 0u;
+    return again != 0u;
+}
+
 RECOMP_OVERRIDE(0x00221CE0) {
     if (g_mldt_battle && ctx->r[14] == MLDT_BATTLE_DRAWN) {
         CALL(RECOMP_ORIGINAL(0x00221CE0));
@@ -589,7 +756,7 @@ RECOMP_OVERRIDE(0x00221CE0) {
 
 RECOMP_OVERRIDE(0x002E843C) {
     const uint32_t saved_lr = ctx->r[14];
-    if (saved_lr != MLDT_BATTLE_DRAW || g_mldt_battle || !g_mldt_battle_flags) {
+    if (mldt_again() || saved_lr != MLDT_BATTLE_DRAW || g_mldt_battle || !g_mldt_battle_flags) {
         CALL(RECOMP_ORIGINAL(0x002E843C));
         return;
     }
@@ -603,7 +770,8 @@ RECOMP_OVERRIDE(0x002E843C) {
         CALL(RECOMP_ORIGINAL(0x002E843C));
         return;
     }
-    CALL(RECOMP_ORIGINAL(0x002E843C)); /* the last of the update */
+    g_mldt_again = 1u;
+    if (!mldt_call_arm(ctx, 0x002E843Cu)) return; /* the last of the update */
     uint32_t keep[9]; /* r4-r11 and sp at 0x0052EC80 */
     for (uint32_t w = 0; w < 8u; ++w) keep[w] = ctx->r[4 + w];
     keep[8] = sp;
@@ -631,18 +799,21 @@ RECOMP_OVERRIDE(0x002E843C) {
         ctx->r[1] = sub_count;
         ctx->r[12] = 52u;
         SVC(0x002E843Cu, 0xF0u);
-        const uint32_t is_last = ctx->r[1];
+        const uint32_t is_last = ctx->r[1], alpha_bits = ctx->r[0];
 
         int ok = 1; /* the list and the third one emptied again, as at the step's start */
-        if (sub) ok = mldt_call(ctx, MLDT_BIND, list) && mldt_call_arm(ctx, MLDT_CLEAR) && mldt_call(ctx, MLDT_BATTLE_BEGIN3, third);
+        if (sub) ok = mldt_clear(ctx, list) && mldt_call(ctx, MLDT_BATTLE_BEGIN3, third);
         if (ok) {
             for (uint32_t w = 0; w < 8u; ++w) ctx->r[4 + w] = keep[w];
             ctx->r[13] = sp;
-            g_mldt_draw = 1u, g_mldt_battle = 1u, g_mldt_stop = MLDT_BATTLE_DRAWN, g_mldt_ranks = 0u;
+            g_mldt_draw = 1u + is_last, g_mldt_battle = 1u, g_mldt_stop = MLDT_BATTLE_DRAWN, g_mldt_ranks = 0u;
             ok = mldt_call_arm(ctx, MLDT_BATTLE_DRAW);
             g_mldt_draw = 0u, g_mldt_battle = 0u, g_mldt_stop = 0u;
         }
-        if (ok) ok = mldt_call(ctx, MLDT_BIND, list) && mldt_call_arm(ctx, MLDT_FLUSH) && mldt_image_shown(ctx, flags, is_last, byte_18);
+        if (ok) ok = mldt_call(ctx, MLDT_BIND, list) && mldt_call_arm(ctx, MLDT_FLUSH);
+        if (ok) mldt_quads(ctx, alpha_bits, is_last);
+        if (ok) ok = mldt_image_shown(ctx, flags, is_last, byte_18);
+        mldt_quads_back(ctx);
         ctx->r[12] = 53u;
         SVC(0x002E843Cu, 0xF0u);
         if (!ok) return;
@@ -656,7 +827,7 @@ RECOMP_OVERRIDE(0x002E843C) {
             if (ctx->r[2] && sub + 1u < sub_count - 1u) sub = sub_count - 2u;
         }
     }
-    g_mldt_ran = mem_read32(ctx, MLDT_G_NNGX + 0x9Cu);
+    if (!mldt_step_end(ctx, list)) return;
     for (uint32_t w = 0; w < 8u; ++w) ctx->r[4 + w] = keep[w];
     ctx->r[13] = sp;
     RETURN_TO(MLDT_BATTLE_DRAWN); /* the step goes on after the scene's writing */
@@ -675,8 +846,16 @@ static uint32_t g_mldt_fade_done = 0u; /* the images of this step are drawn: the
 static uint32_t g_mldt_fade_open = 0u; /* the host's calc bracket is open (the update part) */
 static uint32_t g_mldt_multi = 0u;     /* the images are being drawn: the writers are the game's */
 
-static void mldt_fade_images(Context *ctx, uint32_t fw, int *res) {
+static uint32_t g_mldt_fade_pair = 0u;   /* the fade function under way moves each world's fade on just before it writes it */
+static uint32_t g_mldt_fade_ticked = 0u; /* the fade moved on before its turn */
+
+static void mldt_fade_images(Context *ctx, uint32_t fw, uint32_t world, int *res) {
     *res = 0;
+    if (g_mldt_fade_pair && world == mem_read32(ctx, fw + 0xBCu)) {
+        const uint32_t other = mem_read32(ctx, fw + 0xC0u) + 0x2C4u;
+        if (!mldt_call(ctx, 0x005995C8u, other)) return;
+        g_mldt_fade_ticked = other;
+    }
     const uint32_t cur = mem_read8(ctx, fw + 0x3Cu);
     const uint32_t list = mem_read32(ctx, fw + 0x34u + ((cur ^ 1u) << 2));
     ctx->r[0] = 0u, ctx->r[1] = 0u, ctx->r[2] = 0u;
@@ -701,17 +880,20 @@ static void mldt_fade_images(Context *ctx, uint32_t fw, int *res) {
         ctx->r[1] = sub_count;
         ctx->r[12] = 52u;
         SVC(0x001EEC64u, 0xF0u);
-        const uint32_t is_last = ctx->r[1];
+        const uint32_t is_last = ctx->r[1], alpha_bits = ctx->r[0];
         int ok = 1;
-        if (sub) ok = mldt_call(ctx, MLDT_BIND, list) && mldt_call_arm(ctx, MLDT_CLEAR);
-        g_mldt_draw = 1u;
+        if (sub) ok = mldt_clear(ctx, list);
+        g_mldt_draw = 1u + is_last;
         for (uint32_t k = 0; ok && k < 2u; ++k) {
             const uint32_t w = mem_read32(ctx, fw + 0xBCu + 4u * k), vt = mem_read32(ctx, w);
             if (!mldt_call(ctx, mem_read32(ctx, vt + 0x3Cu), w)) ok = 0;
             else if (ctx->r[0]) ok = mldt_call(ctx, mem_read32(ctx, vt + 0x38u), w);
         }
         g_mldt_draw = 0u;
-        if (ok) ok = mldt_call(ctx, MLDT_BIND, list) && mldt_call_arm(ctx, MLDT_FLUSH) && mldt_image_shown(ctx, 0x01u, is_last, byte_18);
+        if (ok) ok = mldt_call(ctx, MLDT_BIND, list) && mldt_call_arm(ctx, MLDT_FLUSH);
+        if (ok) mldt_quads(ctx, alpha_bits, is_last);
+        if (ok) ok = mldt_image_shown(ctx, 0x01u, is_last, byte_18);
+        mldt_quads_back(ctx);
         ctx->r[12] = 53u;
         SVC(0x001EEC64u, 0xF0u);
         if (!ok) {
@@ -728,39 +910,95 @@ static void mldt_fade_images(Context *ctx, uint32_t fw, int *res) {
         }
     }
     g_mldt_multi = 0u;
-    g_mldt_ran = mem_read32(ctx, MLDT_G_NNGX + 0x9Cu);
+    if (!mldt_step_end(ctx, list)) return;
     *res = 1;
 }
 
-RECOMP_OVERRIDE(0x001EEC64) {
-    const uint32_t fw = ctx->r[0];
-    const uint32_t a0 = ctx->r[0], a1 = ctx->r[1], a2 = ctx->r[2], a3 = ctx->r[3], a12 = ctx->r[12];
-    if (g_mldt_fade) {
-        CALL(RECOMP_ORIGINAL(0x001EEC64));
-        return;
-    }
+/* a fade step begins (g_mldt_fade left at 0: it is the game's own), then ends */
+static void mldt_fade_begin(Context *ctx) {
+    const uint32_t fw = ctx->r[0], a1 = ctx->r[1], a2 = ctx->r[2], a3 = ctx->r[3], a12 = ctx->r[12];
     ctx->r[12] = 50u;
     SVC(0x001EEC64u, 0xF0u);
     const uint32_t enabled = ctx->r[12] ? ctx->r[0] : 0u;
-    ctx->r[0] = a0, ctx->r[1] = a1, ctx->r[2] = a2, ctx->r[3] = a3, ctx->r[12] = a12; /* the natives return in r0-r3 */
     if (enabled && mem_read8(ctx, fw + 0x3Eu) && !mem_read8(ctx, fw + 0x3Du) && mem_read8(ctx, fw + 0x3Cu) <= 1u) {
         g_mldt_fade = fw, g_mldt_fade_done = 0u;
         ctx->r[0] = 1u;
         ctx->r[12] = 72u;
         SVC(0x001EEC64u, 0xF0u);
         g_mldt_fade_open = 1u;
-        ctx->r[0] = fw, ctx->r[1] = a1, ctx->r[2] = a2, ctx->r[3] = a3, ctx->r[12] = a12;
     }
-    CALL(RECOMP_ORIGINAL(0x001EEC64));
-    if (g_mldt_fade) {
-        if (g_mldt_fade_open) { /* no writer ran: the bracket closed all the same */
-            ctx->r[0] = 0u, ctx->r[1] = 0u, ctx->r[2] = 0u;
-            ctx->r[12] = 72u;
-            SVC(0x001EEC64u, 0xF0u);
-            g_mldt_fade_open = 0u;
-        }
-        g_mldt_fade = 0u, g_mldt_fade_done = 0u;
+    ctx->r[0] = fw, ctx->r[1] = a1, ctx->r[2] = a2, ctx->r[3] = a3, ctx->r[12] = a12; /* the natives return in r0-r3 */
+}
+static void mldt_fade_end(Context *ctx) {
+    if (g_mldt_fade_open) { /* no writer ran: the bracket closed all the same */
+        ctx->r[0] = 0u, ctx->r[1] = 0u, ctx->r[2] = 0u;
+        ctx->r[12] = 72u;
+        SVC(0x001EEC64u, 0xF0u);
+        g_mldt_fade_open = 0u;
     }
+    g_mldt_fade = 0u, g_mldt_fade_done = 0u, g_mldt_fade_pair = 0u, g_mldt_fade_ticked = 0u;
+}
+/* a fade function: 0 when the step is the game's own, its function still to be run; 1 done, back to r14; -1 the run stops */
+static int mldt_fade(Context *ctx, uint32_t entry, uint32_t pair) {
+    const uint32_t lr = ctx->r[14];
+    if (mldt_again() || g_mldt_fade) return 0;
+    mldt_fade_begin(ctx);
+    if (!g_mldt_fade) return 0;
+    g_mldt_fade_pair = pair;
+    g_mldt_again = 1u;
+    const int ok = mldt_call_arm(ctx, entry);
+    const uint32_t r0 = ctx->r[0], r1 = ctx->r[1];
+    if (!ok) g_mldt_fade_open = 0u; /* nothing more asked of the host */
+    mldt_fade_end(ctx);
+    if (!ok) return -1;
+    ctx->r[0] = r0, ctx->r[1] = r1, ctx->r[14] = lr;
+    return 1;
+}
+RECOMP_OVERRIDE(0x001EEC64) {
+    const int done = mldt_fade(ctx, 0x001EEC64u, 0u);
+    if (done > 0) RETURN_TO(ctx->r[14]);
+    if (!done) CALL(RECOMP_ORIGINAL(0x001EEC64));
+}
+/* The fades to and from a menu, the save and a shop: six more of the same, each moving a world's fade on (f_005995C8)
+ * then writing it, one world after the other. The images being drawn at the first one's writing, the other's fade is
+ * moved on there, once. */
+RECOMP_OVERRIDE(0x001EDF30) {
+    const int done = mldt_fade(ctx, 0x001EDF30u, 1u);
+    if (done > 0) RETURN_TO(ctx->r[14]);
+    if (!done) CALL(RECOMP_ORIGINAL(0x001EDF30));
+}
+RECOMP_OVERRIDE(0x001EE0C0) {
+    const int done = mldt_fade(ctx, 0x001EE0C0u, 1u);
+    if (done > 0) RETURN_TO(ctx->r[14]);
+    if (!done) CALL(RECOMP_ORIGINAL(0x001EE0C0));
+}
+RECOMP_OVERRIDE(0x001EF7A8) {
+    const int done = mldt_fade(ctx, 0x001EF7A8u, 1u);
+    if (done > 0) RETURN_TO(ctx->r[14]);
+    if (!done) CALL(RECOMP_ORIGINAL(0x001EF7A8));
+}
+RECOMP_OVERRIDE(0x001EF938) {
+    const int done = mldt_fade(ctx, 0x001EF938u, 1u);
+    if (done > 0) RETURN_TO(ctx->r[14]);
+    if (!done) CALL(RECOMP_ORIGINAL(0x001EF938));
+}
+RECOMP_OVERRIDE(0x001F041C) {
+    const int done = mldt_fade(ctx, 0x001F041Cu, 1u);
+    if (done > 0) RETURN_TO(ctx->r[14]);
+    if (!done) CALL(RECOMP_ORIGINAL(0x001F041C));
+}
+RECOMP_OVERRIDE(0x001F05AC) {
+    const int done = mldt_fade(ctx, 0x001F05ACu, 1u);
+    if (done > 0) RETURN_TO(ctx->r[14]);
+    if (!done) CALL(RECOMP_ORIGINAL(0x001F05AC));
+}
+RECOMP_OVERRIDE(0x005995C8) {
+    if (g_mldt_fade_ticked && ctx->r[0] == g_mldt_fade_ticked) { /* moved on already */
+        g_mldt_fade_ticked = 0u;
+        RETURN_TO(ctx->r[14]);
+        return;
+    }
+    CALL(RECOMP_ORIGINAL(0x005995C8));
 }
 
 static void mldt_fade_write(Context *ctx, uint32_t original) {
@@ -777,7 +1015,7 @@ static void mldt_fade_write(Context *ctx, uint32_t original) {
     if (g_mldt_fade_done) RETURN_TO(saved_lr);
     if (!last) {
         int ok = 0;
-        mldt_fade_images(ctx, fw, &ok);
+        mldt_fade_images(ctx, fw, world, &ok);
         for (uint32_t w = 0; w < 8u; ++w) ctx->r[4 + w] = keep[w];
         ctx->r[13] = saved_sp;
         if (!ok) return;
@@ -804,22 +1042,6 @@ RECOMP_OVERRIDE(0x005AA760) { mldt_fade_write(ctx, MLDT_WRITE_B); }
  * its end. Each image of the step writes the scene, runs and shows it as a battle's does. Before, these screens were the
  * game's own 30 images a second, and none of them reached the window once a field or a battle had been shown. */
 enum { MLDT_MENU_THIRD = 0x5F85Cu };
-/* The list bound emptied for the next image. The loading thread sends the next screen's textures through it while the
- * frame waits: what it added since the run (done at +0x28, added at +0x20) is run first, or those textures are lost. */
-static int mldt_menu_clear(Context *ctx, uint32_t list) {
-    if (!mldt_call(ctx, MLDT_BIND, list)) return 0;
-    const uint32_t cl = mem_read32(ctx, MLDT_G_NNGX + 0x9Cu);
-    for (uint32_t turn = 0; ; ++turn) {
-        if (!mldt_call_arm(ctx, MLDT_WAIT)) return 0;
-        mem_write8(ctx, MLDT_G_NNGX + 0x12u, 0u); /* what comes from here waits for the next run */
-        if (mem_read32(ctx, cl + 0x28u) >= mem_read32(ctx, cl + 0x20u) || turn == 8u) break;
-        g_mldt_reenter = 1u;
-        const int ok = mldt_call_arm(ctx, MLDT_RUN);
-        g_mldt_reenter = 0u;
-        if (!ok) return 0;
-    }
-    return mldt_call_arm(ctx, MLDT_CLEAR);
-}
 static void mldt_menu(Context *ctx, uint32_t top, uint32_t right, uint32_t bottom, uint32_t past) { /* the three functions, then where the frame goes on */
     const uint32_t scene = ctx->r[0], lr = ctx->r[14], sp = ctx->r[13];
     uint32_t keep[8];
@@ -852,8 +1074,8 @@ static void mldt_menu(Context *ctx, uint32_t top, uint32_t right, uint32_t botto
         const uint32_t is_last = ctx->r[1], alpha_bits = ctx->r[0];
 
         int ok = 1;
-        if (sub) ok = mldt_menu_clear(ctx, list) && mldt_call(ctx, MLDT_BATTLE_BEGIN3, third);
-        g_mldt_draw = 1u;
+        if (sub) ok = mldt_clear(ctx, list) && mldt_call(ctx, MLDT_BATTLE_BEGIN3, third);
+        g_mldt_draw = 1u + is_last;
         ok = ok && mldt_call(ctx, top, scene) && mldt_call(ctx, right, scene) && mldt_call(ctx, bottom, scene);
         g_mldt_draw = 0u;
         if (ok) ok = mldt_call(ctx, MLDT_BIND, list) && mldt_call_arm(ctx, MLDT_FLUSH);
@@ -873,10 +1095,7 @@ static void mldt_menu(Context *ctx, uint32_t top, uint32_t right, uint32_t botto
             if (ctx->r[2] && sub + 1u < sub_count - 1u) sub = sub_count - 2u;
         }
     }
-    /* the next update sends textures through this list before the game runs it: emptied, or they would be added to a list
-     * already run, and never end */
-    if (!mldt_menu_clear(ctx, list)) return;
-    g_mldt_ran = mem_read32(ctx, MLDT_G_NNGX + 0x9Cu), g_mldt_sent = 1u;
+    if (!mldt_step_end(ctx, list)) return;
     for (uint32_t w = 0; w < 8u; ++w) ctx->r[4 + w] = keep[w];
     ctx->r[13] = sp;
     RETURN_TO(past); /* past the three calls */
@@ -937,4 +1156,301 @@ RECOMP_OVERRIDE_IN(MiniGame, 0x0000E4BC) {
     const uint32_t base = ctx->r[14] - 0x9624u;
     if (!(base & 0xFFFu)) { mldt_menu(ctx, base + 0xE4BCu, base + 0xE7C8u, base + 0xFBE8u, ctx->r[14] + 0x18u); return; }
     CALL(RECOMP_ORIGINAL_IN(MiniGame, 0x0000E4BC));
+}
+/* the credits, over the pictures and the puzzle's cubes (its other states keep their own image) */
+RECOMP_OVERRIDE_IN(StaffRoll, 0x00014848) {
+    const uint32_t base = ctx->r[14] - 0x17E80u;
+    if (!(base & 0xFFFu)) { mldt_menu(ctx, base + 0x14848u, base + 0x14BE0u, base + 0x180A0u, ctx->r[14] + 0x18u); return; }
+    CALL(RECOMP_ORIGINAL_IN(StaffRoll, 0x00014848));
+}
+
+/* Giant battles, HugeBattle's frame (0x00180324, r4 = this): the list this+0x1E4[cur] made at the step before run at its
+ * start, the other bound and emptied, the update; then from 0x00180574 the shadows' pass (0x00170140), what is seen,
+ * sorted, recorded once for the two screens (this+0x1F0...) and written, flushed at 0x00180B0C; then the list run at the
+ * start waited for and shown. Each image of the step does all that from the shadows' pass on (made to stop where the
+ * flush returns), runs its list and shows it. */
+enum { MLDT_HUGE_SHADOWS = 0x00170140u, MLDT_HUGE_DRAWN = 0x598u };
+static uint32_t g_mldt_huge_end = 0u;  /* where the scene's writing ends, 0 when none is under way */
+static uint32_t g_mldt_huge_more = 0u; /* an image before the step's last one */
+
+static void mldt_huge(Context *ctx) {
+    const uint32_t self = ctx->r[0], draw = ctx->r[14], sp = ctx->r[13], shadows = draw - 0x00180578u + MLDT_HUGE_SHADOWS;
+    uint32_t keep[8];
+    for (uint32_t w = 0; w < 8u; ++w) keep[w] = ctx->r[4 + w];
+    ctx->r[12] = 50u; /* engine mode on? (marks it used by the game) */
+    SVC(MLDT_RUN, 0xF0u);
+    if (!ctx->r[12] || !ctx->r[0]) {
+        ctx->r[0] = self;
+        CALL(RECOMP_ORIGINAL_IN(HugeBattle, 0x00170140));
+        return;
+    }
+    const uint32_t cur = mem_read32(ctx, self + 0x1ECu) & 1u, list = mem_read32(ctx, self + 0x1E4u + (cur ^ 1u) * 4u);
+    if (!mldt_call(ctx, MLDT_BIND, mem_read32(ctx, self + 0x1E4u + cur * 4u)) || !mldt_call_arm(ctx, MLDT_WAIT)) return;
+    if (!mldt_call(ctx, MLDT_BIND, list)) return;
+    const uint8_t byte_18 = mem_read8(ctx, MLDT_G_NNGX + 0x18u);
+
+    ctx->r[0] = 2u; /* one image per refresh of the display, each matrix placed as it is sent */
+    ctx->r[12] = 51u;
+    SVC(MLDT_RUN, 0xF0u);
+    const uint32_t sub_count = ctx->r[0] ? ctx->r[0] : 1u;
+    ctx->r[12] = 75u; /* the bottom screen shown is the last one made */
+    SVC(MLDT_RUN, 0xF0u);
+
+    mldt_battle_names_step();
+    for (uint32_t sub = 0; sub < sub_count; ++sub) {
+        ctx->r[0] = sub;
+        ctx->r[1] = sub_count;
+        ctx->r[12] = 52u;
+        SVC(MLDT_RUN, 0xF0u);
+        const uint32_t is_last = ctx->r[1], alpha_bits = ctx->r[0];
+
+        int ok = sub ? mldt_clear(ctx, list) : 1;
+        g_mldt_draw = 1u + is_last, g_mldt_huge_more = !is_last, g_mldt_huge_end = g_mldt_stop = draw + MLDT_HUGE_DRAWN;
+        if (ok) ok = mldt_call(ctx, shadows, self);
+        if (ok) {
+            for (uint32_t w = 0; w < 8u; ++w) ctx->r[4 + w] = keep[w];
+            ctx->r[13] = sp;
+            ok = mldt_call_arm(ctx, draw);
+        }
+        g_mldt_draw = g_mldt_huge_more = g_mldt_huge_end = g_mldt_stop = 0u;
+        if (ok) mldt_quads(ctx, alpha_bits, is_last);
+        if (ok) ok = mldt_image_shown(ctx, 0u, is_last, byte_18);
+        mldt_quads_back(ctx);
+        ctx->r[12] = 53u;
+        SVC(MLDT_RUN, 0xF0u);
+        if (!ok) return;
+
+        ctx->r[0] = 5u; /* the image just shown, into the host's queue */
+        ctx->r[12] = 54u;
+        SVC(MLDT_RUN, 0xF0u);
+        if (!is_last) {
+            ctx->r[12] = 63u;
+            SVC(MLDT_RUN, 0xF0u);
+            if (ctx->r[2] && sub + 1u < sub_count - 1u) sub = sub_count - 2u;
+        }
+    }
+    if (!mldt_step_end(ctx, list)) return;
+    for (uint32_t w = 0; w < 8u; ++w) ctx->r[4 + w] = keep[w];
+    ctx->r[13] = sp;
+    RETURN_TO(draw + MLDT_HUGE_DRAWN);
+}
+
+RECOMP_OVERRIDE_IN(HugeBattle, 0x00170140) {
+    if (!g_mldt_draw) {
+        mldt_huge(ctx);
+        return;
+    }
+    CALL(RECOMP_ORIGINAL_IN(HugeBattle, 0x00170140));
+}
+RECOMP_OVERRIDE(0x006128DC) {
+    const uint32_t end = g_mldt_huge_end;
+    const int last = end && ctx->r[14] == end;
+    CALL(RECOMP_ORIGINAL(0x006128DC));
+    if (last) { /* back to mldt_call_arm, which stops there */
+        ctx->exit = EXIT_UNWIND;
+        ctx->r[15] = end;
+    }
+}
+/* the frame's time left over given to the loading of what comes next: once a step */
+RECOMP_OVERRIDE_IN(HugeBattle, 0x00170B10) {
+    if (g_mldt_huge_more) RETURN_TO(ctx->r[14]);
+    CALL(RECOMP_ORIGINAL_IN(HugeBattle, 0x00170B10));
+}
+/* its own copies of the three functions that write a matrix (0x00142824, 0x0014285C, 0x001428E0 above) */
+RECOMP_OVERRIDE_IN(HugeBattle, 0x000EB7F0) {
+    if (g_mldt_draw) {
+        const uint32_t normal = (ctx->r[14] & 0xFFFu) == 0xC10u && ctx->r[1] - ctx->r[13] < 0x100u; /* as below */
+        const uint32_t name = normal ? ctx->r[8] + 0x8Cu : ctx->r[1];
+        if (!mldt_pops(ctx, ctx->r[1], name) || g_mldt_draw == 2u) {
+            ctx->r[3] = normal ? (ctx->r[8] + 0x8Cu) | 2u : 0u;
+            ctx->r[12] = normal ? 78u : 27u;
+            SVC(0x00142824u, 0xF0u);
+            if (ctx->r[12]) RETURN_TO(ctx->r[14]);
+        }
+    }
+    CALL(RECOMP_ORIGINAL_IN(HugeBattle, 0x000EB7F0));
+}
+RECOMP_OVERRIDE_IN(HugeBattle, 0x000EB828) {
+    if (g_mldt_draw) { /* an object's own matrix by the view, made on the stack: named by the object (r8 + 0x8C) */
+        const uint32_t named = (ctx->r[14] & 0xFFFu) == 0xBE8u && ctx->r[1] - ctx->r[13] < 0x100u;
+        const uint32_t name = named ? ctx->r[8] + 0x8Cu : ctx->r[1];
+        if (!mldt_pops(ctx, ctx->r[1], name) || g_mldt_draw == 2u) {
+            ctx->r[3] = named ? (ctx->r[8] + 0x8Cu) | 1u : 0u;
+            ctx->r[12] = named ? 77u : 71u;
+            SVC(0x0014285Cu, 0xF0u);
+            if (ctx->r[12]) RETURN_TO(ctx->r[14]);
+        }
+    }
+    CALL(RECOMP_ORIGINAL_IN(HugeBattle, 0x000EB828));
+}
+RECOMP_OVERRIDE_IN(HugeBattle, 0x000EB8AC) {
+    if (g_mldt_draw) {
+        ctx->r[12] = 22u;
+        SVC(0x001428E0u, 0xF0u);
+        if (ctx->r[12]) RETURN_TO(ctx->r[14]);
+    }
+    CALL(RECOMP_ORIGINAL_IN(HugeBattle, 0x000EB8AC));
+}
+
+/* A material's commands written (nw::gfx, 0x004ACA1C and the giant battles' copy; r0 = the draw's context, +0x20 the
+ * material): its colours (material +0x30, at +0x24: eleven of four floats, then their bytes) and the matrices of its
+ * textures (material +0x38: how many at +0x168, 0x58 bytes each from +0x16C: the matrix at +0x28, made there from the
+ * scale, turn and move at +0x10 when +0x24 says they changed) are written once a step by their animation: on their way
+ * while the function reads them (native 82, back at 69). */
+enum { MLDT_TEX_MATRIX = 0x004C8EE0u };
+static uint32_t g_mldt_in_material = 0u;
+static int mldt_heap(uint32_t a) { return a >= 0x08000000u && a < 0x1C000000u && !(a & 3u); }
+static void mldt_value(Context *ctx, uint32_t native, uint32_t at, uint32_t words, uint32_t kind) {
+    ctx->r[0] = at, ctx->r[1] = words, ctx->r[2] = kind, ctx->r[12] = native;
+    SVC(MLDT_RUN, 0xF0u);
+}
+static int mldt_material(Context *ctx, uint32_t entry) {
+    const uint32_t c = ctx->r[0], arg = ctx->r[1], mat = mem_read32(ctx, c + 0x20u);
+    uint32_t held = 0u;
+    if (mldt_heap(mat) && mat != mem_read32(ctx, c + 0x24u)) {
+        const uint32_t colours = mem_read32(ctx, mat + 0x30u), textures = mem_read32(ctx, mat + 0x38u);
+        const uint32_t n = mldt_heap(textures) ? mem_read32(ctx, textures + 0x168u) : 0u;
+        for (uint32_t i = 0; i < n && n <= 3u; ++i) {
+            const uint32_t t = textures + 0x16Cu + i * 0x58u;
+            if (!mem_read8(ctx, t + 0x25u)) continue;
+            if (mem_read8(ctx, t + 0x24u)) { /* changed: the matrix made as the function does */
+                ctx->r[13] -= 0x40u;
+                const uint32_t out = ctx->r[13];
+                for (uint32_t w = 0; w < 5u; ++w) ctx->vfp[w] = mem_read32(ctx, t + 0x10u + w * 4u);
+                ctx->r[1] = mem_read8(ctx, t + 0x0Cu);
+                const int ok = mldt_call(ctx, MLDT_TEX_MATRIX, out);
+                ctx->r[13] = out + 0x40u;
+                if (!ok) return 0;
+                for (uint32_t w = 0; w < 12u; ++w) mem_write32(ctx, t + 0x28u + w * 4u, mem_read32(ctx, out + w * 4u));
+                mem_write8(ctx, t + 0x24u, 0u);
+            }
+            mldt_value(ctx, 82u, t + 0x28u, 12u, 0u), ++held;
+        }
+        if (mldt_heap(colours)) {
+            mldt_value(ctx, 82u, colours + 0x24u, 44u, 2u), ++held;
+            mldt_value(ctx, 82u, colours + 0xD4u, 11u, 1u), ++held;
+        }
+    }
+    ctx->r[1] = arg;
+    g_mldt_in_material = 1u;
+    const int ok = mldt_call(ctx, entry, c);
+    g_mldt_in_material = 0u;
+    while (held--) mldt_value(ctx, 69u, 0u, 0u, 0u);
+    return ok;
+}
+RECOMP_OVERRIDE(0x004ACA1C) {
+    const uint32_t lr = ctx->r[14];
+    if (g_mldt_draw && !g_mldt_in_material) {
+        if (mldt_material(ctx, 0x004ACA1Cu)) RETURN_TO(lr);
+        return;
+    }
+    CALL(RECOMP_ORIGINAL(0x004ACA1C));
+}
+RECOMP_OVERRIDE_IN(HugeBattle, 0x000EF328) {
+    const uint32_t lr = ctx->r[14], page = lr & 0xFFFu;
+    const uint32_t from = page == 0x864u ? 0x00011864u : page == 0xD20u ? 0x00018D20u : page == 0x270u ? 0x00170270u : 0u;
+    if (g_mldt_draw && !g_mldt_in_material && from) {
+        if (mldt_material(ctx, lr - from + 0x000EF328u)) RETURN_TO(lr);
+        return;
+    }
+    CALL(RECOMP_ORIGINAL_IN(HugeBattle, 0x000EF328));
+}
+
+/* A line of text drawn (f_002C1258(text, string), everywhere): where it starts (text +0x5828 and +0x582C) is made there
+ * from the place its step gave it, rounded down by f_005F67E8: on its way between the two steps' once rounded, as the
+ * help lines running under the menus. Named by the text and the string: one text draws many lines. */
+static uint32_t g_mldt_line = 0u, g_mldt_line_round = 0u;
+RECOMP_OVERRIDE(0x002C1258) {
+    const uint32_t lr = ctx->r[14];
+    if (g_mldt_draw && !g_mldt_line) {
+        g_mldt_line = (ctx->r[0] ^ ctx->r[1] * 0x9E3779B1u) | 1u;
+        const int ok = mldt_call(ctx, 0x002C1258u, ctx->r[0]);
+        g_mldt_line = 0u;
+        if (ok) RETURN_TO(lr);
+        return;
+    }
+    CALL(RECOMP_ORIGINAL(0x002C1258));
+}
+RECOMP_OVERRIDE(0x005F67E8) {
+    const uint32_t lr = ctx->r[14];
+    if (g_mldt_line && !g_mldt_line_round && lr >= 0x002C156Cu && lr < 0x002C1694u) {
+        const uint32_t at = ctx->r[7] + (lr < 0x002C15BCu ? 0x28u : 0x2Cu);
+        g_mldt_line_round = 1u;
+        const int ok = mldt_call(ctx, 0x005F67E8u, ctx->r[0]);
+        g_mldt_line_round = 0u;
+        if (!ok) return;
+        mem_write32(ctx, at, ctx->vfp[0]); /* where the function puts it on its return */
+        ctx->r[3] = g_mldt_line + (at & 4u);
+        mldt_value(ctx, 82u, at, 1u, 0x102u);
+        ctx->vfp[0] = mem_read32(ctx, at);
+        mldt_value(ctx, 69u, 0u, 0u, 0u);
+        RETURN_TO(lr);
+        return;
+    }
+    CALL(RECOMP_ORIGINAL(0x005F67E8));
+}
+
+/* A battle's panel or picture set up for drawing (f_003309D0(state, piece, ..)): the piece's colours, +0x74 to +0x80,
+ * written once a step (the dust and the panels that fade), on their way while the function reads them. It starts with its
+ * world matrix, sent just after: known by that one's name, the pieces changing places in their list. */
+static uint32_t g_mldt_piece = 0u;
+RECOMP_OVERRIDE(0x003309D0) {
+    const uint32_t lr = ctx->r[14], r0 = ctx->r[0], r1 = ctx->r[1], r2 = ctx->r[2], r3 = ctx->r[3];
+    if (g_mldt_draw && !g_mldt_piece && mldt_heap(r1)) {
+        ctx->r[3] = mldt_place_name(ctx, r1 & ~1u, r1);
+        mldt_value(ctx, 82u, r1 + 0x74u, 4u, 0x101u);
+        ctx->r[1] = r1, ctx->r[2] = r2, ctx->r[3] = r3;
+        g_mldt_piece = 1u;
+        const int ok = mldt_call(ctx, 0x003309D0u, r0);
+        g_mldt_piece = 0u;
+        mldt_value(ctx, 69u, 0u, 0u, 0u);
+        if (ok) RETURN_TO(lr);
+        return;
+    }
+    CALL(RECOMP_ORIGINAL(0x003309D0));
+}
+
+/* A cell written (CellAnime::drawCore(cell, state, where, pattern, ..), the 2D pictures of every screen): its sixteen
+ * constant colours, +0x7C, the fades and flashes of the menus, on their way while the function reads them. The same cell
+ * drawn many times, its colours set before each: known by its turn in the image. */
+static uint32_t g_mldt_cell = 0u;
+RECOMP_OVERRIDE(0x00136978) {
+    const uint32_t lr = ctx->r[14], r0 = ctx->r[0], r1 = ctx->r[1], r2 = ctx->r[2], r3 = ctx->r[3];
+    if (g_mldt_draw && !g_mldt_cell) {
+        ctx->r[3] = r0;
+        mldt_value(ctx, 82u, r0 + 0x7Cu, 16u, 0x101u);
+        ctx->r[1] = r1, ctx->r[2] = r2, ctx->r[3] = r3;
+        g_mldt_cell = 1u;
+        const int ok = mldt_call(ctx, 0x00136978u, r0);
+        g_mldt_cell = 0u;
+        const uint32_t end = ctx->r[0];
+        mldt_value(ctx, 69u, 0u, 0u, 0u);
+        ctx->r[0] = end;
+        if (ok) RETURN_TO(lr);
+        return;
+    }
+    CALL(RECOMP_ORIGINAL(0x00136978));
+}
+
+/* A point of a plain shape coloured (PrimVtxBuf::vtxClr(buffer, colour), after its vtxPos: the veils of the menus' fades,
+ * the credits'): written again for each image in a new place of the buffer, the colour on its way from the step before's
+ * of the same point, known by who writes it and where it lies (the buffer's place at +0x137E0). */
+RECOMP_OVERRIDE(0x001C914C) {
+    const uint32_t lr = ctx->r[14], r0 = ctx->r[0], r1 = ctx->r[1];
+    static uint32_t inside = 0u;
+    if (g_mldt_draw && !inside) {
+        const uint32_t at = mem_read32(ctx, r0 + 0x137E0u);
+        uint32_t name = lr;
+        for (uint32_t w = 0; w < 3u; ++w) name = (name ^ mem_read32(ctx, at + w * 4u)) * 0x9E3779B1u;
+        ctx->r[3] = name | 1u;
+        mldt_value(ctx, 82u, r1, 1u, 0x101u);
+        ctx->r[1] = r1;
+        inside = 1u;
+        const int ok = mldt_call(ctx, 0x001C914Cu, r0);
+        inside = 0u;
+        mldt_value(ctx, 69u, 0u, 0u, 0u);
+        if (ok) RETURN_TO(lr);
+        return;
+    }
+    CALL(RECOMP_ORIGINAL(0x001C914C));
 }

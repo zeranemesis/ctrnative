@@ -677,10 +677,18 @@ RECOMP_OVERRIDE(0x0014FC54) {
 
 /* f_002F1F34(list, flush): the renderer's run noted */
 RECOMP_OVERRIDE(0x002F1F34) {
-    const uint32_t was = g_mlss_from_render;
-    g_mlss_from_render = ctx->r[14] == MLSS_RENDER_RUN_LR;
-    CALL(RECOMP_ORIGINAL(0x002F1F34));
+    static uint32_t again = 0u; /* nested: the note taken back even when the time slice ends inside */
+    const uint32_t lr = ctx->r[14], was = g_mlss_from_render;
+    if (again) {
+        again = 0u;
+        CALL(RECOMP_ORIGINAL(0x002F1F34));
+        return;
+    }
+    again = 1u;
+    g_mlss_from_render = lr == MLSS_RENDER_RUN_LR;
+    const int ok = mlss_call_arm(ctx, 0x002F1F34u);
     g_mlss_from_render = was;
+    if (ok) RETURN_TO(lr);
 }
 
 /* nngxRunCmdlist(cl) */
