@@ -124,6 +124,7 @@ static void mlss_colours(Context *ctx, uint32_t cl, uint32_t alpha_bits, uint32_
         uint32_t base = mem_read32(ctx, req_arr + (q * REQ_WORDS + 1u) * 4u);
         uint32_t words = (mem_read32(ctx, req_arr + (q * REQ_WORDS + 2u) * 4u) & ~3u) / 4u;
         uint32_t jsz[2] = {0u, 0u}, jad[2] = {0u, 0u};
+        const uint32_t heap = base >= 0x30000000u ? 0x30000000u : 0x14000000u; /* where the linear heap is (0x14000000: a state saved before 2026-12-16) */
         for (uint32_t hop = 0; hop < 4096u && base; ++hop) { /* the list, then the buffers it jumps to (a call: channel 0 there, channel 1 back) */
             uint32_t next = 0u;
             for (uint32_t i = 0; i + 2u <= words && !next;) {
@@ -137,7 +138,7 @@ static void mlss_colours(Context *ctx, uint32_t cl, uint32_t alpha_bits, uint32_
                     else if (r == 0x23Au || r == 0x23Bu) jad[r - 0x23Au] = v;
                     else if ((r == 0x23Cu || r == 0x23Du) && jad[r - 0x23Cu] && jsz[r - 0x23Cu] && jsz[r - 0x23Cu] < 0x10000u) {
                         const uint32_t jp = jad[r - 0x23Cu] << 3; /* FCRAM (the linear heap) or VRAM */
-                        next = jp >= 0x20000000u && jp < 0x28000000u ? jp - 0x0C000000u : jp >= 0x18000000u && jp < 0x18600000u ? jp + 0x07000000u : 0u;
+                        next = jp >= 0x20000000u && jp < 0x28000000u ? jp - 0x20000000u + heap : jp >= 0x18000000u && jp < 0x18600000u ? jp + 0x07000000u : 0u;
                         if (next) words = jsz[r - 0x23Cu] * 2u;
                     } else if (((((r >= 0xC0u && r < 0xE0u) || r >= 0xF0u) && r < 0x100u && (r & 7u) == 3u) || r == 0xA9u || r == 0xAAu) && n < MLSS_COLS)
                         g_mlss_col_name[n] = texture << 8 ^ r, g_mlss_col_reg[n] = (uint8_t)r, g_mlss_col_va[n] = at, g_mlss_col_cur[n++] = v; /* a stage's constant colour, or the noise's phases */

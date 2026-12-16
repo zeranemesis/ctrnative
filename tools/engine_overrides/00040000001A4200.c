@@ -64,7 +64,7 @@ static inline int poochy_call(Context *ctx, uint32_t entry) {
     }
 }
 
-static inline int poochy_ok(uint32_t a) { return a >= 0x08000000u && a < 0x18000000u && !(a & 3u); }
+static inline int poochy_ok(uint32_t a) { return ((a >= 0x08000000u && a < 0x18000000u) || (a >= 0x30000000u && a < 0x38000000u)) && !(a & 3u); }
 
 /* a task's member functor's code (node+0xC object, +0x10 function or vtable offset, +0x14 adjust, odd: virtual) */
 static uint32_t poochy_target(Context *ctx, uint32_t node) {

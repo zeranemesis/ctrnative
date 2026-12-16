@@ -33,7 +33,7 @@ static uint32_t g_br_alpha = 0x3F800000u; /* this image's place between the step
 static uint32_t g_br_cut = 0u, g_br_cam_src = 0u, g_br_cam_tick = 0u, g_br_cam_seen = 0u;
 static float g_br_cam[12];
 static int br_cam_read(Context *ctx, uint32_t src, float *m) {
-    if (src < 0x08000000u || src >= 0x20000000u) return 0;
+    if (src < 0x08000000u || src >= 0x38000000u) return 0;
     for (int k = 0; k < 12; ++k) { const uint32_t v = mem_read32(ctx, src + 4u * k); memcpy(&m[k], &v, 4); }
     for (int r = 0; r < 3; ++r) {
         const float l = m[r * 4] * m[r * 4] + m[r * 4 + 1] * m[r * 4 + 1] + m[r * 4 + 2] * m[r * 4 + 2];
@@ -604,6 +604,7 @@ static void br_reqpass(Context *ctx, uint32_t lp0) {
  * materials' colours. Named by their place along the chain instead, some were paired wrong (white images) */
 static void br_walk(Context *ctx, uint32_t a, uint32_t bytes, int depth, uint32_t *seen, uint32_t *jr) {
     /* a jump does not come back: the chain is followed list after list */
+    const uint32_t heap = a >= 0x30000000u ? 0x30000000u : 0x14000000u; /* where the linear heap is (0x14000000: a state saved before 2026-12-16) */
     for (; a && bytes >= 8u && bytes <= 0x100000u && ++*seen <= 20000u; ++depth) {
         if (depth) br_listpass(ctx, a, a + bytes, g_br_alpha, 0x80000000u | ((a >> 1) & ~1u)); /* even: not a skinned mesh's */
         const uint32_t *w = (const uint32_t *)(FASTMEM(ctx) + a), nn = bytes >> 2;
@@ -616,7 +617,7 @@ static void br_walk(Context *ctx, uint32_t a, uint32_t bytes, int depth, uint32_
                 if (rr >= 0x238u && rr <= 0x23Bu) jr[rr - 0x238u] = v * 8u;
                 else if (rr == 0x23Cu || rr == 0x23Du) {
                     const uint32_t p = jr[2u + rr - 0x23Cu];
-                    next = p >= 0x18000000u && p < 0x18600000u ? p - 0x18000000u + 0x1F000000u : p >= 0x20000000u && p < 0x28000000u ? p - 0x20000000u + 0x14000000u : 0u;
+                    next = p >= 0x18000000u && p < 0x18600000u ? p - 0x18000000u + 0x1F000000u : p >= 0x20000000u && p < 0x28000000u ? p - 0x20000000u + heap : 0u;
                     nbytes = jr[rr - 0x23Cu];
                     if (!next) nbytes = 0, next = 1u; /* a place out of reach: the chain ends */
                 }

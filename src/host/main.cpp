@@ -199,17 +199,18 @@ LONG WINAPI report_crash(EXCEPTION_POINTERS* e) {
 // pages with a drawing pending are read-only in the game's view; its first write there has the drawing written
 // first (pn_cpu_wrote), as on the console, then goes on. CTRN_NO_GUARD=1 turns it off.
 struct Guard {
-  static constexpr uint32_t kLinear = 0x14000000, kPages = host::Memory::kFcramSize >> 12;
+  static constexpr uint32_t kPages = host::Memory::kFcramSize >> 12;
   host::Kernel* kernel = nullptr;
   host::Memory* memory = nullptr;
   pn_engine* engine = nullptr;
   std::vector<uint16_t> count = std::vector<uint16_t>(kPages); // pending ranges over each linear page
   std::vector<std::pair<uint32_t, uint32_t>> ranges;              // the pending ranges themselves (physical, size)
   uint64_t faults = 0;
+  uint32_t linear() const { return kernel->linear_base(); } // asked each time: a save state brings its own
 } g_guard;
 
 void guard_protect(uint32_t page, bool guarded, uint32_t pages = 1) { // page: of the linear heap
-  uint8_t* at = g_guard.memory->fastmem() + g_guard.kLinear + (uint64_t{page} << 12);
+  uint8_t* at = g_guard.memory->fastmem() + g_guard.linear() + (uint64_t{page} << 12);
 #if defined(_WIN32)
   DWORD old;
   VirtualProtect(at, size_t{pages} << 12, guarded ? PAGE_READONLY : PAGE_READWRITE, &old);
@@ -221,7 +222,7 @@ void guard_protect(uint32_t page, bool guarded, uint32_t pages = 1) { // page: o
 // the game wrote to a guarded page (at: in the game's view): the drawing pending there written first, the page
 // the game's again; false when the page is not one of ours
 bool guard_hit(uintptr_t at) {
-  const uintptr_t linear = reinterpret_cast<uintptr_t>(g_guard.memory->fastmem()) + g_guard.kLinear;
+  const uintptr_t linear = reinterpret_cast<uintptr_t>(g_guard.memory->fastmem()) + g_guard.linear();
   if (at < linear || at >= linear + host::Memory::kFcramSize) return false;
   const uint32_t page = static_cast<uint32_t>((at - linear) >> 12);
   auto lock = g_guard.kernel->lock();
@@ -263,7 +264,7 @@ void guard_pending(void*, uint32_t address, uint32_t size, int pending) {
   for (uint32_t p = first; p <= last; ++p) {
     bool change = false;
     // the game's linear mapping of that page (none: nothing of the game's code writes there)
-    if (g_guard.memory->to_physical(g_guard.kLinear + (p << 12)) == host::Memory::kFcram + (p << 12)) {
+    if (g_guard.memory->to_physical(g_guard.linear() + (p << 12)) == host::Memory::kFcram + (p << 12)) {
       uint16_t& n = g_guard.count[p];
       if (pending) change = n++ == 0;
       else if (n) change = --n == 0;
@@ -296,7 +297,7 @@ struct sigaction g_guard_previous;
 void guard_writes(int signal, siginfo_t* info, void* context) {
   if (info->si_code == SEGV_ACCERR && g_guard.memory && guard_hit(reinterpret_cast<uintptr_t>(info->si_addr))) return;
   if (g_guard.memory) { // released by another thread meanwhile: the page writable again, the write retried
-    const uintptr_t linear = reinterpret_cast<uintptr_t>(g_guard.memory->fastmem()) + g_guard.kLinear;
+    const uintptr_t linear = reinterpret_cast<uintptr_t>(g_guard.memory->fastmem()) + g_guard.linear();
     const uintptr_t at = reinterpret_cast<uintptr_t>(info->si_addr);
     if (info->si_code == SEGV_ACCERR && at - linear < host::Memory::kFcramSize &&
         !g_guard.count[(at - linear) >> 12]) {
@@ -442,6 +443,8 @@ int main(int argc, char** argv) {
   image.priority = exheader[0x20F];
   std::memcpy(image.name, exheader.data(), 8);
   std::memcpy(&image.program_id, exheader.data() + 0x200, 8);
+  for (uint32_t at = 0x370; at < 0x3E0; at += 4) // the kernel's descriptors: 1111110 and the version the game is made for
+    if (const uint32_t d = u32(exheader, at); d >> 25 == 0x7E) image.kernel_version = d & 0xFFFF;
   // the application's memory by the old 3DS's system mode, flag 0's high nibble: 0 prod 64 MiB, 2 dev1 96 MiB,
   // 3 dev2 80 MiB, 4 dev3 72 MiB, 5 dev4 32 MiB
   // CTRN_MEMORY_MODE: the loader's override (Luma's, as a plugin loader sets it for the title it starts)

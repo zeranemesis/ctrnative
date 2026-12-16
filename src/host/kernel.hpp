@@ -151,6 +151,7 @@ public:
     uint32_t app_memory; // bytes of FCRAM for the application
     char name[8];        // the exheader's code set name (Luma's process name)
     uint64_t program_id; // the exheader's
+    uint32_t kernel_version; // the exheader's (its kernel descriptors), 0: none
   };
   void load(const Image& image);
 
@@ -365,8 +366,8 @@ public:
   } regions_[3];
   struct { uint32_t text, text_end, ro_end, end; } code_{}; // the game's segments, .text first
   uint32_t heap_top_ = 0x08000000;
-  uint32_t linear_base_ = 0x14000000;
-  static constexpr uint32_t kLinearNew = 0x30000000; // the linear heap seen again there (kernel 8.0's mapping)
+  uint32_t linear_base_ = 0x14000000; // kLinearNew for a game made for the kernel 8.0 (2.44) or later
+  static constexpr uint32_t kLinearNew = 0x30000000; // an older game sees its linear heap again there
   char name_[8] = {}; // the game's code set name
   Image image_{};     // the game's code set (Luma's GetProcessInfo 0x10001 to 0x10007)
   // a console module that runs beside the game on a console with Luma, from the SD card's boot.firm (rosalina, pid

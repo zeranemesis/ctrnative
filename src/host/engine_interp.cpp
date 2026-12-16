@@ -265,7 +265,7 @@ void EngineInterp::interp_mtx34(const Mtx34& a, const Mtx34& b, float alpha, flo
 }
 
 bool EngineInterp::is_heap_addr(uint32_t addr, uint32_t sp) {
-  if (addr < 0x00400000u || addr >= 0x30000000u) return false;
+  if (addr < 0x00400000u || addr >= 0x38000000u) return false;
   // Stack on 3DS lives around 0x0FFFFFFF; exclude anything within 128 KiB of current SP
   if (sp >= 0x00020000u && addr >= sp - 0x00020000u && addr <= sp + 0x00020000u) return false;
   return true;
@@ -983,7 +983,7 @@ uint64_t EngineInterp::subframe_pace(bool& skip_to_last, bool by_first_refresh) 
 }
 
 void EngineInterp::note_camera(uint32_t camera_ptr) {
-  if (!enabled() || camera_ptr < 0x00400000u || camera_ptr >= 0x30000000u) return;
+  if (!enabled() || camera_ptr < 0x00400000u || camera_ptr >= 0x38000000u) return;
   known_cameras_.insert(camera_ptr);
   if (known_cameras_.size() > 16) known_cameras_.clear(), known_cameras_.insert(camera_ptr);
   const uint32_t view_addr = camera_ptr + 0x148u;
@@ -1068,7 +1068,7 @@ void EngineInterp::note_camera(uint32_t camera_ptr) {
 
 void EngineInterp::lyt_pane_begin(uint32_t pane, uint32_t mtx_addr, uint32_t alpha_addr) {
   saved_lyt_.clear();
-  if (active() && pane >= 0x00400000u && pane < 0x30000000u) lyt_pane(pane, mtx_addr, alpha_addr);
+  if (active() && pane >= 0x00400000u && pane < 0x38000000u) lyt_pane(pane, mtx_addr, alpha_addr);
 }
 
 void EngineInterp::lyt_pane(uint32_t pane, uint32_t mtx_addr, uint32_t alpha_addr) {
@@ -1122,9 +1122,9 @@ void EngineInterp::lyt_pane(uint32_t pane, uint32_t mtx_addr, uint32_t alpha_add
 
 void EngineInterp::lyt_layout_begin(uint32_t layout_ptr, bool root_pane) {
   saved_lyt_.clear();
-  if (!active() || layout_ptr < 0x00400000u || layout_ptr >= 0x30000000u) return;
+  if (!active() || layout_ptr < 0x00400000u || layout_ptr >= 0x38000000u) return;
   const uint32_t root = root_pane ? layout_ptr : memory_.read32(layout_ptr + 0x10u);
-  if (root < 0x00400000u || root >= 0x30000000u) return;
+  if (root < 0x00400000u || root >= 0x38000000u) return;
 
   uint32_t stack[256];
   int sp = 0;
@@ -1143,7 +1143,7 @@ void EngineInterp::lyt_layout_begin(uint32_t layout_ptr, bool root_pane) {
     // Push children from intrusive LinkList at pane + 0x14 (sentinel = pane + 0x14, child = node - 4)
     const uint32_t sentinel = pane + 0x14u;
     uint32_t node = memory_.read32(sentinel);
-    for (int g = 0; node != sentinel && node >= 0x00400000u && node < 0x30000000u && g < 128; ++g) {
+    for (int g = 0; node != sentinel && node >= 0x00400000u && node < 0x38000000u && g < 128; ++g) {
       const uint32_t child = node - 4u;
       if (sp < 256) stack[sp++] = child;
       node = memory_.read32(node);
@@ -1158,11 +1158,11 @@ void EngineInterp::lyt_layout_end() {
 }
 
 void EngineInterp::cpu_ptcl_begin(uint32_t emitter_ptr, uint32_t cmd_start, bool is_child) {
-  if (!enabled() || emitter_ptr < 0x00400000u || emitter_ptr >= 0x30000000u) return;
+  if (!enabled() || emitter_ptr < 0x00400000u || emitter_ptr >= 0x38000000u) return;
   PendingCpuPtclCall call{};
   call.cmd_start = cmd_start;
   uint32_t p = memory_.read32(emitter_ptr + (is_child ? 0xB0u : 0xACu));
-  for (int guard = 0; p >= 0x00400000u && p < 0x30000000u && guard < 512; ++guard) {
+  for (int guard = 0; p >= 0x00400000u && p < 0x38000000u && guard < 512; ++guard) {
     const int32_t age = static_cast<int32_t>(memory_.read32(p + 0xF0u));
     const int32_t life = static_cast<int32_t>(memory_.read32(p + 0xF4u));
     if (age < life) {
@@ -1485,7 +1485,7 @@ bool EngineInterp::write_mtx44_cmd(uint32_t dst, uint32_t src, uint32_t header, 
 void EngineInterp::vsh_uniform_begin(uint32_t reg_idx, uint32_t vec4_count, uint32_t src_va, uint32_t sp, uint32_t lr) {
   saved_vsh_.emplace_back(); // always one, for the vsh_uniform_end() that follows: nothing to put back when nothing moved
   SavedBytes& sb = saved_vsh_.back();
-  if (!active() || src_va < 0x00100000u || src_va >= 0x30000000u) return;
+  if (!active() || src_va < 0x00100000u || src_va >= 0x38000000u) return;
   const bool is_m34 = (vec4_count == 3u);
   const bool is_m44 = (vec4_count == 4u);
   const bool is_pal = (vec4_count >= 6u && vec4_count <= 96u && (vec4_count % 3u) == 0u);
@@ -1620,7 +1620,7 @@ void EngineInterp::values_begin(uint32_t address, uint32_t count, uint32_t kind,
   if (!active()) return;
   SavedBytes saved{}; // always one, for the vsh_uniform_end() that follows: nothing to put back when nothing moved
   saved.addr = address;
-  if (count && count <= 64u && address >= 0x00100000u && address < 0x30000000u) {
+  if (count && count <= 64u && address >= 0x00100000u && address < 0x38000000u) {
     uint64_t key = uint64_t{name ? name : address} << 32 | count;
     if (name) key ^= (uint64_t{vsh_seq_[key]++} + 1u) * 0x9E3779B97F4A7C15ull; // a name's n-th in this image
     std::vector<uint32_t> now(count);
@@ -1731,7 +1731,7 @@ std::vector<int> EngineInterp::same_particles(const std::vector<uint32_t>& befor
 }
 
 void EngineInterp::effect_list(uint32_t address, uint32_t bytes) {
-  if (!active() || !in_frame_ || bytes < 8u || bytes > 0x40000u || address < 0x00100000u || address >= 0x30000000u) return;
+  if (!active() || !in_frame_ || bytes < 8u || bytes > 0x40000u || address < 0x00100000u || address >= 0x38000000u) return;
   if (!effect_lists_.insert(address).second) return; // drawn twice in an image: placed already
   const uint32_t n = bytes / 4u;
   std::vector<uint32_t> ws(n);
@@ -1801,7 +1801,7 @@ void EngineInterp::vsh_uniform_end() {
 }
 
 void EngineInterp::vsh_record_baked(uint32_t cmd_dst, uint32_t reg_idx, uint32_t vec4_count, uint32_t src_va, uint32_t sp, uint32_t lr) {
-  if (!enabled() || in_frame_ || cmd_dst < 0x14000000u || src_va < 0x00100000u || src_va >= 0x30000000u) return;
+  if (!enabled() || in_frame_ || cmd_dst < 0x14000000u || src_va < 0x00100000u || src_va >= 0x38000000u) return;
   const bool is_m34 = (vec4_count == 3u);
   const bool is_m44 = (vec4_count == 4u);
   const bool is_pal = (vec4_count >= 6u && vec4_count <= 96u && (vec4_count % 3u) == 0u);

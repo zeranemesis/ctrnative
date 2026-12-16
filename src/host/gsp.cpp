@@ -49,7 +49,7 @@ Gsp::Gsp(Kernel& kernel, pn_engine* engine)
 // a virtual address a title hands GSP (VRAM, the linear heap) to the physical one the GPU takes
 uint32_t Gsp::physical(uint32_t address) const {
   if (address >= 0x1F000000 && address < 0x1F600000) return Memory::kVram + (address - 0x1F000000);
-  if (address >= 0x14000000 && address < 0x1C000000) return Memory::kFcram + (address - 0x14000000);
+  if (const uint32_t linear = kernel_.linear_base(); address - linear < Memory::kFcramSize) return Memory::kFcram + (address - linear);
   // any other page of the process, through its page table (a plugin's own pictures in its heap at 0x06000000,
   // CTGP-7's)
   if (const uint32_t mapped = kernel_.memory().to_physical(address)) return mapped;
@@ -695,10 +695,10 @@ bool Gsp::handle(Thread& thread, uint32_t* c) {
   case 0x0017: reply(); return true;                   // ReleaseRight
   case 0x0018: { // ImportDisplayCaptureInfo -> per screen: left and right framebuffers, format, stride
     // the screens' registers hold physical addresses; the game wants its own: VRAM at 0x1F000000,
-    // FCRAM at the linear heap's 0x14000000
-    auto virtual_of = [](uint32_t p) {
+    // FCRAM at the linear heap's
+    auto virtual_of = [linear = kernel_.linear_base()](uint32_t p) {
       if (p >= 0x18000000 && p < 0x18600000) return p - 0x18000000 + 0x1F000000;
-      if (p >= 0x20000000 && p < 0x28000000) return p - 0x20000000 + 0x14000000;
+      if (p >= 0x20000000 && p < 0x28000000) return p - 0x20000000 + linear;
       return p;
     };
     const auto s = screens();

@@ -333,6 +333,8 @@ uint32_t Kernel::work_area(uint32_t size) {
 }
 
 void Kernel::load(const Image& image) {
+  // past the VRAM's 0x1F000000: a game that tells them apart by their order lost its heap (Mario Sports Superstars)
+  if (image.kernel_version >= 0x22C) linear_base_ = kLinearNew;
   std::memcpy(name_, image.name, 8);
   image_ = image;
   // FCRAM: the application's, the system's (up to 32 MiB), the base region
@@ -1554,10 +1556,8 @@ void Kernel::svc(Thread& self, uint32_t number) {
       }
       const uint32_t address = linear_base_ + (physical - Memory::kFcram);
       memory_.map(address, physical, size, true);
-      // the same pages at 0x30000000 + (physical - FCRAM), the linear mapping of the kernel 8.0 on: a game made for it
-      // converts a GPU (physical) address back with it (Mario Party: The Top 100's mgh414 read its flags' vertices
-      // there, at the physical address + 0x10000000)
-      memory_.map(kLinearNew + (physical - Memory::kFcram), physical, size, true);
+      // an older game: the same pages where the kernel 8.0 on maps them, too
+      if (linear_base_ != kLinearNew) memory_.map(kLinearNew + (physical - Memory::kFcram), physical, size, true);
       r[0] = kOk, r[1] = address;
     } else if (op == 3) {
       // the heap: physically contiguous from the top, not zeroed (as Zakuro)
@@ -1578,7 +1578,7 @@ void Kernel::svc(Thread& self, uint32_t number) {
             region.used[(physical - region.base) / 0x1000] = false;
       }
       memory_.unmap(addr0, size);
-      if (addr0 >= linear_base_ && addr0 - linear_base_ < Memory::kFcramSize) memory_.unmap(kLinearNew + (addr0 - linear_base_), size);
+      if (linear_base_ != kLinearNew && addr0 >= linear_base_ && addr0 - linear_base_ < Memory::kFcramSize) memory_.unmap(kLinearNew + (addr0 - linear_base_), size);
       r[0] = kOk, r[1] = addr0;
     } else if (op == 4) { // map: alias addr1 at addr0
       const uint32_t physical = memory_.to_physical(addr1);

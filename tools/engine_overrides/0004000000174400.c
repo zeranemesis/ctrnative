@@ -740,9 +740,11 @@ static uint32_t pmd_vput(Context *ctx, uint32_t slot, uint32_t gen, uint32_t *jo
         if (v->at[b] < lo) lo = v->at[b];
         if (v->at[b] + v->len[b] > hi) hi = v->at[b] + v->len[b];
     }
-    if (lo < 0x14000000u || hi > 0x1C000000u) return 0u; /* the linear heap only: its physical place known */
+    /* the linear heap only: its physical place known (0x14000000: a state saved before 2026-12-16) */
+    const uint32_t heap = lo >= 0x30000000u ? 0x30000000u : 0x14000000u;
+    if (lo < heap || hi > heap + 0x08000000u) return 0u;
     memset(job, 0, 8u * 4u);
-    job[0] = 0x108u, job[1] = 0x20000000u + (lo - 0x14000000u), job[2] = hi - lo;
+    job[0] = 0x108u, job[1] = 0x20000000u + (lo - heap), job[2] = hi - lo;
     return 1u;
 }
 /* the particle (r2) on its way around the call */
