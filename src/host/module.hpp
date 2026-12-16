@@ -45,6 +45,7 @@ public:
   std::pair<uintptr_t, uintptr_t> hand_code() const;
   uint64_t run_token() const;                                // this run's, for what only it may put back
   std::vector<std::pair<uintptr_t, size_t>> writable() const; // the overrides' variables (ovdata, ovbss)
+  std::vector<std::vector<uint8_t>> fresh_;                   // them as the module starts
 
 private:
   void* library_ = nullptr;

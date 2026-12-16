@@ -66,6 +66,7 @@ bool Module::load(const std::string& path, const uint8_t* code, uint32_t base, u
   }
   finish_ =reinterpret_cast<void (*)()>(const_cast<void*>(symbol("recomp_finish")));
   origins_ = origins;
+  for (auto& [begin, size] : writable()) fresh_.emplace_back(reinterpret_cast<const uint8_t*>(begin), reinterpret_cast<const uint8_t*>(begin) + size);
   for (uint32_t i = 1; i < count_; ++i)
     if (entries_[i - 1].address >= entries_[i].address) {
       error = "the module's entries are not sorted";
@@ -237,7 +238,7 @@ void Module::save(Writer& w) const {
   for (const Placed& p : placed_) w.str(p.module->name), w.put(p.base);
   // the module's own variables (the hand-written code's tables): put back only in this same run, where the pointers
   // among them still point where they did
-  // shortcut: another run starts them as the module starts; upgrade if an override's state must cross runs
+  // shortcut: in another run they are as the module starts; upgrade if an override's state must cross runs
   w.put(run_token());
   const auto data = writable();
   w.put(uint32_t(data.size()));
@@ -263,6 +264,8 @@ bool Module::load(Reader& r) {
     r.raw(bytes.data(), bytes.size());
     if (same_run && r.ok && begin == data[i].first && size == data[i].second) std::memcpy(reinterpret_cast<void*>(begin), bytes.data(), bytes.size());
   }
+  // another run's state: as the module starts, not as the game replaced left them, whose drawing under way is gone
+  for (size_t i = 0; !same_run && i < data.size(); ++i) std::memcpy(reinterpret_cast<void*>(data[i].first), fresh_[i].data(), fresh_[i].size());
   return r.section_done("MODU");
 }
 
