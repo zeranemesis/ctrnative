@@ -291,13 +291,15 @@ RECOMP_OVERRIDE(0x0012C034) {
 }
 
 /* at `at`, the picture's matrix at `from` (two rows of two, then where it starts) at the image's time, followed by `name`:
- * made two rows of four for the host, the starts 4th, where they wrap (native 82) */
+ * made two rows of four for the host, the starts 4th, where they wrap (native 82); one more than a picture away does not
+ * wrap (Yo-kai Watch 3's hot pot's rings' trail: 57, 1.15 further each step) and is followed as any value */
 static void ykw_place_picture(Context *ctx, uint32_t at, uint32_t from, uint32_t name) {
     static const uint32_t place[6] = {0u, 1u, 4u, 5u, 3u, 7u};
     const uint32_t rows = at + 0x20u;
     mem_write32(ctx, at + 8u, 0u), mem_write32(ctx, at + 24u, 0u);
     for (uint32_t w = 0; w < 6u; ++w) mem_write32(ctx, at + place[w] * 4u, mem_read32(ctx, from + w * 4u));
-    ykw_place(ctx, rows, at, 8u, 0u, name);
+    const int far = (mem_read32(ctx, at + 12u) & 0x7FFFFFFFu) > 0x3F800000u || (mem_read32(ctx, at + 28u) & 0x7FFFFFFFu) > 0x3F800000u; /* 1.0f */
+    ykw_place(ctx, rows, at, 8u, far ? 2u : 0u, name);
     for (uint32_t w = 0; w < 6u; ++w) mem_write32(ctx, at + w * 4u, mem_read32(ctx, rows + place[w] * 4u));
 }
 

@@ -205,9 +205,10 @@ static void ykw_place34(Context *ctx, uint32_t to, uint32_t from, uint32_t name)
 
 RECOMP_OVERRIDE(0x0016EBE4) {
     const uint32_t count = ctx->r[2];
-    /* slot 3's, from the scene's uniforms, are the objects': placed when the game set them (0x00132504); one from the
-     * copy below: entered again, the host having taken over before the original began */
-    if (g_ykw_draw && ctx->r[14] != 0x001610C4u && ctx->r[3] != ((ctx->r[13] - 0x800u - count * 16u) & ~15u) && count >= 3u && count % 3u == 0u && count <= 3u * 64u) {
+    /* slot 3's and slot 5's, from the scene's uniforms, are the objects' places and their pictures': placed when the game
+     * set them (0x00132504, 0x00131C68); one from the copy below: entered again, the host having taken over before the
+     * original began */
+    if (g_ykw_draw && ctx->r[14] != 0x001610C4u && ctx->r[14] != 0x00161120u && ctx->r[3] != ((ctx->r[13] - 0x800u - count * 16u) & ~15u) && count >= 3u && count % 3u == 0u && count <= 3u * 64u) {
         const uint32_t prog = ctx->r[0], slot = ctx->r[1], src = ctx->r[3], lr = ctx->r[14], sp = ctx->r[13];
         const uint32_t copy = (sp - 0x800u - count * 16u) & ~15u;
         for (uint32_t m = 0; m < count / 3u; ++m) {
@@ -289,6 +290,50 @@ RECOMP_OVERRIDE(0x00132504) {
 RECOMP_OVERRIDE(0x0012CAF4) {
     ctx->r[0] = 0x00867CF8u;
     CALL(override_0x00132504);
+}
+
+/* at `at`, the picture's matrix at `from` (two rows of two, then where it starts) at the image's time, followed by `name`:
+ * made two rows of four for the host, the starts 4th, where they wrap (native 82); one more than a picture away does not
+ * wrap (Yo-kai Watch 3's hot pot's rings' trail: 57, 1.15 further each step) and is followed as any value */
+static void ykw_place_picture(Context *ctx, uint32_t at, uint32_t from, uint32_t name) {
+    static const uint32_t place[6] = {0u, 1u, 4u, 5u, 3u, 7u};
+    const uint32_t rows = at + 0x20u;
+    mem_write32(ctx, at + 8u, 0u), mem_write32(ctx, at + 24u, 0u);
+    for (uint32_t w = 0; w < 6u; ++w) mem_write32(ctx, at + place[w] * 4u, mem_read32(ctx, from + w * 4u));
+    const int far = (mem_read32(ctx, at + 12u) & 0x7FFFFFFFu) > 0x3F800000u || (mem_read32(ctx, at + 28u) & 0x7FFFFFFFu) > 0x3F800000u; /* 1.0f */
+    ykw_place(ctx, rows, at, 8u, far ? 2u : 0u, name);
+    for (uint32_t w = 0; w < 6u; ++w) mem_write32(ctx, at + w * 4u, mem_read32(ctx, rows + place[w] * 4u));
+}
+
+/* A texture unit's picture set for what is drawn next (r0 = the graphics, r1 = the unit, r2 = the picture, r3 = how it is
+ * laid, on the stack = its matrix): the matrix followed by where the material keeps it, or by the call and what it works
+ * on when it is made on the stack. */
+RECOMP_OVERRIDE(0x00131C68) {
+    const uint32_t sp = ctx->r[13], from = mem_read32(ctx, sp), at = (sp - 0x800u) & ~15u;
+    if (g_ykw_draw && from && from != at) { /* as above */
+        const uint32_t r0 = ctx->r[0], r1 = ctx->r[1], r2 = ctx->r[2], r3 = ctx->r[3], lr = ctx->r[14];
+        const uint32_t name = from < 0x0FF00000u || from >= 0x10000000u ? from
+                            : (lr * 0x9E3779B1u) ^ (ctx->r[4] * 0x85EBCA77u) ^ (ctx->r[5] * 0xC2B2AE3Du) ^ ctx->r[6];
+        ykw_place_picture(ctx, at, from, name);
+        mem_write32(ctx, sp, at);
+        ctx->r[0] = r0, ctx->r[1] = r1, ctx->r[2] = r2, ctx->r[3] = r3, ctx->r[13] = sp, ctx->r[14] = lr;
+    }
+    CALL(RECOMP_ORIGINAL(0x00131C68));
+}
+
+/* A material's picture matrix (r0 = its settings), asked for by 0x0022FE68, which sets the units' pictures itself, with no
+ * call of the function above: it is given the matrix at the image's time, under its stack, read before any other call. */
+RECOMP_OVERRIDE(0x0013C0DC) {
+    const uint32_t lr = ctx->r[14], sp = ctx->r[13];
+    if (g_ykw_draw && lr == 0x0022FEBCu) {
+        if (!ykw_run(ctx, 0x0013C0DCu, RECOMP_ORIGINAL(0x0013C0DC))) return;
+        const uint32_t from = ctx->r[0], at = (sp - 0x800u) & ~15u;
+        ykw_place_picture(ctx, at, from, from);
+        ctx->r[0] = at, ctx->r[13] = sp, ctx->r[14] = lr;
+        RETURN_TO(lr);
+        return;
+    }
+    CALL(RECOMP_ORIGINAL(0x0013C0DC));
 }
 
 /* A camera taken for what is drawn next (r0 = the graphics, r1 = which, r2 = its projection, r3 = where it stands, as an
