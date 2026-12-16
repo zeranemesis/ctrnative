@@ -1684,7 +1684,7 @@ std::vector<int> EngineInterp::same_particles(const std::vector<uint32_t>& befor
     return of;
   }
   const auto value = [per](const std::vector<uint32_t>& v, int k, uint32_t w) { return std::bit_cast<float>(v[k * per + w]); };
-  std::vector<float> scale(per);
+  std::vector<float> scale(per), shared(per); // shared: by how much what they have in common (the camera, their emitter) moved
   for (uint32_t w = 0; w < per; ++w) {
     float spread = 0.0f; // among the particles of a step: what all of them share (their emitter's) tells none apart
     bool known = true;   // some words are never written: whatever the memory held
@@ -1697,6 +1697,13 @@ std::vector<int> EngineInterp::same_particles(const std::vector<uint32_t>& befor
       spread = std::max(spread, hi - lo);
     }
     scale[w] = known && spread > 1e-6f ? 1.0f / spread : 0.0f;
+    const auto middle = [&](const std::vector<uint32_t>& v) {
+      std::vector<float> all;
+      for (int k = 0; k < static_cast<int>(v.size() / per); ++k) all.push_back(value(v, k, w));
+      std::nth_element(all.begin(), all.begin() + all.size() / 2, all.end());
+      return all[all.size() / 2];
+    };
+    if (scale[w] > 0.0f) shared[w] = middle(now) - middle(before);
   }
   constexpr int reach = 32; // shortcut: up to 32 born or gone before it in a step, more are left at the step's place
   constexpr float none = 1e9f;
@@ -1704,7 +1711,10 @@ std::vector<int> EngineInterp::same_particles(const std::vector<uint32_t>& befor
   for (int k = 0; k < nn; ++k)
     for (int b = std::max(0, k - reach); b <= std::min(nb - 1, k + reach); ++b) {
       float c = 0.0f;
-      for (uint32_t w = 0; w < per; ++w) if (scale[w] > 0.0f) c += std::fabs(value(now, k, w) - value(before, b, w)) * scale[w];
+      for (uint32_t w = 0; w < per; ++w) if (scale[w] > 0.0f) {
+        const float d = value(now, k, w) - value(before, b, w);
+        c += std::min(std::fabs(d), std::fabs(d - shared[w])) * scale[w];
+      }
       cost[size_t(k) * (2 * reach + 1) + (b - k + reach)] = c;
     }
   int usual = 2 * reach + 1; // the second time, by how many places most of them moved counts too
@@ -1782,6 +1792,15 @@ void EngineInterp::effect_list(uint32_t address, uint32_t bytes) {
       kept.words = those.now, kept.moved.assign(those.now.size(), 0.0f);
       kept.of = before ? same_particles(before->words, those.now, per) : std::vector<int>(those.now.size() / per, -1);
     }
+    // an emitter's settings (how its texture is cut among them) or a ribbon's point, known by rank alone: one word that
+    // jumped and it is another's, an emitter born or gone before it; blended, their textures slid from cut to cut
+    std::vector<bool> other(those.now.size() / per);
+    for (size_t w = 0; before && per != 40u && w < those.now.size() / per * per; ++w) {
+      if (kept.of[w / per] < 0) continue;
+      const size_t was = size_t(kept.of[w / per]) * per + w % per;
+      const float a = std::bit_cast<float>(before->words[was]), b = std::bit_cast<float>(those.now[w]);
+      if (std::isfinite(a) && std::isfinite(b) && (jumps(b - a, before->moved[was]) || (before->moved[was] == 0.0f && std::fabs(b - a) > 0.125f))) other[w / per] = true;
+    }
     for (size_t w = 0; before && w < those.now.size(); ++w) {
       const int from = kept.of[w / per];
       if (from < 0) continue;
@@ -1790,7 +1809,9 @@ void EngineInterp::effect_list(uint32_t address, uint32_t bytes) {
       if (before->words[was] == those.now[w] || !(std::isnormal(a) || a == 0.0f) || !(std::isnormal(b) || b == 0.0f)) continue;
       const float d = b - a;
       kept.moved[w] = d;
-      if (jumps(d, before->moved[was])) continue;
+      if (other[w / per] || jumps(d, before->moved[was])) continue;
+      // a particle's place in its texture's pictures: from one to the next at once, as in values_begin()
+      if (per == 40u && (w % per == 10u || w % per == 11u) && (std::fabs(d) > 0.125f || std::fabs(d - before->moved[was]) > 0.5f * std::fabs(d))) continue;
       out[those.at[w]] = std::bit_cast<uint32_t>(b - d * (1.0f - alpha_));
       moved_any = true;
     }
