@@ -303,59 +303,31 @@ static void rw_place(Context *ctx, uint32_t at, uint32_t words, uint32_t kind) {
     ctx->r[0] = at, ctx->r[1] = words, ctx->r[2] = kind, ctx->r[12] = 82u;
     ctx->host->svc(ctx, 0xF0u);
 }
-static int rw_vector(Context *ctx, uint32_t words) { /* 1: on its way, 69 to follow */
-    const uint32_t r0 = ctx->r[0], r1 = ctx->r[1], r2 = ctx->r[2];
-    if (!g_rw_draw || r1 - (ctx->r[13] - 0x20000u) < 0x40000u) return 0;
+static int rw_vector(Context *ctx, uint32_t entry, uint32_t words) { /* 1: sent, on its way */
+    const uint32_t r0 = ctx->r[0], r1 = ctx->r[1], r2 = ctx->r[2], back = ctx->r[14];
+    if (!g_rw_draw || back == RW_SENTINEL || r1 - (ctx->r[13] - 0x20000u) < 0x40000u) return 0;
     rw_place(ctx, r1, words, 2u);
     ctx->r[0] = r0, ctx->r[1] = r1, ctx->r[2] = r2;
+    if (!rw_call_arm(ctx, entry)) return 1; /* not CALL: it leaves when a slice ends inside, the 69 skipped */
+    const uint32_t result = ctx->r[0];
+    rw_host(ctx, 69u, 0u, 0u);
+    ctx->r[0] = result, ctx->r[14] = back;
     return 1;
 }
-static void rw_vector_back(Context *ctx, int placed) {
-    if (!placed) return;
-    ctx->r[12] = 69u;
-    ctx->host->svc(ctx, 0xF0u);
-}
+#define RW_VECTOR(entry, words) do { \
+    const uint32_t back = ctx->r[14]; \
+    if (rw_vector(ctx, entry, words)) { if (ctx->exit) return; RETURN_TO(back); } \
+    CALL(RECOMP_ORIGINAL(entry)); \
+} while (0)
 /* a vec4 sent, two, a vec3, two (each without its index command, and with) */
-RECOMP_OVERRIDE(0x00195B68) {
-    const int placed = rw_vector(ctx, 4u);
-    CALL(RECOMP_ORIGINAL(0x00195B68));
-    rw_vector_back(ctx, placed);
-}
-RECOMP_OVERRIDE(0x00195B80) {
-    const int placed = rw_vector(ctx, 4u);
-    CALL(RECOMP_ORIGINAL(0x00195B80));
-    rw_vector_back(ctx, placed);
-}
-RECOMP_OVERRIDE(0x00195B9C) {
-    const int placed = rw_vector(ctx, 8u);
-    CALL(RECOMP_ORIGINAL(0x00195B9C));
-    rw_vector_back(ctx, placed);
-}
-RECOMP_OVERRIDE(0x00195BC4) {
-    const int placed = rw_vector(ctx, 8u);
-    CALL(RECOMP_ORIGINAL(0x00195BC4));
-    rw_vector_back(ctx, placed);
-}
-RECOMP_OVERRIDE(0x00195CF8) {
-    const int placed = rw_vector(ctx, 3u);
-    CALL(RECOMP_ORIGINAL(0x00195CF8));
-    rw_vector_back(ctx, placed);
-}
-RECOMP_OVERRIDE(0x00195D14) {
-    const int placed = rw_vector(ctx, 3u);
-    CALL(RECOMP_ORIGINAL(0x00195D14));
-    rw_vector_back(ctx, placed);
-}
-RECOMP_OVERRIDE(0x00195D34) {
-    const int placed = rw_vector(ctx, 6u);
-    CALL(RECOMP_ORIGINAL(0x00195D34));
-    rw_vector_back(ctx, placed);
-}
-RECOMP_OVERRIDE(0x00195D60) {
-    const int placed = rw_vector(ctx, 6u);
-    CALL(RECOMP_ORIGINAL(0x00195D60));
-    rw_vector_back(ctx, placed);
-}
+RECOMP_OVERRIDE(0x00195B68) { RW_VECTOR(0x00195B68, 4u); }
+RECOMP_OVERRIDE(0x00195B80) { RW_VECTOR(0x00195B80, 4u); }
+RECOMP_OVERRIDE(0x00195B9C) { RW_VECTOR(0x00195B9C, 8u); }
+RECOMP_OVERRIDE(0x00195BC4) { RW_VECTOR(0x00195BC4, 8u); }
+RECOMP_OVERRIDE(0x00195CF8) { RW_VECTOR(0x00195CF8, 3u); }
+RECOMP_OVERRIDE(0x00195D14) { RW_VECTOR(0x00195D14, 3u); }
+RECOMP_OVERRIDE(0x00195D34) { RW_VECTOR(0x00195D34, 6u); }
+RECOMP_OVERRIDE(0x00195D60) { RW_VECTOR(0x00195D60, 6u); }
 
 /* A 2D pane drawn (nw::lyt; r0 = the pane: its size at +0x48, its matrix at +0x80, its opacity at +0xB5), by its kind:
  * the colours of a picture's corners are at +0x140, its material's seven from the material's +0x10, a text's two at

@@ -1,5 +1,4 @@
 #include "overrides.h"
-#include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
 #include <string.h>
@@ -10,17 +9,12 @@
  * steps). The time after them is kept (an average of the last steps); an image is made only when it fits too */
 static double spr_now_ms(void) { struct timespec t; timespec_get(&t, TIME_UTC); return t.tv_sec * 1000.0 + t.tv_nsec / 1e6; }
 static void spr_render_at(double t);
-static double g_k_in, g_k_out;
 /* an image is begun when this share of its cost still fits before the refresh: the time left over at each step is then
  * half an image less on average (a whole one: 4.2 ms waited a step), the kick at most half an image late, made up at the
  * next step (the refresh's time kept on the display's own grid) */
-static double g_spr_frac = 0.5;
-static uint32_t g_spr_skips = 0u;
-static uint32_t g_ran_sum = 0u, g_ran_pend = 0u, g_ran_why[3];
-static double g_spr_loop_end = 0.0, g_spr_after = 0.0, g_spr_image = 4.0;
+static const double g_spr_frac = 0.5;
+static double g_spr_image = 4.0;
 static int g_spr_budget = -1;
-static uint32_t g_spr_why[5], g_spr_sum_pend = 0u, g_spr_nloops = 0u;
-static uint32_t g_spr_gen_t = 0u, g_spr_nbrk = 0u, g_spr_nvs = 0u;
 
 /*
  * Super Pokemon Rumble (EUR Rev 1, 0004000000066D00) - the game draws every image itself (Super Mario 3D Land's way)
@@ -31,21 +25,21 @@ static uint32_t g_spr_gen_t = 0u, g_spr_nbrk = 0u, g_spr_nvs = 0u;
  * step before started, f_00391C50: nngxRunCmdlist 0x0032A234, return 0x00391C6C; the lists turned), then the game's
  * update, then the scene's draw f_0045D394 (a virtual call at 0x00247E04, return 0x00247E08) into the bound list.
  * Laid out as Rumble World's (see 0004000000185A00.c): the draw runs once per image shown, the step's own first, the
- * images before it after it in the list, run and shown when the game starts the list.
+ * images before it after it in the list, run and shown when the game starts the list. The draw moves nothing on but the
+ * trails' turn (f_001A1EF0). Each value is put on its way in the game's memory while it is read (native 51 mode 2): the
+ * matrices and vectors by their senders, the effects, the 2D's panes.
  * Before (bench-ref/avant-manques/0004000000066D00.c.avant-redessin-rumble): the finished list replayed (mode 3).
  */
 
 enum {
     SPR_G_NNGX = 0x007CCB50u, SPR_G_SL = 0x006C7000u, SPR_CURSOR = 0x006CB188u, SPR_DRAW = 0x0045D394u,
     SPR_DRAW_LR = 0x00247E08u, SPR_KICK_LR = 0x00391C6Cu, SPR_WAIT = 0x0032A208u, SPR_WAIT_LR = 0x00391CCCu,
-    SPR_SENTINEL = 0x0032A204u, SPR_REQS = 64, SPR_REQ_WORDS = 7, SPR_HEADER = 0x60,
-    SPR_DYN = 0x00000000u, SPR_DYN_SIZE = 4
+    SPR_SENTINEL = 0x0032A204u, SPR_REQS = 64, SPR_REQ_WORDS = 7, SPR_HEADER = 0x60
 };
 
 static uint32_t g_spr_shown = 1u; /* the step's own picture shown (at the wait for its run) */
 static uint32_t g_spr_inner = 0u; /* the override's own call of the draw: the game's code runs as it is */
 static uint32_t g_spr_draw = 0u;  /* the draw is under way: the matrices sent are the host's to place */
-static uint32_t g_spr_gen = 0u;   /* the draw's number: the ranks below start again at each */
 static uint32_t g_spr_added = 0u; /* an image before the step's own is being drawn */
 
 static inline int spr_call_arm(Context *ctx, uint32_t entry) {
@@ -132,90 +126,218 @@ static uint32_t spr_jobs(const uint32_t *reqs, uint32_t n) {
     return tops ? nj : 0u;
 }
 
-/* the matrices a draw writes into the list (tools/ctrn.py's natives 21 and 22), given to the host while the draw is
- * under way: a 3x4 and a 4x4 matrix written after their index command (r0 the list's place, r1 the matrix, r2 the
- * command). A matrix copied on the stack has no address of its own: named by the call that sends it and its rank
- * among that call's in this draw. shortcut: an object appearing or leaving shifts the ranks of its call site. */
-enum { SPR_CALLS = 1024 };
-static uint32_t g_spr_call_lr[SPR_CALLS], g_spr_call_gen[SPR_CALLS], g_spr_call_n[SPR_CALLS];
-static uint32_t spr_stack_name(uint32_t lr) {
-    uint32_t h = lr * 2654435761u >> 22;
-    for (uint32_t probe = 0; probe < 32u; ++probe, h = (h + 1u) & (SPR_CALLS - 1u)) {
-        if (g_spr_call_gen[h] != g_spr_gen) g_spr_call_gen[h] = g_spr_gen, g_spr_call_lr[h] = lr, g_spr_call_n[h] = 0u;
-        else if (g_spr_call_lr[h] != lr) continue;
-        const uint32_t name = (lr * 0x9E3779B1u) ^ (++g_spr_call_n[h] * 0x85EBCA77u);
-        return name ? name : 1u;
-    }
-    return 0u;
+static void spr_host(Context *ctx, uint32_t native, uint32_t r0, uint32_t r1) {
+    ctx->r[0] = r0, ctx->r[1] = r1, ctx->r[12] = native;
+    ctx->host->svc(ctx, 0xF0u);
 }
-static void spr_matrix(Context *ctx, uint32_t pc, uint32_t native) {
-    if (g_spr_draw) {
-        const uint32_t from = ctx->r[1];
-        const uint32_t key = from + 0x20000u >= ctx->r[13] && from <= ctx->r[13] + 0x20000u ? spr_stack_name(ctx->r[14]) : 0u;
-        if (key && native == 22u) { /* no keyed 4x4 native (77 writes a 3x4): the game's own copy, not placed */
-            CALL(RECOMP_ORIGINAL(0x002F350C));
-            return;
-        }
-        ctx->r[3] = key;
-        ctx->r[12] = key ? 77u : native;
-        SVC(pc, 0xF0u);
-        if (ctx->r[12] != 0) {
-            RETURN_TO(ctx->r[14]);
-            return;
-        }
-    }
-    if (pc == 0x002F3488u) CALL(RECOMP_ORIGINAL(0x002F3488));
-    else CALL(RECOMP_ORIGINAL(0x002F350C));
-}
-RECOMP_OVERRIDE(0x002F3488) { spr_matrix(ctx, 0x002F3488u, 21u); }
-RECOMP_OVERRIDE(0x002F350C) { spr_matrix(ctx, 0x002F350Cu, 22u); }
 
+/* What a draw writes into the list, given to the host while the draw is under way: r0 the list's place, r1 the value,
+ * r2 its index command. Followed by the address it is read at; a copy on the stack has none: named by the call that
+ * sends it and the object it is made from (the register that holds it there; the host numbers a name said again). */
+static uint32_t spr_stack_name(Context *ctx) { /* 0: not on the stack */
+    const uint32_t lr = ctx->r[14];
+    if (ctx->r[1] - (ctx->r[13] - 0x20000u) >= 0x40000u) return 0u;
+    const uint32_t of = lr - 0x0020AB00u < 0x2C0u ? ctx->r[7]   /* a model's matrix and bones */
+                      : lr - 0x0020ADD0u < 0x200u || lr - 0x00212800u < 0x300u || lr - 0x00232300u < 0x600u ? ctx->r[6] /* a light, a material */
+                      : ctx->r[4];
+    return ((lr * 0x9E3779B1u) ^ (of * 0x85EBCA77u)) | 1u;
+}
+/* the value put on its way where it lies (native 82), sent, given back (69); 0: not this draw's. Nested calls, not
+ * CALL: CALL leaves when a slice ends inside, the 69 skipped */
+static int spr_send(Context *ctx, uint32_t entry, uint32_t words) {
+    const uint32_t r0 = ctx->r[0], r1 = ctx->r[1], r2 = ctx->r[2], back = ctx->r[14];
+    if (!g_spr_draw || back == SPR_SENTINEL) return 0;
+    const uint32_t name = spr_stack_name(ctx);
+    ctx->r[2] = name ? 0x102u : 2u, ctx->r[3] = name;
+    spr_host(ctx, 82u, r1, words);
+    ctx->r[0] = r0, ctx->r[1] = r1, ctx->r[2] = r2;
+    if (!spr_call_arm(ctx, entry)) return 1;
+    const uint32_t result = ctx->r[0];
+    spr_host(ctx, 69u, 0u, 0u);
+    ctx->r[0] = result, ctx->r[14] = back;
+    return 1;
+}
+#define SPR_SEND(entry, words) do { \
+    const uint32_t back = ctx->r[14]; \
+    if (spr_send(ctx, entry, words)) { if (ctx->exit) return; RETURN_TO(back); } \
+    CALL(RECOMP_ORIGINAL(entry)); \
+} while (0)
+/* a matrix that has an address: 1 when the host wrote it */
+static int spr_matrix(Context *ctx, uint32_t native) {
+    if (!g_spr_draw || ctx->r[14] == SPR_SENTINEL || spr_stack_name(ctx)) return 0;
+    ctx->r[3] = 0u;
+    ctx->r[12] = native;
+    ctx->host->svc(ctx, 0xF0u);
+    return ctx->r[12] != 0;
+}
+RECOMP_OVERRIDE(0x002F3488) { /* a 3x4 matrix */
+    if (spr_matrix(ctx, 21u)) RETURN_TO(ctx->r[14]);
+    SPR_SEND(0x002F3488, 12u);
+}
+RECOMP_OVERRIDE(0x002F350C) { /* a 4x4 one */
+    if (spr_matrix(ctx, 22u)) RETURN_TO(ctx->r[14]);
+    SPR_SEND(0x002F350C, 16u);
+}
+RECOMP_OVERRIDE(0x002F3450) { /* a bone of a palette */
+    if (spr_matrix(ctx, 27u)) RETURN_TO(ctx->r[14]);
+    SPR_SEND(0x002F3450, 12u);
+}
+RECOMP_OVERRIDE(0x002F33C8) { SPR_SEND(0x002F33C8, 4u); } /* a vec4, two, a vec3 */
+RECOMP_OVERRIDE(0x002F33FC) { SPR_SEND(0x002F33FC, 8u); }
+RECOMP_OVERRIDE(0x002F3558) { SPR_SEND(0x002F3558, 3u); }
 
-/* DIAG (SPRDIFF=n: at the n-th draw): the game's data and bss written by the added draws, put back or not */
-enum { SPR_D_LO = 0x0061F000u, SPR_D_HI = 0x007E6000u };
-static uint32_t *g_spr_snap = 0, g_spr_ndraw = 0u, g_spr_diffing = 0u;
-static void spr_diff_begin(Context *ctx) {
-    ++g_spr_ndraw;
-    g_spr_diffing = getenv("SPRDIFF") && (uint32_t)atoi(getenv("SPRDIFF")) == g_spr_ndraw;
-    if (!g_spr_diffing) return;
-    if (!g_spr_snap) g_spr_snap = (uint32_t *)malloc(SPR_D_HI - SPR_D_LO);
-    for (uint32_t a = SPR_D_LO; a < SPR_D_HI; a += 4u) g_spr_snap[(a - SPR_D_LO) / 4u] = mem_read32(ctx, a);
-    const uint32_t list = mem_read32(ctx, SPR_G_NNGX + 0x9Cu);
-    fprintf(stderr, "[sprdiff] list %08X header:", list);
-    for (uint32_t w = 0; w < 0x80u; w += 4u) fprintf(stderr, " %08X", mem_read32(ctx, list + w));
-    fprintf(stderr, "\n");
-    const uint32_t n = mem_read32(ctx, list + 0x20u), arr = mem_read32(ctx, list + 0x18u);
-    for (uint32_t r = 0; r < n && r < 16u; ++r) {
-        fprintf(stderr, "[sprdiff] req %u:", r);
-        for (uint32_t w = 0; w < 7u; ++w) fprintf(stderr, " %08X", mem_read32(ctx, arr + (r * 7u + w) * 4u));
-        fprintf(stderr, "\n");
+/* the value at r0 (r1 words) put on its way, to give back by a 69 */
+static void spr_place(Context *ctx, uint32_t at, uint32_t words, uint32_t kind) {
+    ctx->r[2] = kind;
+    spr_host(ctx, 82u, at, words);
+}
+/* the function itself, with what was placed for it (native 68 or 82) given back after */
+static void spr_around(Context *ctx, uint32_t entry, const uint32_t *args, uint32_t placed) {
+    for (uint32_t i = 0; i < 4u; ++i) ctx->r[i] = args[i];
+    if (!spr_call_arm(ctx, entry)) return;
+    const uint32_t r0 = ctx->r[0], r1 = ctx->r[1];
+    while (placed--) spr_host(ctx, 69u, 0u, 0u);
+    ctx->r[0] = r0, ctx->r[1] = r1;
+    RETURN_TO(args[4]);
+}
+#define SPR_ARGS const uint32_t args[5] = {ctx->r[0], ctx->r[1], ctx->r[2], ctx->r[3], ctx->r[14]}
+#define SPR_OWN(entry) if (!g_spr_draw || ctx->r[14] == SPR_SENTINEL) { CALL(RECOMP_ORIGINAL(entry)); return; }
+
+/* the effects' lists sent with the camera (r1 its projection, r2 its view) */
+static void spr_camera(Context *ctx, uint32_t entry) {
+    SPR_ARGS;
+    ctx->r[2] = args[1];
+    spr_host(ctx, 68u, 0u, 4u);
+    ctx->r[2] = args[2];
+    spr_host(ctx, 68u, 0u, 3u);
+    spr_around(ctx, entry, args, 2u);
+}
+RECOMP_OVERRIDE(0x001BA988) { SPR_OWN(0x001BA988) spr_camera(ctx, 0x001BA988u); }
+RECOMP_OVERRIDE(0x001BC7F0) { SPR_OWN(0x001BC7F0) spr_camera(ctx, 0x001BC7F0u); }
+RECOMP_OVERRIDE(0x00394A18) { SPR_OWN(0x00394A18) spr_camera(ctx, 0x00394A18u); }
+
+/* an effect of particles (r0): its size, phase and colour, its turn, its tint, its axes; then each particle of its list
+ * (+0x28: nodes of a ring, +0x10 dead): its size and its place */
+RECOMP_OVERRIDE(0x001C4774) {
+    SPR_OWN(0x001C4774)
+    SPR_ARGS;
+    const uint32_t ring = mem_read32(ctx, args[0] + 0x28u);
+    uint32_t placed = 4u, n = 0u;
+    spr_place(ctx, args[0] + 0x4Cu, 6u, 2u);
+    spr_place(ctx, args[0] + 0x68u, 1u, 2u);
+    spr_place(ctx, args[0] + 0x6Cu, 4u, 2u);
+    spr_place(ctx, args[0] + 0x88u, 12u, 2u);
+    for (uint32_t p = ring && mem_read32(ctx, args[0] + 0x2Cu) ? mem_read32(ctx, ring) : ring; p != ring && n < 1024u; p = mem_read32(ctx, p), ++n) {
+        if (mem_read8(ctx, p + 0x10u)) continue;
+        spr_place(ctx, p + 0x8u, 1u, 2u);
+        spr_place(ctx, p + 0x14u, 4u, 2u);
+        placed += 2u;
+    }
+    spr_around(ctx, 0x001C4774u, args, placed);
+}
+/* an effect of cubes (r0; r1 the view): its scale, its place (a 3x4 matrix), and the view */
+RECOMP_OVERRIDE(0x00365954) {
+    SPR_OWN(0x00365954)
+    SPR_ARGS;
+    const uint32_t node = mem_read32(ctx, args[0] + 0x100u), m = node ? mem_read32(ctx, node + 0x18u) : 0u;
+    spr_place(ctx, args[0] + 0x50u, 3u, 2u);
+    if (m) ctx->r[2] = m, spr_host(ctx, 68u, 0u, 3u);
+    spr_around(ctx, 0x00365954u, args, m ? 2u : 1u);
+}
+
+/* A trail (r0): its points (+0xC to +0x10, 12 bytes each, the newest last), width, colour. It writes its vertices at each
+ * draw (20 bytes each, +0x1C) in one half of two, the other one the next time (+0x28): an image before the step's own
+ * leaves the turn as the step's own draw had it, so all write the half the step's own does not use; what each wrote is
+ * kept, and put back before its list runs. */
+enum { SPR_TRAILS = 64, SPR_TRAIL_BYTES = 0x20000 };
+struct spr_trails { uint32_t n, used, at[SPR_TRAILS], len[SPR_TRAILS]; uint8_t bytes[SPR_TRAIL_BYTES]; };
+static struct spr_trails g_spr_trails[SPR_IMAGES];
+RECOMP_OVERRIDE(0x001A1EF0) {
+    SPR_OWN(0x001A1EF0)
+    SPR_ARGS;
+    const uint32_t t = args[0], from = mem_read32(ctx, t + 0xCu), n = (mem_read32(ctx, t + 0x10u) - from) / 12u;
+    const uint32_t turn = mem_read32(ctx, t + 0x28u);
+    uint32_t placed = 1u;
+    spr_place(ctx, t + 0x30u, 1u, 2u);
+    spr_place(ctx, t + 0x38u, 4u, 2u), ++placed;
+    for (uint32_t i = 0; i < n && n <= 256u; ++i, ++placed) {
+        ctx->r[3] = t ^ (n - i) * 0x9E3779B1u; /* followed by how far from the newest: a point itself does not move */
+        spr_place(ctx, from + i * 12u, 3u, 0x102u);
+    }
+    for (uint32_t i = 0; i < 4u; ++i) ctx->r[i] = args[i];
+    if (!spr_call_arm(ctx, 0x001A1EF0u)) return;
+    while (placed--) spr_host(ctx, 69u, 0u, 0u);
+    if (g_spr_added && n >= 2u) {
+        struct spr_trails *v = &g_spr_trails[g_spr_pending];
+        const uint32_t at = mem_read32(ctx, t + 0x1Cu) + mem_read32(ctx, t + 0x28u) * mem_read32(ctx, t + 0x2Cu) * 20u, len = n * 40u;
+        if (v->n < SPR_TRAILS && v->used + len <= SPR_TRAIL_BYTES) {
+            memcpy(v->bytes + v->used, mem_read_span(ctx, at, len), len);
+            v->at[v->n] = at, v->len[v->n++] = len, v->used += len;
+        }
+        mem_write32(ctx, t + 0x28u, turn);
+    }
+    RETURN_TO(args[4]);
+}
+static void spr_quiet(Context *ctx, uint32_t scratch, uint32_t w0, uint32_t w1, uint32_t w2) {
+    for (uint32_t w = 3; w < 8u; ++w) mem_write32(ctx, scratch + w * 4u, 0u);
+    mem_write32(ctx, scratch, w0), mem_write32(ctx, scratch + 4u, w1), mem_write32(ctx, scratch + 8u, w2);
+    spr_host(ctx, 80u, scratch, 0u);
+}
+static void spr_trails_back(Context *ctx, uint32_t k, uint32_t scratch) {
+    const struct spr_trails *v = &g_spr_trails[k];
+    if (!v->n) return;
+    spr_quiet(ctx, scratch, 0x101u, 0u, 0u); /* the lists before it done with them */
+    for (uint32_t b = 0, o = 0; b < v->n; o += v->len[b++]) {
+        memcpy(mem_write_span(ctx, v->at[b], v->len[b]), v->bytes + o, v->len[b]);
+        if (v->at[b] - 0x14000000u < 0x08000000u) /* FlushDataCache: the GPU's copy taken again */
+            spr_quiet(ctx, scratch, 0x108u, 0x20000000u + (v->at[b] - 0x14000000u), v->len[b]);
     }
 }
-static void spr_diff_end(Context *ctx) {
-    if (!g_spr_diffing) return;
-    g_spr_diffing = 0u;
-    uint32_t from = 0u, last = 0u, n = 0u;
-    for (uint32_t a = SPR_D_LO; a < SPR_D_HI; a += 4u) {
-        if (mem_read32(ctx, a) == g_spr_snap[(a - SPR_D_LO) / 4u]) continue;
-        if (from && a - last <= 0x10u) { last = a; continue; }
-        if (from) fprintf(stderr, "[sprdiff] changed %08X..%08X%s", from, last + 4u, "\n"), ++n;
-        from = last = a;
-    }
-    if (from) fprintf(stderr, "[sprdiff] changed %08X..%08X%s", from, last + 4u, "\n"), ++n;
-    fprintf(stderr, "[sprdiff] %u ranges still changed after the put back%s", n, "\n");
+
+/* A 2D pane drawn (nw::lyt; r0 = the pane: its size at +0x48, its matrix at +0x80, its opacity at +0xB5), by its kind:
+ * the colours of its corners, its material's seven from the material's +0x10, a text's two and its letters' two. The
+ * texture places (n vec4s) are worked out from the material inside the draw that first needs them: noted after the
+ * step's own image, placed in the others. */
+static void spr_pane(Context *ctx, uint32_t entry, uint32_t colours, uint32_t n_colours, uint32_t material, uint32_t uv) {
+    SPR_ARGS;
+    const uint32_t pane = args[0];
+    uint32_t place[3], placed = 2u, still = 1u;
+    for (uint32_t i = 0; i < 3u; ++i) place[i] = mem_read32(ctx, pane + 0x8Cu + i * 0x10u);
+    ctx->r[2] = 0x80u, ctx->r[3] = 0xB5u;
+    spr_host(ctx, 64u, pane, 2u);
+    /* a matrix that turns too far in a step the host leaves as it is: its place moves all the same */
+    for (uint32_t i = 0; i < 3u; ++i) still &= place[i] == mem_read32(ctx, pane + 0x8Cu + i * 0x10u);
+    for (uint32_t i = 0; still && i < 3u; ++i) spr_place(ctx, pane + 0x8Cu + i * 0x10u, 1u, 2u), ++placed;
+    spr_place(ctx, pane + 0x48u, 2u, 2u);
+    spr_place(ctx, pane + colours, n_colours, 1u);
+    const uint32_t mat = material ? mem_read32(ctx, pane + material) : 0u;
+    if (mat) spr_place(ctx, mat + 0x10u, 7u, 1u), ++placed;
+    const uint32_t letters = material ? 0u : mem_read32(ctx, pane + 0x100u);
+    if (letters) spr_place(ctx, letters + 0x10u, 2u, 1u), ++placed;
+    const uint32_t n_uv = uv ? mem_read32(ctx, pane + uv) : 0u;
+    if (n_uv && n_uv <= 16u && g_spr_added) spr_place(ctx, pane + uv + 4u, n_uv * 4u, 2u), ++placed;
+    for (uint32_t i = 0; i < 4u; ++i) ctx->r[i] = args[i];
+    if (!spr_call_arm(ctx, entry)) return;
+    const uint32_t made = uv && !g_spr_added ? mem_read32(ctx, pane + uv) : 0u;
+    if (made && made <= 16u) spr_place(ctx, pane + uv + 4u, made * 4u, 2u), ++placed;
+    while (placed--) spr_host(ctx, 69u, 0u, 0u);
+    spr_host(ctx, 65u, 0u, 0u);
+    RETURN_TO(args[4]);
 }
+RECOMP_OVERRIDE(0x00435280) { SPR_OWN(0x00435280) spr_pane(ctx, 0x00435280u, 0x13Cu, 4u, 0x138u, 0xD4u); } /* a picture */
+RECOMP_OVERRIDE(0x00435624) { SPR_OWN(0x00435624) spr_pane(ctx, 0x00435624u, 0xD8u, 2u, 0u, 0u); } /* a text */
+RECOMP_OVERRIDE(0x00434564) { SPR_OWN(0x00434564) spr_pane(ctx, 0x00434564u, 0x148u, 4u, 0x168u, 0xD4u); } /* a window */
 
 /* f_002FCE3C(scene, ...): a scene's objects drawn; it keeps where in the list its commands begin and end (+0xC8,
  * +0xCC: the game's cursor), which the game reads after. An image before the step's own leaves them as they were:
  * pointing into that image, the step's own picture came out other (the town's neon sign) */
 RECOMP_OVERRIDE(0x002FCE3C) {
-    if (!g_spr_added) {
+    if (!g_spr_added || ctx->r[14] == SPR_SENTINEL) {
         CALL(RECOMP_ORIGINAL(0x002FCE3C));
         return;
     }
-    const uint32_t scene = ctx->r[0], c8 = mem_read32(ctx, scene + 0xC8u), cc = mem_read32(ctx, scene + 0xCCu);
-    CALL(RECOMP_ORIGINAL(0x002FCE3C));
-    const uint32_t back = ctx->r[15] | (ctx->thumb ? 1u : 0u);
+    const uint32_t scene = ctx->r[0], c8 = mem_read32(ctx, scene + 0xC8u), cc = mem_read32(ctx, scene + 0xCCu), back = ctx->r[14];
+    if (!spr_call_arm(ctx, 0x002FCE3Cu)) return; /* not CALL: it leaves when a slice ends inside */
     mem_write32(ctx, scene + 0xC8u, c8), mem_write32(ctx, scene + 0xCCu, cc);
     RETURN_TO(back);
 }
@@ -249,11 +371,10 @@ RECOMP_OVERRIDE(0x0045D394) {
         ctx->r[12] = 54u;
         SVC(0x0045D394u, 0xF0u);
     }
-    ctx->r[0] = getenv("SPRMODE") ? (uint32_t)atoi(getenv("SPRMODE")) : 10u; /* the game draws every image, the host blends what the list holds but the matrices it placed (the
-                       * bones), the picture shown a step after the draw as it is (no hold) */
+    ctx->r[0] = 2u; /* the game draws each image: each value followed by where it is read */
     ctx->r[12] = 51u; /* the step is done: how many images for it */
     SVC(0x0045D394u, 0xF0u);
-    const uint32_t count = getenv("SPRONE") ? 1u : ctx->r[0] ? (ctx->r[0] < SPR_IMAGES ? ctx->r[0] : SPR_IMAGES) : 1u;
+    const uint32_t count = ctx->r[0] ? (ctx->r[0] < SPR_IMAGES ? ctx->r[0] : SPR_IMAGES) : 1u;
 
     /* the step's own image first, drawn where the console draws it */
     ctx->r[0] = count - 1u;
@@ -261,7 +382,6 @@ RECOMP_OVERRIDE(0x0045D394) {
     ctx->r[12] = 52u;
     SVC(0x0045D394u, 0xF0u);
     const uint32_t base = mem_read32(ctx, list + 4u), s0 = mem_read32(ctx, SPR_CURSOR) - base;
-    ++g_spr_gen;
     g_spr_inner = 1u, g_spr_draw = 1u;
     ctx->r[0] = a0, ctx->r[1] = ctx->r[2] = ctx->r[3] = 0u;
     if (!spr_call_arm(ctx, SPR_DRAW)) return;
@@ -275,9 +395,6 @@ RECOMP_OVERRIDE(0x0045D394) {
     const uint32_t cursor = mem_read32(ctx, SPR_CURSOR), room = header[2], own_n = header[8];
     const uint8_t n11 = mem_read8(ctx, SPR_G_NNGX + 0x11u), n12 = mem_read8(ctx, SPR_G_NNGX + 0x12u),
                   n18 = mem_read8(ctx, SPR_G_NNGX + 0x18u);
-    uint32_t dyn[SPR_DYN_SIZE / 4u];
-    for (uint32_t w = 0; SPR_DYN && w < SPR_DYN_SIZE / 4u; ++w) dyn[w] = mem_read32(ctx, SPR_DYN + w * 4u);
-    spr_diff_begin(ctx);
     g_spr_s1 = cursor - base;
     uint32_t at = (g_spr_s1 + SPR_RENDER_ROOM + 0xFFu) & ~0xFFu;
     g_spr_first = at;
@@ -290,7 +407,7 @@ RECOMP_OVERRIDE(0x0045D394) {
         for (uint32_t o = 0; o < s0; o += 4u) mem_write32(ctx, base + at + o, mem_read32(ctx, base + o));
         mem_write32(ctx, list + 0xCu, at + s0), mem_write32(ctx, list + 0x14u, at);
         mem_write32(ctx, SPR_CURSOR, base + at + s0);
-        ++g_spr_gen;
+        g_spr_trails[g_spr_pending].n = g_spr_trails[g_spr_pending].used = 0u;
         g_spr_inner = 1u, g_spr_draw = 1u, g_spr_added = 1u;
         ctx->r[0] = a0, ctx->r[1] = ctx->r[2] = ctx->r[3] = 0u;
         const int ok = spr_call_arm(ctx, SPR_DRAW);
@@ -313,8 +430,6 @@ RECOMP_OVERRIDE(0x0045D394) {
     for (uint32_t w = 0; w < SPR_HEADER / 4u; ++w) mem_write32(ctx, list + w * 4u, header[w]);
     mem_write32(ctx, SPR_CURSOR, cursor);
     mem_write8(ctx, SPR_G_NNGX + 0x11u, n11), mem_write8(ctx, SPR_G_NNGX + 0x12u, n12), mem_write8(ctx, SPR_G_NNGX + 0x18u, n18);
-    for (uint32_t w = 0; SPR_DYN && w < SPR_DYN_SIZE / 4u; ++w) mem_write32(ctx, SPR_DYN + w * 4u, dyn[w]);
-    spr_diff_end(ctx);
     ctx->r[0] = count - 1u; /* the host told again: the step's own image is the one under way */
     ctx->r[1] = count;
     ctx->r[12] = 52u;
@@ -328,7 +443,6 @@ RECOMP_OVERRIDE(0x0045D394) {
 /* the images before the step's own, run where the step's work is done and the render waits for the display's refresh
  * (f_00119240 called at 0x00177C40, the step's list already made): up to the refresh, the time left known instead of
  * guessed. The order shown is the same (the step before's own picture, these, then this step's own) */
-static uint32_t g_spr_reqs_n = 0u, g_spr_reqs_sum = 0u, g_spr_reqs_bad = 0u;
 static void spr_images(Context *ctx, double deadline) {
     const uint32_t r0 = ctx->r[0], r1 = ctx->r[1], r2 = ctx->r[2], r3 = ctx->r[3], r12 = ctx->r[12], saved_lr = ctx->r[14], r15 = ctx->r[15];
     const uint32_t scratch = (ctx->r[13] - 0x80u) & ~7u; /* below the stack's top: the words handed to native 80 */
@@ -342,8 +456,6 @@ static void spr_images(Context *ctx, double deadline) {
     uint32_t reqs[SPR_REQS * SPR_REQ_WORDS];
     for (uint32_t k = 0; k < n && n <= SPR_REQS; ++k)
         for (uint32_t w = 0; w < SPR_REQ_WORDS; ++w) reqs[k * SPR_REQ_WORDS + w] = mem_read32(ctx, arr + (k * SPR_REQ_WORDS + w) * 4u);
-    g_spr_reqs_n = n, g_spr_reqs_sum = 0u;
-    for (uint32_t k = 0; k < n * SPR_REQ_WORDS && n <= SPR_REQS; ++k) g_spr_reqs_sum = g_spr_reqs_sum * 31u + reqs[k];
     /* the top screen's commands: first, or after the copies to the GPU's memory of a step that sends new textures (an
      * area entered: its images were all left out, a hole of 35 ms) */
     uint32_t f = 0u;
@@ -351,15 +463,9 @@ static void spr_images(Context *ctx, double deadline) {
     const uint32_t top_end = n && n <= SPR_REQS && f < n && (reqs[f * SPR_REQ_WORDS] & 0xFFu) == 1u &&
                              reqs[f * SPR_REQ_WORDS + 1u] == base ? reqs[f * SPR_REQ_WORDS + 2u] : 0u;
     if (!top_end || top_end < g_spr_s1 || top_end - g_spr_s1 > SPR_TAIL_ROOM - 8u || used > g_spr_first ||
-        mem_read32(ctx, list + 0x2Cu) != 0x300u) {
-        if (getenv("SPRT")) {
-            const uint32_t why = !top_end ? 0u : top_end < g_spr_s1 ? 1u : top_end - g_spr_s1 > SPR_TAIL_ROOM - 8u ? 2u : used > g_spr_first ? 3u : 4u;
-            ++g_spr_why[why];
-            if (g_spr_why[why] % 50u == 1u) fprintf(stderr, "[sprb] one image: reason %u (%u, %u, %u, %u, %u), top_end %X s1 %X used %X first %X\n", why, g_spr_why[0], g_spr_why[1], g_spr_why[2], g_spr_why[3], g_spr_why[4], top_end, g_spr_s1, used, g_spr_first);
-        }
-        pending = 0u;
-    } /* not laid out as this game's, or the render wrote over the images: the step is one image */
-    if (g_spr_budget < 0) g_spr_budget = getenv("CTRN_FIXED_STEP") || getenv("SPRNOB") ? 0 : 1;
+        mem_read32(ctx, list + 0x2Cu) != 0x300u)
+        pending = 0u; /* not laid out as this game's, or the render wrote over the images: the step is one image */
+    if (g_spr_budget < 0) g_spr_budget = getenv("CTRN_FIXED_STEP") ? 0 : 1;
     /* those copies first, once: the images draw with what they send, as the step's own does (its list sends them again) */
     for (uint32_t q = 0; q < f && pending; ++q) {
         spr_job(reqs + q * SPR_REQ_WORDS, g_spr_jobs[0]);
@@ -368,17 +474,14 @@ static void spr_images(Context *ctx, double deadline) {
         ctx->r[12] = 80u;
         SVC(0x0032A234u, 0xF0u);
     }
-    const double t0 = spr_now_ms();
-    uint32_t k = 0;
-    for (; k < pending; ++k) {
+    for (uint32_t k = 0; k < pending; ++k) {
         /* the more urgent threads woken meanwhile run first, as on the console where the sound thread has its own
          * core: held up for the 15 to 20 ms of these images, it missed audio frames, its stream then added a
          * buffer still queued (a list closed on itself at 0x0014F128, thread 107 turning there forever) */
         ctx->host->svc(ctx, 0xFFu);
         if (ctx->exit) return;
         const double ti = spr_now_ms();
-        if (getenv("SPRBRK") && k >= (uint32_t)atoi(getenv("SPRBRK"))) break;
-        if (g_spr_budget && ti + g_spr_image * g_spr_frac > deadline) { g_spr_image *= 0.98; if (getenv("SPRT") && g_spr_nbrk++ < 400u) fprintf(stderr, "[sprb] break at %u of %u, %.2f ms in, deadline %.2f, image %.2f\n", k, pending, ti - t0, deadline - t0, g_spr_image); break; } /* late: straight to the step's own image (the cost thought a little lower, so that one spike does not stop them all) */
+        if (g_spr_budget && ti + g_spr_image * g_spr_frac > deadline) { g_spr_image *= 0.98; break; } /* late: straight to the step's own image (the cost thought a little lower, so that one spike does not stop them all) */
         /* the image's list: its start and scene, then the top screen's end copied (8 bytes of nothing before it
          * when its size would not be a multiple of 16) */
         uint32_t end = g_spr_end[k];
@@ -397,6 +500,7 @@ static void spr_images(Context *ctx, double deadline) {
         ctx->r[1] = g_spr_count;
         ctx->r[12] = 52u;
         SVC(0x0032A234u, 0xF0u);
+        spr_trails_back(ctx, k, scratch);
         const uint32_t nj = spr_jobs(mine, m + 1u);
         ctx->r[12] = 75u; /* the bottom screen: the last picture made */
         SVC(0x0032A234u, 0xF0u);
@@ -414,11 +518,6 @@ static void spr_images(Context *ctx, double deadline) {
         const double took = spr_now_ms() - ti;
         g_spr_image = took > g_spr_image ? g_spr_image * 0.7 + took * 0.3 : g_spr_image * 0.9 + took * 0.1;
     }
-    g_spr_loop_end = spr_now_ms();
-    g_ran_sum += k, g_ran_pend += pending, g_ran_why[pending == 0u ? 0 : k == pending ? 1 : 2]++;
-    g_spr_sum_pend += pending, ++g_spr_nloops;
-    if (getenv("SPRT") && (++g_spr_gen_t % 100u) == 0u)
-        fprintf(stderr, "[sprb] after %.2f ms, image %.2f ms, loop %.2f ms, pending %.2f a step (%u steps)\n", g_spr_after, g_spr_image, g_spr_loop_end - t0, (double)g_spr_sum_pend / g_spr_nloops, g_spr_nloops), g_spr_sum_pend = 0u, g_spr_nloops = 0u;
     ctx->r[0] = g_spr_count - 1u; /* the step's own image again */
     ctx->r[1] = g_spr_count;
     ctx->r[12] = 52u;
@@ -432,17 +531,9 @@ RECOMP_OVERRIDE(0x0032A234) {
         spr_images(ctx, 1e300);
         if (ctx->exit) return;
     }
-    if (saved_lr == SPR_KICK_LR && getenv("SPRT") && g_spr_reqs_n) {
-        const uint32_t list = mem_read32(ctx, SPR_G_NNGX + 0x9Cu), n = mem_read32(ctx, list + 0x20u), arr = mem_read32(ctx, list + 0x18u);
-        uint32_t sum = 0u;
-        for (uint32_t k = 0; k < n * SPR_REQ_WORDS && n <= SPR_REQS; ++k) sum = sum * 31u + mem_read32(ctx, arr + k * 4u);
-        if ((n != g_spr_reqs_n || sum != g_spr_reqs_sum) && g_spr_reqs_bad++ < 20u) fprintf(stderr, "[sprb] the requests changed between the wait and the kick (%u, %u)\n", g_spr_reqs_n, n);
-        g_spr_reqs_n = 0u;
-    }
-    const double k_in = spr_now_ms();
-    if (saved_lr == 0x00391CC4u) spr_render_at(k_in);
+    if (saved_lr == 0x00391CC4u) spr_render_at(spr_now_ms());
+    if (saved_lr == SPR_KICK_LR) g_spr_shown = 0u; /* before CALL: what follows it is skipped when a slice ends inside */
     CALL(RECOMP_ORIGINAL(0x0032A234));
-    if (saved_lr == SPR_KICK_LR) g_spr_shown = 0u, g_k_in = k_in, g_k_out = spr_now_ms();
 }
 
 /* The game paces itself on time (0x00106540 to 0x00106580): its render (the list run at 0x00391CC4) comes when a
@@ -476,25 +567,10 @@ RECOMP_OVERRIDE(0x00119240) {
         CALL(RECOMP_ORIGINAL(0x00119240));
         return;
     }
-    if (g_spr_pending && g_spr_L > 0.0 && !getenv("CTRN_FIXED_STEP") && !getenv("SPRNOSKIP")) {
-        static double acc[6]; static uint32_t nacc = 0u;
-        const double t_in = spr_now_ms();
-        const double margin = getenv("SPRMARGIN") ? atof(getenv("SPRMARGIN")) : 1.0;
-        if (getenv("SPRFRAC")) g_spr_frac = atof(getenv("SPRFRAC"));
-        const double deadline = g_spr_L + g_spr_period - g_spr_post - margin;
-        const uint32_t pend = g_spr_pending;
-        spr_images(ctx, deadline);
+    if (g_spr_pending && g_spr_L > 0.0 && !getenv("CTRN_FIXED_STEP")) {
+        spr_images(ctx, g_spr_L + g_spr_period - g_spr_post - 1.0);
         if (ctx->exit) return;
-        const double t_out = spr_now_ms();
-        acc[0] += t_in - g_spr_L, acc[1] += t_out - t_in, acc[2] += g_spr_post, acc[3] += g_spr_period, acc[4] += pend, acc[5] += deadline - t_out;
-        if (++nacc == 100u && getenv("SPRT")) {
-            fprintf(stderr, "[sprs] a step: render to the wait %.2f ms, images %.2f ms, work after %.2f ms, period %.2f ms, pending %.2f, left %.2f ms\n", acc[0] / 100, acc[1] / 100, acc[2] / 100, acc[3] / 100, acc[4] / 100, acc[5] / 100);
-            fprintf(stderr, "[sprs] images run %u of %u, calls: all run %u, stopped %u\n", g_ran_sum, g_ran_pend, g_ran_why[1], g_ran_why[2]);
-            g_ran_sum = g_ran_pend = g_ran_why[0] = g_ran_why[1] = g_ran_why[2] = 0u;
-            for (int i = 0; i < 6; ++i) acc[i] = 0.0;
-            nacc = 0u;
-        }
-        g_spr_kick_at = t_out;
+        g_spr_kick_at = spr_now_ms();
         ctx->r[0] = mem_read32(ctx, SPR_G_NNGX + 0x158u); /* as the wait leaves it */
         RETURN_TO(back);
     }
