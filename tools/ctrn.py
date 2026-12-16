@@ -1,4 +1,4 @@
-ï»¿"""Runs a 3DS game natively: python tools/ctrn.py <decrypted rom.3ds> [options]
+﻿"""Runs a 3DS game natively: python tools/ctrn.py <decrypted rom.3ds> [options]
 The first run translates the game's code with 3dsrecomp and compiles it (a few minutes);
 the module is kept in a cache, by title ID and code, for the next runs.
 Options:
@@ -1078,7 +1078,7 @@ ENGINE_PROFILES = {
     0x00040000000DCE00: ("mgwt_144hz.c",      30),  # Mario Golf: World Tour (EUR)
     0x00040000001C4D00: ("mpt100_144hz.c",    30),  # Mario Party: The Top 100 (EUR)
     0x0004000000188D00: ("mss_144hz.c",       30),  # Mario Sports Superstars (EUR)
-    0x00040000000BA900: ("pmdgti_144hz.c",    30),  # PokÃ©mon Mystery Dungeon: Gates to Infinity (EUR)
+    0x00040000000BA900: ("pmdgti_144hz.c",    30),  # Pokémon Mystery Dungeon: Gates to Infinity (EUR)
     0x0004000000054900: ("msl2012_144hz.c",   30),  # Mario & Sonic at the London 2012 Olympic Games (EUR)
     0x000400000017E300: ("msr2016_144hz.c",   30),  # Mario & Sonic at the Rio 2016 Olympic Games (EUR)
     0x000400000017EB00: ("hwl_144hz.c",       30),  # Hyrule Warriors Legends (EUR)
@@ -1091,6 +1091,7 @@ ENGINE_PROFILES = {
     0x000400000019AC00: ("ykw2_144hz.c",      30),  # Yo-kai Watch 2 Fleshy Souls (EUR), same code
     0x0004000000113100: ("fantasy_life_144hz.c", 30),  # Fantasy Life (EUR)
     0x00040000001D1A00: ("lm_144hz.c",        30),  # Luigi's Mansion (EUR)
+    0x00040000001CB200: ("captain_toad_144hz.c", 30),  # Captain Toad: Treasure Tracker (EUR)
     0x00040000000EE000: ("ssb_144hz.c",       60),  # Super Smash Bros. for Nintendo 3DS (EUR)
 }
 
@@ -1186,7 +1187,7 @@ def main():
     # mods, as Luma3DS has them: <mods>/luma/titles/<id>/ (or <mods>/<id>/), its romfs folder and its code.ips
     # (or exefs/code.ips, as Citra has it); or several, each a folder of <mods>/<id>/ (tools/mods.py installs them
     # from GameBanana), applied in their names' order, a later one's files over an earlier one's, those holding a
-    # Â« desactive Â» file left out. <mods> is CTRN_MODS_DIR or %LOCALAPPDATA%/ctrnative/mods; CTRN_NO_MODS=1 plays
+    # « desactive » file left out. <mods> is CTRN_MODS_DIR or %LOCALAPPDATA%/ctrnative/mods; CTRN_NO_MODS=1 plays
     # the game as it is
     is_mod = lambda d: (d / "romfs").is_dir() or code_ips(d) is not None
     mod_dirs, mod_digest = [], ""
