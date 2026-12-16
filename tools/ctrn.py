@@ -1024,6 +1024,7 @@ GAME_ENV = {
 # Verified native engine-level decoupled high-FPS overrides (30/60 Hz logic + live Original/60/120/144 FPS rendering).
 # Stored under tools/engine_overrides/<TITLE_ID>.c and installed automatically into <game>/natives/.
 ENGINE_PROFILES = {
+    0x0004000000030200: ("kid_icarus_144hz.c", 30),  # Kid Icarus: Uprising (EUR)
     0x0004000000053F00: ("sm3dl_144hz.c",     30),  # Super Mario 3D Land (EUR Rev 2)
     0x000400000007AF00: ("nsmb2_144hz.c",     60),  # New Super Mario Bros. 2 (EUR)
     0x0004000000030700: ("mk7_144hz.c",       60),  # Mario Kart 7 (EUR Rev 1)
