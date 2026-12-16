@@ -7,6 +7,7 @@
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <set>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -119,6 +120,13 @@ LONG WINAPI fault(EXCEPTION_POINTERS* e) {
 }
 #endif
 
+// where the game sees a physical place: its linear heap (at 0x14000000 or 0x30000000), the video memory; 0: nowhere
+uint32_t seen_by_game(const Memory& memory, uint32_t physical) {
+  for (const uint32_t to : {physical - 0x0C000000u, physical + 0x10000000u, physical + 0x07000000u})
+    if (memory.to_physical(to) == physical) return to;
+  return 0;
+}
+
 std::string name(uint32_t fn) {
   char s[16];
   if (fn == kHost) return "host";
@@ -170,36 +178,52 @@ void submitted(Memory& memory, uint32_t address, uint32_t size) {
       if (end == p && *p) break;
     }
   }
+  // the list, then the pieces it jumps to (0x23C, 0x23D: the places at 0x23A, 0x23B, their sizes at 0x238, 0x239)
   std::vector<uintptr_t> pages;
-  for (uint32_t i = 0; i + 4 <= size; i += 4) {
-    // the game's own view of its memory (fastmem): where its code writes, so where a protection traps it; the
-    // host writes through the section instead, which these pages do not watch (its words count as unknown)
-    if (!memory.host(address + i)) continue;
-    const uint8_t* word = memory.fastmem() + address + i;
-    const auto found = g_writers.find(reinterpret_cast<uintptr_t>(word));
-    ++g_counts[found != g_writers.end() ? found->second : Writer{}];
-    ++g_words;
-    const uintptr_t page = reinterpret_cast<uintptr_t>(word) & ~uintptr_t{0xFFF};
-    if (pages.empty() || pages.back() != page) pages.push_back(page);
-  }
-  // the vertex shader's float uniforms (0x2C1-0x2C8), by register and length: who wrote each one's last changed word
-  uint32_t uniform = 0;
-  for (uint32_t i = 0; i + 8 <= size;) {
-    const uint32_t first = memory.read32(address + i), header = memory.read32(address + i + 4);
-    const uint32_t reg = header & 0x3FFu, extra = header >> 20 & 0x7FFu;
-    const bool with_data = reg == 0x2C0u && header >> 31 && extra >= 3u;
-    if (reg == 0x2C0u) uniform = first;
-    if ((with_data || (reg >= 0x2C1u && reg <= 0x2C8u)) && i + 8 + extra * 4 <= size) {
-      const uint32_t words = with_data ? extra : extra + 1u, vec4s = words / (uniform >> 31 ? 4u : 3u);
-      for (uint32_t k = extra; k > 0; --k) {
-        const auto found = g_writers.find(reinterpret_cast<uintptr_t>(memory.fastmem() + address + i + 4 + k * 4));
-        if (found == g_writers.end()) continue;
-        ++g_uniforms[{(uniform & 0xFFu) << 8 | (vec4s & 0xFFu), found->second}];
-        break;
-      }
+  std::set<uint32_t> seen;
+  uint32_t uniform = 0, jump[4] = {};
+  for (uint32_t pieces = 0; size && pieces < 65536; ++pieces) {
+    const bool first_time = seen.insert(address).second; // a piece run several times counts once
+    for (uint32_t i = 0; first_time && i + 4 <= size; i += 4) {
+      // the game's own view of its memory (fastmem): where its code writes, so where a protection traps it; the
+      // host writes through the section instead, which these pages do not watch (its words count as unknown)
+      if (!memory.host(address + i)) continue;
+      const uint8_t* word = memory.fastmem() + address + i;
+      const auto found = g_writers.find(reinterpret_cast<uintptr_t>(word));
+      ++g_counts[found != g_writers.end() ? found->second : Writer{}];
+      ++g_words;
+      const uintptr_t page = reinterpret_cast<uintptr_t>(word) & ~uintptr_t{0xFFF};
+      if (pages.empty() || pages.back() != page) pages.push_back(page);
     }
-    i += 8 + extra * 4;
-    i = (i + 7u) & ~7u;
+    // the vertex shader's float uniforms (0x2C1-0x2C8), by register and length: who wrote each one's last changed word
+    uint32_t next = 0, next_size = 0;
+    for (uint32_t i = 0; i + 8 <= size;) {
+      if (!memory.host(address + i) || !memory.host(address + i + 4)) break;
+      const uint32_t first = memory.read32(address + i), header = memory.read32(address + i + 4);
+      const uint32_t reg = header & 0x3FFu, extra = header >> 20 & 0x7FFu;
+      if (i + 8 + extra * 4 > size) break;
+      const bool with_data = reg == 0x2C0u && header >> 31 && extra >= 3u;
+      if (reg == 0x2C0u) uniform = first;
+      if (with_data || (reg >= 0x2C1u && reg <= 0x2C8u)) {
+        const uint32_t words = with_data ? extra : extra + 1u, vec4s = words / (uniform >> 31 ? 4u : 3u);
+        for (uint32_t k = extra; k > 0; --k) {
+          const auto found = g_writers.find(reinterpret_cast<uintptr_t>(memory.fastmem() + address + i + 4 + k * 4));
+          if (found == g_writers.end() && k > 1) continue;
+          ++g_uniforms[{(uniform & 0xFFu) << 8 | (vec4s & 0xFFu), found == g_writers.end() ? Writer{} : found->second}];
+          break;
+        }
+      }
+      for (uint32_t k = 0; k <= extra; ++k) {
+        const uint32_t r = header >> 31 ? reg + k : reg;
+        if (r < 0x238u || r > 0x23Du) continue;
+        if (r < 0x23Cu) jump[r - 0x238u] = k ? memory.read32(address + i + 4 + k * 4) : first;
+        else next = seen_by_game(memory, jump[r - 0x23Cu + 2u] * 8u), next_size = jump[r - 0x23Cu] * 8u;
+      }
+      i += 8 + extra * 4;
+      i = (i + 7u) & ~7u;
+      if (next) break;
+    }
+    address = next, size = next ? next_size : 0;
   }
   // the next lists written there are watched
   for (uintptr_t page : pages) {

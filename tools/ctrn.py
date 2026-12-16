@@ -1096,6 +1096,7 @@ ENGINE_PROFILES = {
     0x0004000000164800: ("pksm_144hz.c",      30),  # Pokemon Sun (EUR)
     0x00040000001B5000: ("pkusum_144hz.c",    30),  # Pokemon Ultra Sun (EUR)
     0x0004000000049100: ("sf64_144hz.c",      30),  # Star Fox 64 3D (EUR Rev 3)
+    0x000400000014F200: ("achhd_144hz.c",       30),  # Animal Crossing: Happy Home Designer (EUR)
 }
 
 
