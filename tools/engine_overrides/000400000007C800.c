@@ -164,6 +164,9 @@ RECOMP_OVERRIDE(0x00116F14) {
     uint8_t keep_n = ctx->n, keep_z = ctx->z, keep_c = ctx->c, keep_v = ctx->v;
     for (uint32_t i = 0; i < 16u; ++i) keep_r[i] = ctx->r[i];
     for (uint32_t i = 0; i < 32u; ++i) keep_vfp[i] = ctx->vfp[i];
+    /* the screen f_00263764 lays panes out for (0: 400 wide, 1: 320 wide): the draw leaves it at the bottom's, the step's
+     * code sets it back. Left there, the map, the speed and the replay were 1.25 times too wide in all images but the first */
+    const uint32_t keep_screen = mem_read32(ctx, 0x004FA9ECu);
 
     for (uint32_t sub = 0; sub + 1u < sub_count; ++sub) {
         ctx->r[0] = sub;
@@ -204,6 +207,7 @@ RECOMP_OVERRIDE(0x00116F14) {
         mem_write32(ctx, MTO_CNT + 4u, cnt_prev);
         mem_write32(ctx, MTO_G_NNGX + 0x14Cu, swap0);
         mem_write32(ctx, MTO_G_NNGX + 0x150u, swap1);
+        mem_write32(ctx, 0x004FA9ECu, keep_screen);
         g_mto_pass = 0u;
         if (!ok) return;
         for (uint32_t i = 4; i < 14u; ++i) ctx->r[i] = keep_r[i];
