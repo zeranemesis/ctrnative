@@ -266,6 +266,9 @@ RECOMP_OVERRIDE(0x0028B9FC) { /* 3x4, after its header */
         const uint32_t src = ctx->r[1], sp = ctx->r[13];
         const int stack = src >= sp - 0x20000u && src <= sp + 0x20000u;
         ctx->r[3] = stack ? (ctx->r[14] | 1u) : 0u;
+        /* 0x00377418's, by its r2 (the model, pushed) too: by the call alone, a model appearing or leaving gave the
+         * others its place for a step, a face drawn with another's texture */
+        if (stack && ctx->r[14] == 0x00377A1Cu) ctx->r[3] = (ctx->r[3] ^ mem_read32(ctx, sp + 0x130u) * 0xC2B2AE3Du) | 1u;
         ctx->r[12] = stack ? 77u : 21u;
         SVC(0x0028B9FCu, 0xF0u);
         if (ctx->r[12] != 0) {

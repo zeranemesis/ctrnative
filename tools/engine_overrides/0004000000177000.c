@@ -84,7 +84,10 @@ static uint32_t tfh_stack_name(uint32_t lr) {
 RECOMP_OVERRIDE(0x0012F4A4) { /* 3x4 */
     if (g_tfh_draw && ctx->r[14] != 0x005C15B0u) {
         const uint32_t from = ctx->r[1], r3 = ctx->r[3];
-        const uint32_t key = from - (ctx->r[13] - 0x20000u) < 0x40000u ? tfh_stack_name(ctx->r[14]) : 0u;
+        /* sent at 0x002147B8 for the object in r4 (the arrows over a totem), named by it: by rank, one that went gave the
+         * others its place for a step */
+        const uint32_t key = from - (ctx->r[13] - 0x20000u) >= 0x40000u ? 0u
+                           : ctx->r[14] == 0x002147BCu ? (ctx->r[4] * 0x85EBCA77u) | 1u : tfh_stack_name(ctx->r[14]);
         ctx->r[3] = key;
         ctx->r[12] = key ? 77u : 71u;
         SVC(0x0012F4A4u, 0xF0u);

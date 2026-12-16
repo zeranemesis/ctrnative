@@ -130,10 +130,17 @@ static int pmss_draw(Context *ctx, uint32_t fw) {
 static uint32_t g_pmss_gen = 0u; /* the draw's number: the ranks below start again at each */
 enum { PMSS_CALLS = 1024 };
 static uint32_t g_pmss_call_lr[PMSS_CALLS], g_pmss_call_gen[PMSS_CALLS], g_pmss_call_n[PMSS_CALLS];
-/* A matrix copied on the stack has no address of its own: named by the call that sends it and its rank among that
- * call's in this draw (Mario Tennis Open's way). shortcut: an object appearing or leaving shifts the ranks of its call
- * site for that step. */
-static uint32_t pmss_stack_name(uint32_t lr) {
+/* A matrix copied on the stack has no address of its own: named by the call that sends it, the mesh and the model it is
+ * sent for and its rank among theirs in this draw (Mario Tennis Open's way). By the call's rank alone, an object appearing
+ * or leaving gave every other another's place for a step: the coloured lights over the map, torn or gone.
+ * shortcut: any other call goes by its rank alone, which shifts so (none seen in the tour's maps). */
+static uint32_t pmss_stack_name(Context *ctx) {
+    uint32_t lr = ctx->r[14];
+    const uint32_t sp = ctx->r[13];
+    if (lr == 0x003146D0u || lr == 0x003146F8u) /* f_003144C0's r1 and r2, pushed */
+        lr ^= mem_read32(ctx, sp + 0x8Cu) * 0x85EBCA77u ^ mem_read32(ctx, sp + 0x90u) * 0xC2B2AE3Du;
+    else if (lr == 0x00258880u) /* f_002582C4's: its caller's r4 (the mesh), its r2 */
+        lr ^= mem_read32(ctx, sp + 0x134u) * 0x85EBCA77u ^ mem_read32(ctx, sp + 0x130u) * 0xC2B2AE3Du;
     uint32_t h = lr * 2654435761u >> 22;
     for (uint32_t probe = 0; probe < 32u; ++probe, h = (h + 1u) & (PMSS_CALLS - 1u)) {
         if (g_pmss_call_gen[h] != g_pmss_gen) g_pmss_call_gen[h] = g_pmss_gen, g_pmss_call_lr[h] = lr, g_pmss_call_n[h] = 0u;
@@ -327,7 +334,7 @@ RECOMP_OVERRIDE(0x0011E6F8) {
 RECOMP_OVERRIDE(0x0025BB0C) {
     if (g_pmss_draw) {
         const uint32_t from = ctx->r[1];
-        const uint32_t key = from + 0x20000u >= ctx->r[13] && from <= ctx->r[13] + 0x20000u ? pmss_stack_name(ctx->r[14]) : 0u;
+        const uint32_t key = from + 0x20000u >= ctx->r[13] && from <= ctx->r[13] + 0x20000u ? pmss_stack_name(ctx) : 0u;
         ctx->r[3] = key;
         ctx->r[12] = key ? 77u : 21u;
         SVC(0x0025BB0Cu, 0xF0u);
@@ -357,7 +364,7 @@ RECOMP_OVERRIDE(0x0025BBDC) {
 RECOMP_OVERRIDE(0x0025BAD4) {
     if (g_pmss_draw) {
         const uint32_t from = ctx->r[1]; /* a copy on the stack (f_003144C0's bubbles): named as for 0x0025BB0C */
-        const uint32_t key = from + 0x20000u >= ctx->r[13] && from <= ctx->r[13] + 0x20000u ? pmss_stack_name(ctx->r[14]) : 0u;
+        const uint32_t key = from + 0x20000u >= ctx->r[13] && from <= ctx->r[13] + 0x20000u ? pmss_stack_name(ctx) : 0u;
         ctx->r[3] = key;
         ctx->r[12] = key ? 78u : 27u;
         SVC(0x0025BAD4u, 0xF0u);

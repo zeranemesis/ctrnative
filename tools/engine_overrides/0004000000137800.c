@@ -146,12 +146,14 @@ static uint32_t rw_list(Context *ctx, uint32_t name) {
 
 /* What a draw writes into the list, given to the host while the draw is under way: r0 the list's place, r1 the value,
  * r2 its index command. Followed by the address it is read at; a copy on the stack has none: named by the call that
- * sends it and its rank among that call's in this draw. */
+ * sends it and its rank among that call's in this draw. A texture's (f_001E4D78), by the model too: by rank alone, a model
+ * appearing or leaving gave the others its place for a step, the map's tiles torn. */
 enum { RW_CALLS = 1024 };
 static uint32_t g_rw_call_lr[RW_CALLS], g_rw_call_gen[RW_CALLS], g_rw_call_n[RW_CALLS];
 static uint32_t rw_stack_name(Context *ctx) { /* 0: not on the stack */
-    const uint32_t lr = ctx->r[14];
+    uint32_t lr = ctx->r[14];
     if (ctx->r[1] - (ctx->r[13] - 0x20000u) >= 0x40000u) return 0u;
+    if (lr == 0x001E5334u) lr ^= mem_read32(ctx, ctx->r[13] + 0x130u) * 0xC2B2AE3Du; /* its r2, the model, pushed */
     uint32_t h = lr * 2654435761u >> 22;
     for (uint32_t probe = 0; probe < 32u; ++probe, h = (h + 1u) & (RW_CALLS - 1u)) {
         if (g_rw_call_gen[h] != g_rw_gen) g_rw_call_gen[h] = g_rw_gen, g_rw_call_lr[h] = lr, g_rw_call_n[h] = 0u;

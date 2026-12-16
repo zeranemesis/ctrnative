@@ -446,6 +446,10 @@ RECOMP_OVERRIDE(0x00105944) { /* 3x4 */
         if (ctx->r[14] == 0x00356568u && g_keey_pose) { /* a character's wool: its own matrix, its shadows' on the stack */
             const uint32_t of = keey_character(g_keey_pose) * 0xC2B2AE35u ^ 0x00356568u;
             key = (!stack ? of : of ^ (keey_rank(of | 1u) + 1u) * 0x85EBCA77u) | 1u;
+        } else if (stack && ctx->r[14] == 0x00844B94u) { /* a bead's shadow, by its caller's r4 (the bead, pushed): by the
+            * call's rank, a bead taken gave the others' shadows its place for a step */
+            const uint32_t of = mem_read32(ctx, ctx->r[13]) * 0xC2B2AE35u ^ 0x00844B94u;
+            key = (of ^ (keey_rank(of | 1u) + 1u) * 0x85EBCA77u) | 1u;
         } else if (stack) key = keey_stack_name(ctx->r[14]);
         ctx->r[3] = key;
         ctx->r[12] = key ? 77u : 71u;
