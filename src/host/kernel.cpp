@@ -1647,8 +1647,12 @@ void Kernel::svc(Thread& self, uint32_t number) {
     // drawing thread: a more urgent one sleeping out its period (the sound thread) would go round again at once
     // In real time, 64 at most an image: past that the thread waits for another one's work (Fire Emblem: Awakening's
     // 0x221174 sleeps in a loop for its prio 49 thread at the title; never slept, the game stopped there for good, 1 run
-    // in 3), slept. Not in fixed step: there time stays still for it, a sleep would never end (DKCR 3D stalled)
-    if (time_still_ == &self && (virtual_ || ++still_sleeps_ <= 64)) break;
+    // in 3), slept. In fixed step too, time moving again for the rest of the image: standing still, the sleep never ended
+    // (DKCR 3D), and left out, the other thread never ran (Fire Emblem Fates' 0x10C33C, a file read waited for in a draw)
+    if (time_still_ == &self) {
+      if (++still_sleeps_ <= 64) break;
+      if (virtual_) set_time_still(nullptr, self);
+    }
     if (ns <= 0) {
       // real time: a yield is where a thread woken meanwhile (its deadline passed, the host signaled) takes the core,
       // as on the console. Without this look, a thread yielding in a loop with nobody else ready (Paper Mario: Sticker
