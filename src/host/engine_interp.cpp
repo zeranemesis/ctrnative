@@ -219,12 +219,13 @@ void EngineInterp::interp_mtx34(const Mtx34& a, const Mtx34& b, float alpha, flo
     }
   }
   // a 2D picture on whole pixels (no turn, its size and x, y whole numbers at both steps): on its way, on whole pixels
-  // still (Mini-Land's hint text, 128 x 32, rising a pixel every third step: at 106.4 its letters showed grey)
+  // still (Mini-Land's hint text, 128 x 32, rising a pixel every third step: at 106.4 its letters showed grey;
+  // a picture has its size as its scale: at 1 x 1 it is a model on whole units (Island Tour's minigame 3455, its blocks))
   const auto on_pixels = [](const float (*m)[4]) {
     for (int i = 0; i < 3; ++i)
       for (int k = 0; k < 4; ++k)
         if ((k < 3 && k != i && m[i][k] != 0.0f) || ((i < 2 || k < 3) && m[i][k] != std::floor(m[i][k]))) return false;
-    return true;
+    return m[0][0] != 1.0f || m[1][1] != 1.0f;
   };
   if (on_pixels(a.m) && on_pixels(b.m) && a.m[0][0] == b.m[0][0] && a.m[1][1] == b.m[1][1] && a.m[2][2] == b.m[2][2]) {
     std::memcpy(out, b.m, sizeof a.m);
