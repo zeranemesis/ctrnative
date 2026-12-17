@@ -1102,6 +1102,7 @@ ENGINE_PROFILES = {
     0x0004000000076500: ("luigis_mansion_2_144hz.c",30),  # Luigi's Mansion 2
     0x0004000000175200: ("metroid_prime_ff_144hz.c",30),  # Metroid Prime: Federation Force
     0x0004000000111C00: ("yni_144hz.c",         60),  # Yoshi's New Island
+    0x00040000001AF800: ("pik_144hz.c",         30),  # Hey! Pikmin
 }
 
 
