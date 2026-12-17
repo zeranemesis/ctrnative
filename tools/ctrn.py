@@ -1105,6 +1105,7 @@ ENGINE_PROFILES = {
     0x00040000001AF800: ("pik_144hz.c",         30),  # Hey! Pikmin
     0x00040000001B4F00: ("Miitopia_144hz.c",    30),  # Miitopia
     0x00040000001AD400: ("HakoBoy_144hz.c",     30),  # Hako Boy! Hakozume Box
+    0x0004000000162F00: ("ChibiRobo_144hz.c",   30),  # Chibi-Robo! Zip Lash
 }
 
 
