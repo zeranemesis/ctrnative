@@ -387,6 +387,7 @@ static int step_images(Context *ctx) {
     const uint32_t count = ctx->r[0] ? ctx->r[0] : 1u;
     uint32_t header[HEADER / 4u];
     for (uint32_t w = 0; w < HEADER / 4u; ++w) header[w] = mem_read32(ctx, list + w * 4u);
+    const uint32_t written = mem_read32(ctx, 0x0084C784u); /* where nngx writes next: its own, not the list's */
     const uint8_t was_18 = mem_read8(ctx, G_NNGX + 0x18u);
     ++g_step;
     for (uint32_t sub = 0; sub + 1u < count; ++sub) {
@@ -401,6 +402,7 @@ static int step_images(Context *ctx) {
         if (!ok) return 0;
         host(ctx, 54u, 7u, 0u);
         for (uint32_t w = 0; w < HEADER / 4u; ++w) mem_write32(ctx, list + w * 4u, header[w]); /* the list as it was */
+        mem_write32(ctx, 0x0084C784u, written);
         mem_write8(ctx, G_NNGX + 0x18u, was_18);
         mem_write8(ctx, G_NNGX + 0x11u, 0u), mem_write8(ctx, G_NNGX + 0x12u, 0u);
         host(ctx, 63u, 0u, 0u); /* straight to the last image when late */
