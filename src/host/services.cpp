@@ -2474,6 +2474,13 @@ std::filesystem::path amiibo_data_file(const std::vector<uint8_t>& dump) {
   std::snprintf(name, sizeof name, "%02X%02X%02X%02X%02X%02X%02X.bin", dump[0], dump[1], dump[2], dump[3], dump[4], dump[5], dump[6]);
   return std::filesystem::path(user ? user : "user") / "amiibo" / name;
 }
+
+// the file's name, after the last " - " ("[AC] AF1 - Stitches")
+std::u16string amiibo_name(const std::filesystem::path& file) {
+  std::u16string name = file.stem().u16string();
+  if (const size_t dash = name.rfind(u" - "); dash != std::u16string::npos && dash + 3 < name.size()) name = name.substr(dash + 3);
+  return name;
+}
 } // namespace
 
 // what a game wrote on the amiibo, kept: "CTRA", the access id, the write counter, created, the 0xD8 bytes
@@ -2490,6 +2497,30 @@ void Services::amiibo_save() {
   std::ofstream(file, std::ios::binary).write(reinterpret_cast<const char*>(out.data()), std::streamsize(out.size()));
 }
 
+std::wstring Services::amiibo_label() const { return std::filesystem::path(amiibo_name(amiibo_.file)).wstring(); }
+
+std::string Services::amiibo_picture_name() const {
+  if (amiibo_.dump.size() < 0x5C) return {};
+  char name[40];
+  const uint8_t* m = amiibo_.dump.data() + 0x54;
+  std::snprintf(name, sizeof name, "icon_%02x%02x%02x%02x-%02x%02x%02x%02x.png", m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7]);
+  return name;
+}
+
+std::filesystem::path Services::amiibo_picture() const {
+  const std::string name = amiibo_picture_name();
+  if (name.empty()) return {};
+  std::error_code error;
+  for (const char* kind : {".png", ".jpg", ".webp"})
+    if (auto file = std::filesystem::path(amiibo_.file).replace_extension(kind); std::filesystem::exists(file, error)) return file;
+  std::vector<std::filesystem::path> folders;
+  if (const char* dir = std::getenv("CTRN_AMIIBO_DIR"); dir && *dir) folders.push_back(dir);
+  if (const char* user = std::getenv("CTRN_USER_DIR")) folders.push_back(std::filesystem::path(user).parent_path() / "amiibo");
+  for (const auto& folder : folders)
+    if (auto file = folder / "images" / name; std::filesystem::exists(file, error)) return file;
+  return {};
+}
+
 void Services::amiibo_place(Kernel& kernel, const std::filesystem::path& file) {
   if (!amiibo_.file.empty()) { // the one there lifted: a game that read it sees it go
     amiibo_ = Amiibo{};
@@ -2499,19 +2530,20 @@ void Services::amiibo_place(Kernel& kernel, const std::filesystem::path& file) {
       if (nfc_events_[1]) kernel.signal(*nfc_events_[1]);
     }
     std::printf("[host] amiibo: lifted from the reader\n");
+    amiibo_did = kAmiiboLifted;
   }
   if (file.empty()) return;
   std::ifstream in(file, std::ios::binary);
   std::vector<uint8_t> dump((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
   if (dump.size() < kAmiiboDump || dump[0x10] != 0xA5) { // NTAG215's user memory starts with A5
     std::printf("[host] amiibo: %s is not an amiibo's dump (540 bytes, A5 at 0x10)\n", file.string().c_str());
+    amiibo_did = kAmiiboWrong;
     return;
   }
   amiibo_.file = file, amiibo_.dump = std::move(dump);
-  // its nickname: the file's name, after the last " - " ("[AC] AF1 - Stitches"), 10 characters at most
-  std::u16string name = file.stem().u16string();
-  if (const size_t dash = name.rfind(u" - "); dash != std::u16string::npos && dash + 3 < name.size()) name = name.substr(dash + 3);
-  amiibo_.name = name.substr(0, 10);
+  amiibo_did = kAmiiboPlaced;
+  // its nickname: 10 characters at most
+  amiibo_.name = amiibo_name(file).substr(0, 10);
   std::ifstream kept(amiibo_data_file(amiibo_.dump), std::ios::binary);
   std::vector<uint8_t> data((std::istreambuf_iterator<char>(kept)), std::istreambuf_iterator<char>());
   if (data.size() == 16 + kAppArea && std::memcmp(data.data(), "CTRA", 4) == 0) {
@@ -3164,6 +3196,7 @@ bool Services::nfc(Kernel& kernel, Thread& thread, uint32_t* c) {
   case 0x0007: case 0x001A: // Mount, MountRom (its identification only)
     if (nfc_state_ != kNfcFound) return fail(kNfcInvalidOperation);
     nfc_state_ = command == 0x0007 ? kNfcMounted : kNfcPartlyMounted;
+    amiibo_did |= kAmiiboRead;
     reply(c, command);
     return true;
   case 0x0008: // Unmount
@@ -3174,6 +3207,7 @@ bool Services::nfc(Kernel& kernel, Thread& thread, uint32_t* c) {
   case 0x0009: // Flush: what the game wrote, kept
     if (!mounted) return fail(kNfcInvalidOperation);
     amiibo_save();
+    amiibo_did |= kAmiiboWritten;
     reply(c, command);
     return true;
   case 0x000B: case 0x000C: { // GetActivateEvent, GetDeactivateEvent: the tag found, the tag gone
@@ -3208,6 +3242,7 @@ bool Services::nfc(Kernel& kernel, Thread& thread, uint32_t* c) {
     fill_app(statics.empty() ? 0 : statics.back().first, size);
     amiibo_.created = true, amiibo_.access_id = c[1];
     amiibo_save();
+    amiibo_did |= kAmiiboWritten;
     reply(c, command);
     return true;
   }

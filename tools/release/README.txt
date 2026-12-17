@@ -22,6 +22,9 @@ console's reader; the left arrow removes it. What a game writes on it is kept in
 %LOCALAPPDATA%\ctrnative\user\amiibo: your file is never changed. The dialog opens in the
 "amiibo" folder beside this file, a good place for your dumps; the menu's settings change it ("amiibo"
 button, R / F4).
+The first time an amiibo is placed, its picture is fetched from the Internet (AmiiboAPI, on GitHub) and kept in
+%LOCALAPPDATA%\ctrnative\amiibo\images; only its model is asked for. Your own picture beside the .bin, under the same
+name (.png), comes first. CTRN_NO_AMIIBO_PICTURES=1: never the Internet.
 
 Mods: L (gamepad) or F3 in the menu. The chosen game's mods on GameBanana, most downloaded first, each with its
 picture and description: A installs one (an archive checked by GameBanana, without an executable), then turns it on

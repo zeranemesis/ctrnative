@@ -8,6 +8,10 @@
 #include <jni.h>
 #endif
 #include "../tr.hpp" // windows.h on Windows
+#if defined(_WIN32)
+#include <objbase.h>
+#include <wincodec.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -16,6 +20,7 @@
 #include <cstring>
 #include <ctime>
 #include <fstream>
+#include <utility>
 #include <vector>
 
 namespace host {
@@ -149,7 +154,7 @@ void lay_ink(Picture& p, const Ink& ink, int x, int y, uint32_t rgb) {
     for (int u = 0; u < ink.w; ++u) p.lay(x + u, y + v, rgb, ink.cover[size_t(v) * size_t(ink.w) + size_t(u)] / 255.0f);
 }
 
-// how far (pixels, negative inside) a pixel is from a box with round corners
+// how reach (pixels, negative inside) a pixel is from a box with round corners
 float from_box(float x, float y, float x0, float y0, float x1, float y1, float r) {
   const float qx = std::abs(x - (x0 + x1) / 2) - ((x1 - x0) / 2 - r), qy = std::abs(y - (y0 + y1) / 2) - ((y1 - y0) / 2 - r);
   return std::hypot(std::max(qx, 0.0f), std::max(qy, 0.0f)) + std::min(std::max(qx, qy), 0.0f) - r;
@@ -224,7 +229,7 @@ float mix(float a, float b, float t) { return a + (b - a) * t; }
 
 // what is on the screen: never changed once given to picanative, whose presenting thread places it
 struct StateUi::Scene {
-  enum Kind { SAVED, LOADING, LOADED, CHOOSE, SAY } kind;
+  enum Kind { SAVED, LOADING, LOADED, CHOOSE, SAY, AMIIBO } kind;
   StateUi* ui;
   Scene(Kind kind, StateUi* ui) : kind(kind), ui(ui) {}
   Clock::time_point start = Clock::now();
@@ -234,6 +239,17 @@ struct StateUi::Scene {
   struct Part { float u0 = 0, v0 = 0, u1 = 0, v1 = 0, w = 0, h = 0; };
   std::vector<Part> parts;
   float inner[4] = {}; // the card's picture in it
+  // AMIIBO: whether it comes down on the reader, stands there or goes; when the game read it and wrote on it (seconds
+  // after start, -1 not): set while it is on the screen
+  Amiibo came = PLACED;
+  std::atomic<float> read{-1}, wrote{-1};
+  bool flat = false;   // a card: it turns as it falls
+  float shape = 1;     // the figure's width for its height
+  float age() const { return std::chrono::duration<float>(Clock::now() - start).count(); }
+  float stands() const { return came == PLACED ? 0.6f : opened ? 0.3f : 0.0f; }
+  float read_at() const { const float r = read; return r < 0 ? -1 : std::max(r, stands() + 0.45f); }
+  float wrote_at() const { const float w = wrote; return w < 0 ? -1 : std::max({w, stands(), read_at() + 1.0f}); }
+  float leaves() const { return std::max({stands(), read_at() + 0.3f, wrote_at()}) + (came == LIFTED ? 1.2f : 1.9f); }
   Picture sheet{2048, 0};
 
   // a picture put on the sheet: rows from the top, each as high as its highest
@@ -314,6 +330,85 @@ struct StateUi::Scene {
       put(parts[0], px, py - (1 - ease_out(t / 0.25f)) * parts[0].h, parts[0].w, parts[0].h, ease_out(t / 0.25f));
       return n;
     }
+    case AMIIBO: {
+      // over the top screen: it falls on the reader, which lights up; a green light goes through it as the game reads it
+      enum { SHADE, READER, LIT, LIT_GREEN, WAVE, WAVE_GREEN, BEAM, BEAM_GREEN, HALO, HALO_GREEN, SPARK, SPARK_GREEN, FIGURE, CHECK, NAME, SAID };
+      constexpr float kTurn = 6.2832f;
+      const float leave = leaves(), read_t = read_at() < 0 ? -1 : t - read_at(), wrote_t = wrote_at() < 0 ? -1 : t - wrote_at();
+      if (t > leave + 0.35f) return -1;
+      const float end = ease((t - leave) / 0.35f), in = (opened ? ease_out(t / 0.25f) : 1) * (1 - end);
+      const float h = scr[3], cx = scr[0] + scr[2] / 2, cy = scr[1] + h * 0.71f; // the reader's middle
+      const auto middle = [&](int part, float x, float y, float w, float tall, float alpha) {
+        put(parts[size_t(part)], x - w / 2, y - tall / 2, w, tall, alpha * in);
+      };
+      const auto flat_disc = [&](int part, float size, float alpha) { middle(part, cx, cy, h * 0.62f * size, h * 0.62f * 0.34f * size, alpha); };
+      put(parts[SHADE], scr[0], scr[1], scr[2], h, in);
+      const bool gone = came == LIFTED;
+      const float down = t - stands(), green = ease(std::max(read_t, wrote_t) / 0.25f), lift = gone ? std::pow(std::clamp(down / 0.55f, 0.0f, 1.0f), 2.2f) : 0;
+      const float lit = gone ? 1 - lift : ease(down / 0.12f), breath = 0.85f + 0.15f * std::sin(t * 5);
+      const float size = (opened ? ease_out(t / 0.35f) : 1) * (1 - 0.3f * end);
+      middle(HALO, cx, cy - h * 0.28f, h * 1.05f, h * 1.05f, lit * (1 - green) * breath), middle(HALO_GREEN, cx, cy - h * 0.28f, h * 1.05f, h * 1.05f, lit * green * breath);
+      flat_disc(READER, size, 1), flat_disc(LIT, size, lit * (1 - green) * breath), flat_disc(LIT_GREEN, size, lit * green * breath);
+      const auto waves = [&](int part, float since, int count, float reach) {
+        for (int i = 0; i < count; ++i)
+          if (const float k = (since - 0.25f * float(i)) / 0.8f; k > 0 && k < 1) flat_disc(part, mix(0.7f, reach, ease_out(k)), (1 - k) * 0.95f);
+      };
+      if (came == PLACED) waves(WAVE, down, 2, 1.9f);
+      waves(WAVE_GREEN, read_t, 3, 1.6f), waves(WAVE_GREEN, wrote_t, 2, 1.6f);
+      // the light over the reader: blue behind the one that falls, green as it is read
+      const float fall = came == PLACED ? std::clamp((t - 0.2f) / 0.4f, 0.0f, 1.0f) : 1;
+      if (came == PLACED || gone) middle(BEAM, cx, cy - h * 0.4f, h * 0.62f, h * 0.8f, gone ? lift * (1 - ease((down - 0.45f) / 0.3f)) : fall * fall * (1 - ease(down / 0.5f)));
+      const float scan = read_t < 0 ? 0 : read_t / 1.1f;
+      if (scan > 0 && scan < 1) middle(BEAM_GREEN, cx, cy - h * 0.34f, h * 0.62f, h * 0.68f, std::sin(scan * kTurn / 2));
+      // the figure: it falls faster and faster, is squeezed as it lands and comes back; it goes up the same way
+      const float spring = came == PLACED && down > 0 ? 0.2f * std::exp(-6.5f * down) * std::cos(down * 21) : 0;
+      const float hop = read_t > 0 && read_t < 0.3f ? std::sin(read_t / 0.3f * kTurn / 2) * 0.05f : 0;
+      const float high = h * 0.6f * (1 - spring) * (1 - 0.25f * end), wide = h * 0.6f * shape * (1 + spring * 0.7f) * (1 - 0.25f * end);
+      const float turn = flat && came == PLACED ? std::abs(std::cos((1 - fall) * kTurn)) : 1; // a card turns once as it falls
+      const float foot = cy + h * 0.045f - h * ((1 - fall * fall) * 0.95f + hop + lift * 1.1f);
+      const float seen = (came == PLACED ? ease((t - 0.2f) / 0.1f) : in) * (1 - ease((lift - 0.5f) * 2));
+      put(parts[FIGURE], cx - wide * std::max(turn, 0.04f) / 2, foot - high, wide * std::max(turn, 0.04f), high, seen * (1 - end));
+      // the line of light that reads it, up then down
+      if (scan > 0 && scan < 1) {
+        const float at = 0.5f - 0.5f * std::cos(scan * kTurn), y = cy + h * 0.04f - at * h * 0.6f;
+        middle(HALO_GREEN, cx, y, h * 0.75f, h * 0.07f, 2.2f * std::min(1.0f, std::sin(scan * kTurn / 2) * 3));
+        middle(HALO_GREEN, cx, y, h * 0.6f, h * 0.02f, 4 * std::min(1.0f, std::sin(scan * kTurn / 2) * 3));
+      }
+      if (const float k = (read_t - 0.75f) / 0.35f; k > 0) { // the tick, a little too large for a moment
+        const float tick = h * 0.15f * (ease_out(k) * (1 + 0.4f * std::sin(std::min(k, 1.0f) * kTurn / 2)));
+        middle(CHECK, cx + std::max(h * 0.2f, h * 0.3f * shape), cy - h * 0.02f, tick, tick, k * 3);
+      }
+      const Part& name = parts[NAME];
+      const float rise = (1 - ease_out(t / 0.3f)) * h * 0.05f * (opened ? 1.0f : 0.0f);
+      put(name, cx - name.w / 2, scr[1] + h * 0.855f - name.h / 2 + rise, name.w, name.h, in);
+      // what happened, one text after the other
+      const auto leaving = [](float since) { return since < 0 ? 1 : 1 - ease(since / 0.12f); };
+      const auto back = [](float since) { return since < 0 ? 0 : ease((since - 0.12f) / 0.15f); };
+      const float told[] = {came == PLACED ? leaving(read_t) * leaving(wrote_t) : 0.0f, (came == READ ? 1 : back(read_t)) * leaving(wrote_t), came == WRITTEN ? 1 : back(wrote_t), gone ? 1.0f : 0.0f};
+      for (int i = 0; i < 4; ++i) {
+        const Part& a = parts[size_t(SAID + i)];
+        put(a, cx - a.w / 2, scr[1] + h * 0.94f - a.h / 2 + rise, a.w, a.h, told[i] * in);
+      }
+      // sparks: thrown out as it lands, rising as it is read, drawn into it as the game writes
+      const auto sparks = [&](int part, float k, int way) {
+        if (k <= 0 || k >= 1) return;
+        for (int i = 0; i < 10; ++i) {
+          const float r = std::fmod(float(i) * 0.618f, 1.0f), side = float(i) / 9 * 2 - 1, big = h * (0.03f + 0.02f * r);
+          float x = cx, y = cy, alpha = 1 - k * k;
+          if (way == 0) x += side * h * (0.4f + 0.25f * r) * ease_out(k), y -= h * (0.5f + 0.5f * r) * (k - k * k * 1.1f);
+          else if (way == 1) x += side * h * 0.28f + std::sin(k * 7 + float(i)) * h * 0.015f, y -= std::fmod(k + r, 1.0f) * h * 0.65f, alpha = std::sin(k * kTurn / 2);
+          else {
+            const float reach = (1 - ease(k)) * h * (0.45f + 0.15f * r), a = float(i) / 10 * kTurn + k * 2;
+            x += std::cos(a) * reach, y += std::sin(a) * reach * 0.7f - h * 0.28f, alpha = std::sin(k * kTurn / 2);
+          }
+          middle(part, x, y, big, big, alpha);
+        }
+      };
+      if (wrote_t > 0) sparks(SPARK_GREEN, wrote_t / 0.8f, 2);
+      else if (read_t > 0) sparks(SPARK_GREEN, read_t / 1.1f, 1);
+      else if (came == PLACED) sparks(SPARK, down / 0.75f, 0);
+      return n;
+    }
     case CHOOSE: {
       if (t > 3.0f) return -1;
       const float seen = (opened ? ease_out(t / 0.18f) : 1) * (1 - ease((t - 2.75f) / 0.25f));
@@ -347,6 +442,8 @@ struct StateUi::Kept {
     std::wstring key;
     Card card;
   } slots[kStateSlots];
+  std::filesystem::path amiibo_file; // the amiibo's picture as it was read
+  Picture amiibo;
 };
 StateUi::StateUi(::pn_window* window) : window_(window), kept_(new Kept) {}
 
@@ -428,6 +525,228 @@ void StateUi::say(const std::wstring& text) {
   if (!window_) return;
   auto* s = new Scene(Scene::SAY, this);
   s->add(note(text, screen_width(window_)));
+  show(s);
+}
+
+namespace {
+// a picture file (PNG, JPEG, WebP) by the system's own decoders; empty when it cannot be read
+Picture read_picture(const std::filesystem::path& file) {
+  Picture p;
+  if (file.empty()) return p;
+#if defined(_WIN32)
+  static const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED); // already there (another mode): fine
+  (void)com;
+  IWICImagingFactory* factory = nullptr;
+  IWICBitmapDecoder* decoder = nullptr;
+  IWICBitmapFrameDecode* frame = nullptr;
+  IWICFormatConverter* converter = nullptr;
+  UINT w = 0, h = 0;
+  if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))) &&
+      SUCCEEDED(factory->CreateDecoderFromFilename(file.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder)) &&
+      SUCCEEDED(decoder->GetFrame(0, &frame)) && SUCCEEDED(factory->CreateFormatConverter(&converter)) &&
+      SUCCEEDED(converter->Initialize(frame, GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom)) &&
+      SUCCEEDED(converter->GetSize(&w, &h)) && w && h && w <= 4096 && h <= 4096) {
+    p = Picture(int(w), int(h));
+    if (FAILED(converter->CopyPixels(nullptr, w * 4, UINT(p.px.size()), p.px.data()))) p = {};
+  }
+  for (IUnknown* i : {static_cast<IUnknown*>(converter), static_cast<IUnknown*>(frame), static_cast<IUnknown*>(decoder),
+                      static_cast<IUnknown*>(factory)})
+    if (i) i->Release();
+#elif defined(__ANDROID__)
+  JNIEnv* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
+  if (!env || env->PushLocalFrame(8) != 0) return p;
+  const jclass factory = env->FindClass("android/graphics/BitmapFactory");
+  const jobject bitmap = env->CallStaticObjectMethod(factory, env->GetStaticMethodID(factory, "decodeFile", "(Ljava/lang/String;)Landroid/graphics/Bitmap;"),
+                                                     env->NewStringUTF(file.string().c_str()));
+  AndroidBitmapInfo info{};
+  void* bits = nullptr;
+  if (bitmap && !env->ExceptionCheck() && AndroidBitmap_getInfo(env, bitmap, &info) == 0 && info.format == ANDROID_BITMAP_FORMAT_RGBA_8888 &&
+      info.width <= 4096 && info.height <= 4096 && AndroidBitmap_lockPixels(env, bitmap, &bits) == 0) {
+    p = Picture(int(info.width), int(info.height));
+    for (int y = 0; y < p.h; ++y)
+      for (int x = 0; x < p.w; ++x) { // premultiplied there
+        const uint8_t* s = static_cast<const uint8_t*>(bits) + size_t(y) * info.stride + size_t(x) * 4;
+        uint8_t* o = p.at(x, y);
+        for (int c = 0; c < 3; ++c) o[c] = s[3] ? uint8_t(std::min(255, s[c] * 255 / s[3])) : 0;
+        o[3] = s[3];
+      }
+    AndroidBitmap_unlockPixels(env, bitmap);
+  }
+  if (env->ExceptionCheck()) env->ExceptionClear();
+  env->PopLocalFrame(nullptr);
+#endif
+  return p;
+}
+// what is seen of a picture (its empty edges cut), no higher than `high`, with its transparency
+Picture cut_out(const Picture& from, int high) {
+  int x0 = from.w, y0 = from.h, x1 = 0, y1 = 0;
+  for (int y = 0; y < from.h; ++y)
+    for (int x = 0; x < from.w; ++x)
+      if (from.at(x, y)[3] > 16) x0 = std::min(x0, x), y0 = std::min(y0, y), x1 = std::max(x1, x + 1), y1 = std::max(y1, y + 1);
+  if (x1 <= x0) return {};
+  const int w = x1 - x0, h = y1 - y0, oh = std::min(h, high), ow = std::clamp(w * oh / h, 1, 1600);
+  Picture p(ow, oh);
+  for (int y = 0; y < oh; ++y)
+    for (int x = 0; x < ow; ++x) {
+      const int ax = x0 + x * w / ow, bx = std::max(ax + 1, x0 + (x + 1) * w / ow), ay = y0 + y * h / oh, by = std::max(ay + 1, y0 + (y + 1) * h / oh);
+      uint32_t sum[4] = {};
+      for (int v = ay; v < by; ++v)
+        for (int u = ax; u < bx; ++u) {
+          const uint8_t* s = from.at(u, v);
+          for (int c = 0; c < 3; ++c) sum[c] += uint32_t(s[c]) * s[3];
+          sum[3] += s[3];
+        }
+      uint8_t* o = p.at(x, y);
+      for (int c = 0; c < 3; ++c) o[c] = uint8_t(sum[3] ? sum[c] / sum[3] : 0);
+      o[3] = uint8_t(sum[3] / uint32_t((bx - ax) * (by - ay)));
+    }
+  return p;
+}
+// a round light, strong in its middle
+Picture glow(int w, uint32_t rgb, float strong) {
+  Picture p(w, w, rgb, 0);
+  for (int y = 0; y < w; ++y)
+    for (int x = 0; x < w; ++x) {
+      const float k = std::max(0.0f, 1 - std::hypot(float(x) + 0.5f - float(w) / 2, float(y) + 0.5f - float(w) / 2) / (float(w) / 2));
+      p.at(x, y)[3] = uint8_t(255 * strong * k * k);
+    }
+  return p;
+}
+// the light standing over the reader, wider and fainter as it goes up
+Picture beam(uint32_t rgb) {
+  Picture p(96, 160, rgb, 0);
+  for (int y = 0; y < p.h; ++y)
+    for (int x = 0; x < p.w; ++x) {
+      const float v = float(y) / float(p.h), side = std::abs(float(x) + 0.5f - float(p.w) / 2) / (float(p.w) / 2) / mix(1, 0.72f, v);
+      p.at(x, y)[3] = uint8_t(190 * ease(v) * ease((1 - side) * 2.2f) * (1 - ease((v - 0.93f) / 0.07f)));
+    }
+  return p;
+}
+// the amiibo as a small statue on its stand, or a card: no dump holds its picture. `w` pixels wide
+Picture statue(int w, bool card) {
+  Picture p(w, w * 3 / 2);
+  const float u = float(w), px = 1 / u; // drawn in widths: 1 by 1.5
+  const auto cover = [&](float d) { return std::clamp(0.5f - d * u, 0.0f, 1.0f); };
+  const auto limb = [](float x, float y, float ax, float ay, float bx, float by, float ra, float rb) { // round ends, one thicker
+    const float k = std::clamp(((x - ax) * (bx - ax) + (y - ay) * (by - ay)) / ((bx - ax) * (bx - ax) + (by - ay) * (by - ay)), 0.0f, 1.0f);
+    return std::hypot(x - mix(ax, bx, k), y - mix(ay, by, k)) - mix(ra, rb, k);
+  };
+  const auto oval = [](float x, float y, float cy, float rx, float ry) { return (std::hypot((x - 0.5f) / rx, (y - cy) / ry) - 1) * ry; };
+  const auto person = [&](float x, float y) {
+    return std::min({std::hypot(x - 0.5f, y - 0.3f) - 0.235f, limb(x, y, 0.5f, 0.7f, 0.5f, 1.0f, 0.15f, 0.19f),
+                     limb(x, y, 0.5f, 0.66f, 0.24f, 0.86f, 0.075f, 0.07f), limb(x, y, 0.5f, 0.66f, 0.76f, 0.86f, 0.075f, 0.07f),
+                     limb(x, y, 0.41f, 1.05f, 0.39f, 1.29f, 0.085f, 0.095f), limb(x, y, 0.59f, 1.05f, 0.61f, 1.29f, 0.085f, 0.095f)});
+  };
+  const auto shade = [](uint32_t a, uint32_t b, float k) {
+    uint32_t out = 0;
+    for (int c = 16; c >= 0; c -= 8) out |= uint32_t(mix(float(a >> c & 255), float(b >> c & 255), std::clamp(k, 0.0f, 1.0f)) + 0.5f) << c;
+    return out;
+  };
+  for (int j = 0; j < p.h; ++j)
+    for (int i = 0; i < p.w; ++i) {
+      const float x = (float(i) + 0.5f) * px, y = (float(j) + 0.5f) * px;
+      if (card) {
+        const float d = from_box(x, y, 0.08f, 0.16f, 0.92f, 1.4f, 0.07f);
+        p.lay(i, j, shade(0xFFFFFF, 0xC9D4DE, y / 1.5f), cover(d));
+        p.lay(i, j, shade(0x4FB0FF, 0x1F6FC4, (y - 0.2f) / 1.1f), cover(from_box(x, y, 0.15f, 0.23f, 0.85f, 1.2f, 0.04f)));
+        const float in = from_box(x, y, 0.15f, 0.23f, 0.85f, 1.2f, 0.04f);
+        p.lay(i, j, 0xFFFFFF, cover(std::max(person((x - 0.5f) / 0.72f + 0.5f, (y - 0.33f) / 0.72f) * 0.72f, in)));
+        p.lay(i, j, 0x8C99A6, cover(from_box(x, y, 0.3f, 1.275f, 0.7f, 1.315f, 0.02f)));
+        continue;
+      }
+      // the stand: its side, its top, a thin gold edge
+      p.lay(i, j, 0x0B0E12, cover(std::min({oval(x, y, 1.39f, 0.46f, 0.1f), oval(x, y, 1.33f, 0.46f, 0.1f), from_box(x, y, 0.04f, 1.33f, 0.96f, 1.39f, 0)})));
+      p.lay(i, j, 0xD9B45A, cover(oval(x, y, 1.33f, 0.46f, 0.1f)));
+      p.lay(i, j, 0x2A313A, cover(oval(x, y, 1.33f, 0.435f, 0.085f)));
+      const float d = person(x, y);
+      p.lay(i, j, shade(0xFFFFFF, 0x7FA8CE, 0.15f + (x - 0.3f) * 0.6f + (y - 0.1f) * 0.35f + std::max(0.0f, 0.05f + d) * 4), cover(d));
+    }
+  return p;
+}
+// the reader's disc as it lies, seen from above its edge; a ring of it, filled or not
+Picture disc(int w, uint32_t rgb, float line, float fill) {
+  Picture p(w, std::max(4, w * 34 / 100));
+  for (int y = 0; y < p.h; ++y)
+    for (int x = 0; x < p.w; ++x) {
+      const float ry = float(p.h) / 2 - 1, rx = float(p.w) / 2 - 1;
+      const float d = (std::hypot((float(x) + 0.5f - float(p.w) / 2) / rx, (float(y) + 0.5f - float(p.h) / 2) / ry) - 1) * ry;
+      p.lay(x, y, rgb, inside(d) * fill);
+      p.lay(x, y, rgb, inside(std::abs(d + line / 2) - line / 2));
+    }
+  return p;
+}
+Picture ink_picture(const Ink& ink, uint32_t rgb) {
+  Picture p(std::max(1, ink.w), std::max(1, ink.h), rgb, 0);
+  lay_ink(p, ink, 0, 0, rgb);
+  return p;
+}
+// a text no wider than `room`: smaller, then cut
+Picture fitted(std::wstring text, int size, bool bold, float room, uint32_t rgb) {
+  Ink ink = write(text, size, bold);
+  if (float(ink.w) > room) size = std::max(size * 3 / 4, int(float(size) * room / float(ink.w))), ink = write(text, size, bold);
+  while (float(ink.w) > room && text.size() > 2) text.resize(text.size() - 2), text += L'…', ink = write(text, size, bold);
+  return ink_picture(ink, rgb);
+}
+} // namespace
+
+void StateUi::amiibo(Amiibo what, const std::wstring& name, bool card, const std::filesystem::path& picture) {
+  if (!window_) return;
+  Scene* const on = active() && scene_ && scene_->kind == Scene::AMIIBO && scene_->age() < scene_->leaves() ? scene_ : nullptr;
+  if (what == READ || what == WRITTEN) {
+    const auto now = Clock::now();
+    // a game that reads it again and again while it waits: shown once
+    if (what == READ && now - std::exchange(amiibo_read_, now) < std::chrono::seconds(5) && !(on && on->read < 0)) return;
+    if (on && on->came != LIFTED) {
+      auto& at = what == READ ? on->read : on->wrote;
+      if (at < 0) at = on->age();
+      return;
+    }
+  }
+  if (what == PLACED) amiibo_read_ = {};
+  if (what != LIFTED) {
+    amiibo_name_ = name, amiibo_card_ = card;
+    if (kept_->amiibo_file != picture) kept_->amiibo_file = picture, kept_->amiibo = read_picture(picture);
+  }
+  const float screen = screen_width(window_), tall = screen * 0.6f; // the top screen's height
+  auto* s = new Scene(Scene::AMIIBO, this);
+  s->came = what, s->opened = !on, s->flat = amiibo_card_;
+  if (what == READ) s->read = 0;
+  if (what == WRITTEN) s->wrote = 0;
+  Picture shade(4, 64, 0x05080C, 0);
+  for (int y = 0; y < shade.h; ++y)
+    for (int x = 0; x < shade.w; ++x) shade.at(x, y)[3] = uint8_t(95 + 130 * ease(float(y) / 52));
+  s->add(shade, true);
+  constexpr uint32_t kBlue = 0x3FA0F5, kGreen = 0x43E08A;
+  const int wide = std::max(40, int(tall * 0.62f)), line = std::max(2, int(tall / 130));
+  s->add(disc(wide, 0x7C8A97, float(line), 0.3f), true);
+  s->add(disc(wide, kBlue, float(line), 0.45f), true), s->add(disc(wide, kGreen, float(line), 0.45f), true);
+  s->add(disc(wide, kBlue, float(line), 0), true), s->add(disc(wide, kGreen, float(line), 0), true);
+  s->add(beam(kBlue), true), s->add(beam(kGreen), true);
+  s->add(glow(160, kBlue, 0.5f), true), s->add(glow(160, kGreen, 0.5f), true);
+  s->add(glow(24, 0xBFE2FF, 1), true), s->add(glow(24, 0xB6FFD6, 1), true);
+  Picture figure = cut_out(kept_->amiibo, std::max(8, int(tall * 0.6f)));
+  if (!figure.w) figure = cut_out(statue(std::max(8, int(tall * 0.4f)), amiibo_card_), std::max(8, int(tall * 0.6f)));
+  s->shape = std::min(1.5f, float(figure.w) / float(figure.h));
+  s->add(figure, true);
+  const int h = int(tall * 0.6f); // the tick's and texts' measure
+  Picture check(h / 4, h / 4); // a tick in a green disc
+  const float c = float(check.w), thick = c * 0.06f;
+  for (int y = 0; y < check.h; ++y)
+    for (int x = 0; x < check.w; ++x) {
+      const float fx = float(x) + 0.5f, fy = float(y) + 0.5f;
+      check.lay(x, y, 0x1D2228, inside(std::hypot(fx - c / 2, fy - c / 2) - c / 2 + 1));
+      check.lay(x, y, 0x43C77A, inside(std::hypot(fx - c / 2, fy - c / 2) - c * 0.42f));
+      const auto stroke = [&](float ax, float ay, float bx, float by) {
+        const float k = std::clamp(((fx - ax) * (bx - ax) + (fy - ay) * (by - ay)) / ((bx - ax) * (bx - ax) + (by - ay) * (by - ay)), 0.0f, 1.0f);
+        return std::hypot(fx - mix(ax, bx, k), fy - mix(ay, by, k)) - thick;
+      };
+      check.lay(x, y, 0xFFFFFF, inside(std::min(stroke(c * 0.3f, c * 0.52f, c * 0.44f, c * 0.66f), stroke(c * 0.44f, c * 0.66f, c * 0.71f, c * 0.36f))));
+    }
+  s->add(check);
+  const float room = screen * 0.9f;
+  s->add(fitted(amiibo_name_.empty() ? L"amiibo" : amiibo_name_, std::max(12, int(tall * 0.095f)), true, room, 0xFFFFFF));
+  for (const wchar_t* text : {L"Posé sur le lecteur", L"Lu par le jeu", L"Données enregistrées", L"Retiré du lecteur"})
+    s->add(fitted(tr(text), std::max(10, int(tall * 0.06f)), false, room, 0xD2DBE4));
   show(s);
 }
 

@@ -8,6 +8,7 @@
 #include "kernel.hpp"
 #include "module.hpp"
 
+#include <atomic>
 #include <filesystem>
 #include <map>
 #include <memory>
@@ -173,6 +174,16 @@ public:
   // the amiibo the player puts on the reader (a .bin dump), or lifts (empty); with the kernel's lock held
   void amiibo_place(Kernel& kernel, const std::filesystem::path& file);
   const std::filesystem::path& amiibo_file() const { return amiibo_.file; }
+  // what happened to it since the last look, for the screen (StateUi::amiibo): bits of these
+  enum : int { kAmiiboPlaced = 1, kAmiiboRead = 2, kAmiiboWritten = 4, kAmiiboLifted = 8, kAmiiboWrong = 16 };
+  std::atomic<int> amiibo_did{0};
+  // its name, whole ("[AC] AF1 - Stitches": Stitches), and whether it is a card; with the kernel's lock held
+  std::wstring amiibo_label() const;
+  // its picture, the player's own: beside the dump under its name, else images/icon_<its model>.png in the amiibo
+  // folder; empty: none
+  std::filesystem::path amiibo_picture() const;
+  std::string amiibo_picture_name() const; // icon_<its model>.png; empty: no amiibo
+  bool amiibo_card() const { return amiibo_.dump.size() > 0x57 && amiibo_.dump[0x57] == 1; }
 private:
   std::shared_ptr<SharedMemory> hid_shared_;
   // fs: the archives on host folders laid out as Zakuro lays them out, and their files' sessions

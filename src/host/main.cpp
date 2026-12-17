@@ -21,6 +21,7 @@
 #include "trace.hpp"
 #include "savestate.hpp"
 #include "state_ui.hpp"
+#include "fetch.hpp"
 #include "y2r.hpp"
 
 #include <chrono>
@@ -34,6 +35,8 @@
 #include <thread>
 #include <array>
 #include <atomic>
+#include <set>
+#include <memory>
 #include <condition_variable>
 #include <mutex>
 #include <optional>
@@ -1525,6 +1528,49 @@ int main(int argc, char** argv) {
     if (save_tries && save_state(save_slot, save_tries >= 300)) save_tries = 0;
     else if (save_tries && ++save_tries == 20) state_ui.say(tr(L"Sauvegarde en attente…")); // a third of a second already
     if (state_write_failed.exchange(false)) state_ui.say(tr(L"Sauvegarde non écrite : disque plein ?"));
+    if (window && services.amiibo_did.load()) { // the amiibo put on the reader, read by the game...
+      using S = host::Services;
+      std::wstring name;
+      std::filesystem::path picture;
+      std::string picture_name;
+      bool card;
+      {
+        auto lock = kernel.lock();
+        name = services.amiibo_label(), card = services.amiibo_card(), picture = services.amiibo_picture();
+        picture_name = services.amiibo_picture_name();
+      }
+      // its picture, when the player has none yet: the one amiibo's, from AmiiboAPI's, kept in the amiibo folder for
+      // the next times. Waited for 3 s, the animation starting then without it. CTRN_NO_AMIIBO_PICTURES=1: never
+      static const bool pictures = std::getenv("CTRN_NO_AMIIBO_PICTURES") == nullptr;
+      static std::set<std::string> asked; // once a run
+      static std::shared_ptr<std::atomic<bool>> fetched;
+      static std::chrono::steady_clock::time_point until;
+      if (pictures && picture.empty() && !picture_name.empty() && asked.insert(picture_name).second) {
+#if defined(__ANDROID__)
+        const char* dir = std::getenv("CTRN_AMIIBO_DIR"); // the app's, for every game
+        const std::filesystem::path folder = dir ? dir : "";
+#else
+        const char* user = std::getenv("CTRN_USER_DIR"); // not among the player's dumps, wherever they are
+        const std::filesystem::path folder = user ? std::filesystem::path(user).parent_path() / "amiibo" : std::filesystem::path();
+#endif
+        if (!folder.empty()) {
+          fetched = std::make_shared<std::atomic<bool>>(false);
+          until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+          std::thread([done = fetched, picture_name, to = folder / "images" / picture_name] {
+            const bool ok = host::fetch("raw.githubusercontent.com", "/N3evin/AmiiboAPI/master/images/" + picture_name, to, 8u << 20);
+            std::printf("[host] amiibo: its picture %s %s\n", picture_name.c_str(), ok ? "fetched" : "not found, or no network");
+            *done = true;
+          }).detach();
+        }
+      }
+      const bool waiting = fetched && !*fetched && picture.empty() && std::chrono::steady_clock::now() < until;
+      const int did = waiting ? 0 : services.amiibo_did.exchange(0);
+      if (did & S::kAmiiboWrong) state_ui.say(tr(L"Ce fichier n'est pas un amiibo"));
+      if (did & S::kAmiiboLifted) state_ui.amiibo(host::StateUi::LIFTED, name, card, picture);
+      if (did & S::kAmiiboPlaced) state_ui.amiibo(host::StateUi::PLACED, name, card, picture);
+      if (did & S::kAmiiboRead) state_ui.amiibo(host::StateUi::READ, name, card, picture);
+      if (did & S::kAmiiboWritten) state_ui.amiibo(host::StateUi::WRITTEN, name, card, picture);
+    }
     if (int key = window ? host::state_key() : 0) {
       if (key / 100) state_slot = key / 100; // Android's menu: the slot chosen there with what it asks
       switch (key % 100) {
