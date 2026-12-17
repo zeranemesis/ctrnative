@@ -333,6 +333,7 @@ uint32_t Kernel::work_area(uint32_t size) {
 }
 
 void Kernel::load(const Image& image) {
+  text_ = image.text_address, text_end_ = text_ + image.text_pages * 0x1000;
   // past the VRAM's 0x1F000000: a game that tells them apart by their order lost its heap (Mario Sports Superstars)
   if (image.kernel_version >= 0x22C) linear_base_ = kLinearNew;
   std::memcpy(name_, image.name, 8);
@@ -671,7 +672,7 @@ std::shared_ptr<Object> Kernel::resolve(uint32_t handle) {
   return found == handles_.end() ? nullptr : found->second;
 }
 
-void Kernel::print_threads() {
+void Kernel::print_threads(bool calls) {
   static const char* states[] = {"ready", "running", "sleeping", "waiting", "arbiter", "dead"};
   static const char* kinds[] = {"thread", "event", "mutex", "semaphore", "timer", "arbiter", "shared", "session", "port", "process", "limit"};
   const auto at = now();
@@ -687,6 +688,11 @@ void Kernel::print_threads() {
       if (o->kind == Object::Kind::Event) std::printf("(%s)", static_cast<const Event&>(*o).signaled ? "set" : "unset");
       if (o->kind == Object::Kind::Mutex) std::printf("(owner %u)", static_cast<const Mutex&>(*o).owner ? static_cast<const Mutex&>(*o).owner->id : 0);
       if (o->kind == Object::Kind::Arbiter) std::printf("(%08x)", t->arbiter_address);
+    }
+    if (calls) {
+      std::printf(" calls");
+      for (uint32_t at = t->ctx.r[13] & ~3u, found = 0, end = at + 0x800; at < end && found < 16 && memory_.to_physical(at); at += 4)
+        if (const uint32_t word = memory_.read32(at); word > text_ && word < text_end_) std::printf(" %08x", word), ++found;
     }
     std::printf("\n");
   }

@@ -1719,6 +1719,15 @@ int main(int argc, char** argv) {
         usual_gap = usual_gap > 0 ? usual_gap * 0.9 + std::min(gap, 2 * usual_gap) * 0.1 : gap;
         picture_at = at;
       }
+      // no new picture for 10 s, the window alive: what each game thread does, three times a second apart (a loop shows
+      // by its changing pc), for a bug report. A long loading says so too: five times a run at most
+      static uint32_t still = 0, reports = 0;
+      still = screens[0].address != last_top ? 0 : still + 1;
+      if (shown && still >= 600 && still <= 720 && still % 60 == 0 && reports < 15) {
+        ++reports;
+        std::printf("[host] no new picture for %u refreshes (frame %llu)\n", still, static_cast<unsigned long long>(frames));
+        kernel.print_threads(true);
+      }
       last_top = screens[0].address;
       // a plugin's writes into the game's .text (its hooks, CTRPF's: a branch to it, written before the game runs):
       // the translation is of the code before them. Once a second, the words that differ from the code loaded; some

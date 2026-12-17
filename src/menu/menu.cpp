@@ -73,10 +73,11 @@ static fs::path cache_dir() {
   const wchar_t* base = _wgetenv(L"LOCALAPPDATA");
   return (base ? fs::path(base) : fs::temp_directory_path()) / "ctrnative";
 }
-// a game's last launch or preparation, its whole output: what a bug report attaches
-static std::wstring run_log_name(uint64_t title_id) {
-  wchar_t name[40];
-  swprintf(name, 40, L"logs\\%016llX.log", static_cast<unsigned long long>(title_id));
+// a game's last launch, its whole output: what a bug report attaches. The launch before is kept beside it
+// (.previous.log), and a preparation in the background writes its own, over neither
+static std::wstring run_log_name(uint64_t title_id, bool preparation = false) {
+  wchar_t name[60];
+  swprintf(name, 60, L"logs\\%016llX%ls.log", static_cast<unsigned long long>(title_id), preparation ? L".preparation" : L"");
   return name;
 }
 #else
@@ -825,6 +826,7 @@ struct Run {
     if (!log_path.empty()) {
       std::error_code e;
       fs::create_directories(log_path.parent_path(), e);
+      fs::rename(log_path, fs::path(log_path).replace_extension(L".previous.log"), e); // none yet: nothing to keep
       log.open(log_path, std::ios::binary | std::ios::trunc);
     }
     SECURITY_ATTRIBUTES inherit{sizeof inherit, nullptr, TRUE};
@@ -1999,7 +2001,7 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
         if (!g.encrypted && !g.tried && (!g.ready || !g.warm)) {
           g.tried = true, prep_tid = g.title_id;
           prep = std::make_unique<Run>();
-          if (!prep->begin(ctrn_command(g) + L" --build-only", root, true, cache_dir() / run_log_name(g.title_id))) prep.reset();
+          if (!prep->begin(ctrn_command(g) + L" --build-only", root, true, cache_dir() / run_log_name(g.title_id, true))) prep.reset();
           break;
         }
     // tools/mods.py done: GameBanana's list (« mod<tab>id<tab>name<tab>category<tab>likes<tab>author » lines) or an

@@ -204,7 +204,8 @@ public:
   // the lock if it is free now (Gsp's worker: the thread it would wait for may be waiting for the worker)
   std::unique_lock<std::mutex> try_lock() { return std::unique_lock<std::mutex>(mutex_, std::try_to_lock); }
   void stop(const std::string& why);   // ends the run with this reason
-  void print_threads();                 // each thread's state and what it waits for (the lock held)
+  void print_threads(bool calls = false); // each thread's state and what it waits for (the lock held); calls: what
+                                          // its stack holds that points into the game's code, its callers among them
   void sample_waits(double period);     // CTRN_WAIT_STATS: where the game's threads spend their time
   Memory& memory() { return memory_; }
   uint64_t ticks() const;
@@ -346,6 +347,7 @@ private:
   bool holding_ = false; // fixed step: the running thread spent its slice up to the host's target and waits for it
   bool host_turn_ = false; // fixed step: the host's target reached, the host at its turn; no game thread gets the core
   const Thread* time_still_ = nullptr; // set_time_still
+  uint32_t text_ = 0, text_end_ = 0; // the game's code (print_threads)
   uint32_t still_sleeps_ = 0; // the sleeps not slept in this image added between two steps (SleepThread)
   std::condition_variable reached_;
   Clock::time_point idle_since_{};
