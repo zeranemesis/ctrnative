@@ -284,6 +284,18 @@ bool Services::handle(Kernel& kernel, Thread& thread, const std::string& service
   // ps:ps EncryptDecryptAes(size, size, IV, algorithm, key type, input, output): the console's AES engine, with the
   // keys of the player's own console (aes_keys.txt); CTGP-7's plugin unpacks its code so
   if (service == "ps:ps" && c[0] == header(4, 8, 4)) return ps_aes(kernel, c);
+  // the Wi-Fi of a console out of reach of any: ConnectAsync and CloseAsync end at once (their event, which Miitopia waited
+  // for for ever), and the connection's result is that there is none
+  if (service == "ac:u" || service == "ac:i") {
+    if (command == 0x0005) {
+      c[0] = header(command, 1, 0), c[1] = 0xE0A09D2E; // not connected
+      return true;
+    }
+    if (command != 0x0004 && command != 0x0008) return false;
+    if (auto o = kernel.resolve(c[4]); o && o->kind == Object::Kind::Event) kernel.signal(static_cast<Event&>(*o));
+    reply(c, command);
+    return true;
+  }
   if (service == "Loader" && c[0] == header(0x100, 0, 0)) { // Luma3DS's loader: DisableNextGamePatch
     next_game_unpatched_ = true;
     c[0] = header(0x100, 1, 0), c[1] = kOk;

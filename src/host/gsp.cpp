@@ -463,8 +463,13 @@ void Gsp::execute(const Job& job) {
     // the top screen's: 400 lines (240 wide, or 480 with both eyes as Mario Golf makes it)
     // not a light's blur, as high but 256 wide and never shown (Metroid Prime: Federation Force)
     if (!job.skip && (d[3] >> 16) == 0x0190u &&
-        ((d[3] & 0xFFFFu) != 0x0100u || job.right || std::find(top_left_.begin(), top_left_.end(), physical(d[1])) != top_left_.end()))
-      (job.right ? made_top_right_ : made_top_any_).store(physical(d[1]), std::memory_order_relaxed);
+        ((d[3] & 0xFFFFu) != 0x0100u || job.right || std::find(top_left_.begin(), top_left_.end(), physical(d[1])) != top_left_.end())) {
+      // nor the right eye's that a game goes on making with the 3D off and never names (Miitopia): after the left's, unknown
+      const bool left = std::find(top_left_.begin(), top_left_.end(), physical(d[1])) != top_left_.end();
+      if (job.right) made_top_right_.store(physical(d[1]), std::memory_order_relaxed);
+      else if (left || !left_made_) made_top_any_.store(physical(d[1]), std::memory_order_relaxed);
+      left_made_ = left_made_ || left;
+    }
     if (!job.skip && show_pictures.load(std::memory_order_relaxed) && on_picture) {
       if (d[3] == 0x019000F0u || d[3] == 0x032000F0u) made_top_ = physical(d[1]);
       if (d[3] == 0x014000F0u && made_top_) { // the bottom screen's: the image is whole

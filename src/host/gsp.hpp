@@ -68,7 +68,7 @@ public:
   void apply_framebuffer_updates();
   // an image is shown: the worker sleeps at once instead of looking for the next request (the next image's is
   // milliseconds away: 2.5 ms of a core looked away 120 times a second on the AYN Thor, the battery's)
-  void image_over() { image_over_.store(true, std::memory_order_relaxed); }
+  void image_over() { image_over_.store(true, std::memory_order_relaxed), left_made_.store(false, std::memory_order_relaxed); }
   void drain(); // with the kernel's lock: every request waiting is done and its interrupts are out
   // with the kernel's lock: a request of the queue (id, its 7 words) run now, none of its interrupts given to the game: an
   // image added between two steps, which the console never drew (native 80). id 0x100: the memory at d[0] (d[1] bytes)
@@ -116,6 +116,7 @@ private:
   bool working_ = false;
   std::atomic<bool> leaving_{false}, has_ended_{false};
   std::atomic<int> pending_{0}; // jobs_'s size, read without its lock
+  std::atomic<bool> left_made_{false}; // this image's top picture went to a framebuffer the game named
   std::atomic<bool> image_over_{false}; // an image was just shown: no request follows for milliseconds (image_over)
 
   Kernel& kernel_;
