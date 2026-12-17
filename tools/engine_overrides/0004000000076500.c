@@ -320,7 +320,7 @@ RECOMP_OVERRIDE(0x002C9FF4) {
 
 /* a packet's name: its mesh, the how-manieth of the image with it */
 static struct { uint32_t mesh, n; } g_seen[4096];
-static uint32_t g_packets;
+static uint32_t g_packets, g_shot, g_shot_step; /* the step begins a new shot; the last one looked at */
 static void lm2_image_begins(void) { memset(g_seen, 0, sizeof g_seen), g_packets = 0u; }
 RECOMP_OVERRIDE(0x003A1054) {
     if (g_in) {
@@ -354,7 +354,7 @@ RECOMP_OVERRIDE(0x002D103C) {
     if (g_projections[i].step != g_step) {
         memcpy(g_projections[i].before, g_projections[i].now, sizeof now);
         memcpy(g_projections[i].now, now, sizeof now);
-        g_projections[i].moves = g_projections[i].at && g_projections[i].step == g_step - 1u;
+        g_projections[i].moves = !g_shot && g_projections[i].at && g_projections[i].step == g_step - 1u;
         g_projections[i].at = from, g_projections[i].step = g_step;
         for (uint32_t w = 0; w < 16u; ++w)
             if (!(fabsf(now[w] - g_projections[i].before[w]) <= 0.1f * fabsf(now[w]) + 1e-3f)) g_projections[i].moves = 0;
@@ -374,20 +374,42 @@ RECOMP_OVERRIDE(0x002D103C) {
     ctx->r[1] = from + 64u;
     RETURN_TO(ctx->r[14]);
 }
+/* A new shot: the step's first view (0x0097A71C, 4x4, put before everything else) looks from elsewhere at once, or turns
+ * away at once, not gone on as it moved the step before. The step's images are then all its own. */
+static int lm2_new_shot(Context *ctx) {
+    static float view[16], moved, turned;
+    float now[16], eye = 0.0f, turn = 1.0f;
+    for (uint32_t w = 0; w < 16u; ++w) {
+        const uint32_t bits = mem_read32(ctx, 0x0097A71Cu + w * 4u);
+        memcpy(&now[w], &bits, 4);
+    }
+    for (uint32_t i = 0; i < 3u; ++i) {
+        float a = 0.0f, b = 0.0f, c = 0.0f;
+        for (uint32_t k = 0; k < 3u; ++k) a += view[i * 4u + k] * view[12u + k], b += now[i * 4u + k] * now[12u + k], c += view[i * 4u + k] * now[i * 4u + k];
+        eye += (b - a) * (b - a);
+        if (c < turn) turn = c;
+    }
+    eye = sqrtf(eye), turn = acosf(turn < -1.0f ? -1.0f : turn);
+    const int cut = (eye > 1.0f && eye > 3.0f * moved) || (turn > 0.3f && turn > 3.0f * turned);
+    moved = cut ? 0.0f : eye, turned = cut ? 0.0f : turn;
+    memcpy(view, now, sizeof view);
+    return cut;
+}
 /* a matrix put in the list (r0 where, r1: 4x4, the translation last, r2 its header): placed, followed by its packet */
 RECOMP_OVERRIDE(0x002D1000) {
     if (!g_in) {
         CALL(RECOMP_ORIGINAL(0x002D1000));
         return;
     }
-    const uint32_t to = ctx->r[0], from = ctx->r[1], sp = ctx->r[13], rows = sp - 0x40u;
+    const uint32_t to = ctx->r[0], from = ctx->r[1], header = ctx->r[2], sp = ctx->r[13], rows = sp - 0x40u;
+    if (g_shot_step != g_step && from == 0x0097A71Cu) g_shot = lm2_new_shot(ctx), g_shot_step = g_step;
     for (uint32_t i = 0; i < 3u; ++i)
         for (uint32_t k = 0; k < 4u; ++k) mem_write32(ctx, rows + (i * 4u + k) * 4u, mem_read32(ctx, from + (k * 4u + i) * 4u));
     ctx->r[13] = rows, ctx->r[1] = rows, ctx->r[3] = (g_packet + g_part++ * 0x27D4EB2Fu) | 1u;
     ctx->r[12] = 77u;
     ctx->host->svc(ctx, 0xF0u);
     ctx->r[13] = sp;
-    if (ctx->r[12]) RETURN_TO(ctx->r[14]);
-    ctx->r[0] = to, ctx->r[1] = from;
+    if (ctx->r[12] && !g_shot) RETURN_TO(ctx->r[14]);
+    ctx->r[0] = to, ctx->r[1] = from, ctx->r[2] = header; /* a new shot: noted by the host, the step's own written over it */
     CALL(RECOMP_ORIGINAL(0x002D1000));
 }
