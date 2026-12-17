@@ -1116,6 +1116,7 @@ ENGINE_PROFILES = {
     0x0004000000132500: ("steam_144hz.c",       30),  # Code Name S.T.E.A.M.
     0x0004000000066C00: ("rumble_blast_144hz.c",30),  # Pokemon Rumble Blast (USA)
     0x00040000001C1E00: ("Detective Pikachu_144hz.c",30),  # Détective Pikachu
+    0x00040000000FC600: ("Bravely Default_144hz.c",30),  # Bravely Default
 }
 
 
