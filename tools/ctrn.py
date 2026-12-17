@@ -1095,6 +1095,8 @@ ENGINE_PROFILES = {
     0x00040000000EE000: ("ssb_144hz.c",       60),  # Super Smash Bros. for Nintendo 3DS (EUR)
     0x0004000000164800: ("pksm_144hz.c",      30),  # Pokemon Sun (EUR)
     0x00040000001B5000: ("pkusum_144hz.c",    30),  # Pokemon Ultra Sun (EUR)
+    0x0004000000175E00: ("pksm_144hz.c",      30),  # Pokemon Moon (EUR), same code as Sun
+    0x00040000001B5100: ("pkusum_144hz.c",    30),  # Pokemon Ultra Moon (EUR)
     0x0004000000049100: ("sf64_144hz.c",      30),  # Star Fox 64 3D (EUR Rev 3)
     0x000400000014F200: ("achhd_144hz.c",       30),  # Animal Crossing: Happy Home Designer (EUR)
     0x0004000000179500: ("fire_emblem_fates_144hz.c",60),  # Fire Emblem Fates (Birthright)
