@@ -1122,6 +1122,16 @@ ENGINE_PROFILES = {
 }
 
 
+def merge_states(to, source):
+    """the states of source that to lacks, added to it (records of 84 bytes)"""
+    split = lambda p: [b[i:i + 84] for b in [p.read_bytes()] for i in range(0, len(b) - 83, 84)] if p.is_file() else []
+    have = split(to)
+    new = [r for r in dict.fromkeys(split(source)) if r not in set(have)]
+    if new:
+        to.write_bytes(b"".join(have + new))
+    return len(new)
+
+
 def warm_progress(hosts):
     """the warm-up hosts' progress summed, printed for the menu's bar: [ctrn] GPU pipelines P% (done/total)"""
     import threading
@@ -1503,6 +1513,9 @@ def main():
                                  or translated.stat().st_mtime < translator.stat().st_mtime
                                  or engine and version not in engine.read_bytes()):
         subprocess.run([str(translator), str(translated), str(shaders)], check=True)
+    # the draw states earlier runs met (tools/known_states/<id>-<code>.generic: 84 bytes each, a program's hash and its
+    # blending, depth, culling...): compiled now with the rest, not at a draw in play (add_states.py gathers them)
+    merge_states(game / "pipelines.pnpl.generic", HERE / "known_states" / f"{base_game.name}.generic")
     # the GPU pipelines of the game's programs compiled now, into the GPU's disk cache, rather than at its first
     # launch (minutes of a black screen for the games of 500 programs): again when the programs or the engine change
     warmed = game / "shaders.warmed"
