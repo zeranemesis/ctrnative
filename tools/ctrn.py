@@ -1114,6 +1114,7 @@ ENGINE_PROFILES = {
     0x000400000018F200: ("Dragon Quest VIII_144hz.c",30),  # Dragon Quest VIII
     0x000400000018A500: ("Rhythm Paradise Megamix_144hz.c",60),  # Rhythm Paradise Megamix
     0x0004000000132500: ("steam_144hz.c",       30),  # Code Name S.T.E.A.M.
+    0x0004000000066C00: ("rumble_blast_144hz.c",30),  # Pokemon Rumble Blast (USA)
 }
 
 
