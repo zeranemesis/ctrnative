@@ -1360,6 +1360,19 @@ static void write_pica_mtx44_cmd(Memory& m, uint32_t dst, uint32_t header, const
   m.write(dst, w, sizeof w);
 }
 
+// A view sent once a mesh (Dragon Quest VIII) is sent more times when more meshes are seen: those had no step before, and
+// the scene stayed at the step's end while the rest was on its way
+const EngineInterp::Mtx34* EngineInterp::before34(uint64_t at, const float cur[3][4]) const {
+  if (const auto it = prev_mtx34_.find(at); it != prev_mtx34_.end()) return &it->second;
+  for (uint64_t n = at; n >> 32;) {
+    n -= uint64_t{1} << 32;
+    const auto now = curr_mtx34_.find(n);
+    if (now == curr_mtx34_.end() || std::memcmp(now->second.m, cur, 48) != 0) return nullptr;
+    if (const auto it = prev_mtx34_.find(n); it != prev_mtx34_.end()) return &it->second;
+  }
+  return nullptr;
+}
+
 bool EngineInterp::write_mtx34_cmd(uint32_t dst, uint32_t src, uint32_t header, uint32_t sp, uint32_t lr, uint32_t key) {
   if (!active()) return false;
   if (but_matrices_) placed_at_.insert(memory_.to_physical(dst));
@@ -1389,9 +1402,9 @@ bool EngineInterp::write_mtx34_cmd(uint32_t dst, uint32_t src, uint32_t header, 
   for (auto it2 = patched_mtx34_.begin(); !already_patched && it2 != patched_mtx34_.end(); ++it2)
     already_patched = std::memcmp(cur, it2->second.data(), 48) == 0;
   if (heap && !already_patched) {
-    if (const auto it = prev_mtx34_.find(at); it != prev_mtx34_.end()) {
+    if (const Mtx34* before = before34(at, cur)) {
       float out[3][4];
-      interp_mtx34(it->second, make_mtx34(cur), alpha_, out);
+      interp_mtx34(*before, make_mtx34(cur), alpha_, out);
       write_pica_mtx34_cmd(memory_, dst, header, out);
       ++mtx34_hits_;
       return true;
@@ -1426,9 +1439,9 @@ bool EngineInterp::write_mtx34_data(uint32_t dst, uint32_t src, uint32_t sp, uin
   for (auto it2 = patched_mtx34_.begin(); !already_patched && it2 != patched_mtx34_.end(); ++it2)
     already_patched = std::memcmp(cur, it2->second.data(), 48) == 0;
   if (heap && !already_patched) {
-    if (const auto it = prev_mtx34_.find(at); it != prev_mtx34_.end()) {
+    if (const Mtx34* before = before34(at, cur)) {
       float out[3][4];
-      interp_mtx34(it->second, make_mtx34(cur), alpha_, out);
+      interp_mtx34(*before, make_mtx34(cur), alpha_, out);
       write_pica_mtx34_data(memory_, dst, out);
       ++mtx34_hits_;
       return true;
