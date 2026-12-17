@@ -1109,6 +1109,7 @@ ENGINE_PROFILES = {
     0x00040000001D1C00: ("WarioWareGold_144hz.c",60),  # WarioWare Gold
     0x00040000001CF400: ("Dillon_144hz.c",      30),  # Dillon's Dead-Heat Breakers
     0x00040000001A4900: ("Ever Oasis_144hz.c",  30),  # Ever Oasis
+    0x000400000018F200: ("Dragon Quest VIII_144hz.c",30),  # Dragon Quest VIII
 }
 
 
