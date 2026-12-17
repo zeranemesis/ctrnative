@@ -1118,6 +1118,7 @@ ENGINE_PROFILES = {
     0x00040000001C1E00: ("Detective Pikachu_144hz.c",30),  # Détective Pikachu
     0x00040000000FC600: ("Bravely Default_144hz.c",30),  # Bravely Default
     0x000400000017BB00: ("Bravely Second_144hz.c",30),  # Bravely Second: End Layer
+    0x000400000018F000: ("Dragon Quest VII_144hz.c",30),  # Dragon Quest VII: Fragments of the Forgotten Past
 }
 
 
