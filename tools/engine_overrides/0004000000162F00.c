@@ -64,6 +64,7 @@ static uint32_t g_gen = 0u;   /* its number: the ranks below start again at each
 static uint32_t g_again = 0u; /* it is one of those before the step's last */
 static uint32_t g_step = 1u, g_engine = 0u;
 static float g_alpha = 1.0f;  /* how far in the step it is */
+static uint32_t g_name = 0u;  /* the thing being drawn, when the game's file says it: its copies on the stack are named by it too */
 static uint32_t g_mesh = 0u, g_pane = 0u, g_effect = 0u, g_material = 0u; /* a mesh, a pane, an effect, a material being drawn, placed */
 
 /* A matrix sent from a copy on the stack has no address of its own: named by the call that sends it and its rank among
@@ -71,7 +72,7 @@ static uint32_t g_mesh = 0u, g_pane = 0u, g_effect = 0u, g_material = 0u; /* a m
 static uint32_t stack_name(Context *ctx, uint32_t from) {
     static uint32_t at[CALLS], gen[CALLS], n[CALLS];
     if (from - (ctx->r[13] - 0x20000u) >= 0x40000u) return 0u;
-    uint32_t lr = ctx->r[14];
+    uint32_t lr = ctx->r[14] ^ g_name;
 
     uint32_t h = lr * 2654435761u >> 20;
     for (uint32_t probe = 0; probe < 64u; ++probe, h = (h + 1u) & (CALLS - 1u)) {
@@ -243,6 +244,7 @@ static int pane(Context *ctx, uint32_t entry, uint32_t colours, uint32_t words, 
     if (pane(ctx, entry, colours, words, kind)) RETURN_TO(lr); \
 } while (0)
 RECOMP_OVERRIDE(0x00416AE4) { PANE(0x00416AE4, 0xA8u, 4u, 0u); }
+RECOMP_OVERRIDE(0x00416CB0) { PANE(0x00416CB0, 0xACu, 2u, 1u); }
 RECOMP_OVERRIDE(0x00416778) { PANE(0x00416778, 0xB4u, 4u, 2u); }
 /* An emitter's particles drawn (nw::eft: r1 = the list's cursor, the new one given back, r2 = the emitter): put on their
  * way in what was just written there. Native 83 knows a list by its vertices and its rank, and an effect over would give its
@@ -327,6 +329,7 @@ static int step_images(Context *ctx) {
     const uint32_t count = ctx->r[0] ? ctx->r[0] : 1u;
     uint32_t header[HEADER / 4u];
     for (uint32_t w = 0; w < HEADER / 4u; ++w) header[w] = mem_read32(ctx, list + w * 4u);
+    const uint32_t written = mem_read32(ctx, 0x005B8E60u); /* where nngx writes next: its own, not the list's */
     const uint8_t was_18 = mem_read8(ctx, G_NNGX + 0x18u);
     ++g_step;
     for (uint32_t sub = 0; sub + 1u < count; ++sub) {
@@ -341,6 +344,7 @@ static int step_images(Context *ctx) {
         if (!ok) return 0;
         host(ctx, 54u, 7u, 0u);
         for (uint32_t w = 0; w < HEADER / 4u; ++w) mem_write32(ctx, list + w * 4u, header[w]); /* the list as it was */
+        mem_write32(ctx, 0x005B8E60u, written);
         mem_write8(ctx, G_NNGX + 0x18u, was_18);
         mem_write8(ctx, G_NNGX + 0x11u, 0u), mem_write8(ctx, G_NNGX + 0x12u, 0u);
         host(ctx, 63u, 0u, 0u); /* straight to the last image when late */
@@ -351,7 +355,7 @@ static int step_images(Context *ctx) {
     return last_begins(ctx);
 }
 RECOMP_OVERRIDE(0x001092DC) {
-    if (ctx->r[14] == 0x00105F5Cu) {
+    if (!g_again && ctx->r[14] == 0x00105F5Cu) {
         uint32_t r[16], f[32];
         const uint8_t n = ctx->n, z = ctx->z, c = ctx->c, v = ctx->v;
         for (uint32_t i = 0; i < 16u; ++i) r[i] = ctx->r[i];
@@ -367,6 +371,7 @@ RECOMP_OVERRIDE(0x001092DC) {
 /* nngxRunCmdlist() of the step's list: run, waited for, its picture given to the host's queue */
 RECOMP_OVERRIDE(0x0012DF14) {
     const uint32_t lr = ctx->r[14];
+    if (g_again) RETURN_TO(lr); /* an added image's end: run by step_images() */
     g_draw = lr == SENTINEL ? g_draw : 0u;
     if (lr != 0x0010CD0Cu || g_shown || !g_engine) {
         CALL(RECOMP_ORIGINAL(0x0012DF14));
@@ -374,13 +379,14 @@ RECOMP_OVERRIDE(0x0012DF14) {
     }
     g_shown = 1u;
     const uint32_t r0 = ctx->r[0], r1 = ctx->r[1];
-    if (!call2(ctx, F_RUN, r0, r1) || !call_arm(ctx, F_WAIT)) return;
+    if (!call2(ctx, 0x0012DF14u, r0, r1) || !call_arm(ctx, F_WAIT)) return;
     host(ctx, 53u, 0u, 0u);
     host(ctx, 54u, 7u, 0u);
     RETURN_TO(lr);
 }
 /* the game waits for the refresh that ends its step: the host told first */
 RECOMP_OVERRIDE(0x0012E1F8) {
+    if (g_again) RETURN_TO(ctx->r[14]);
     if (g_engine && ctx->r[14] == 0x00117368u) {
         const uint32_t r[4] = {ctx->r[0], ctx->r[1], ctx->r[2], ctx->r[3]};
         host(ctx, 74u, 0u, 1u);

@@ -231,6 +231,7 @@ static int pane(Context *ctx, uint32_t entry, uint32_t colours, uint32_t words, 
     if (pane(ctx, entry, colours, words, kind)) RETURN_TO(lr); \
 } while (0)
 RECOMP_OVERRIDE(0x003A6C1C) { PANE(0x003A6C1C, 0xA8u, 4u, 0u); }
+RECOMP_OVERRIDE(0x003A6DE8) { PANE(0x003A6DE8, 0xACu, 2u, 1u); }
 RECOMP_OVERRIDE(0x003A6900) { PANE(0x003A6900, 0xB4u, 4u, 2u); }
 /* An emitter's particles drawn (nw::eft: r1 = the list's cursor, the new one given back, r2 = the emitter): put on their
  * way in what was just written there. Native 83 knows a list by its vertices and its rank, and an effect over would give its
