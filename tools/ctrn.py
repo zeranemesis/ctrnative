@@ -1107,6 +1107,7 @@ ENGINE_PROFILES = {
     0x00040000001AD400: ("HakoBoy_144hz.c",     30),  # Hako Boy! Hakozume Box
     0x0004000000162F00: ("ChibiRobo_144hz.c",   30),  # Chibi-Robo! Zip Lash
     0x00040000001D1C00: ("WarioWareGold_144hz.c",60),  # WarioWare Gold
+    0x00040000001CF400: ("Dillon_144hz.c",      30),  # Dillon's Dead-Heat Breakers
 }
 
 
