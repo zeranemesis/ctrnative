@@ -345,6 +345,7 @@ static int step_images(Context *ctx) {
     g_engine = ctx->r[12] ? ctx->r[0] : 0u;
     const uint32_t list = mem_read32(ctx, G_NNGX + 0x9Cu);
     if (!g_engine || !list || mem_read32(ctx, list + 0x2Cu) != 0x300u || mem_read8(ctx, G_NNGX + 0x11u)) return g_engine = 0u, 1;
+    host(ctx, 75u, 0u, 0u); /* the bottom screen shown is the last one made: the game turns its pictures once a step */
     host(ctx, 51u, 12u, 0u); /* the game draws every image; only the vertices it writes are blended by the host */
     const uint32_t count = ctx->r[0] ? ctx->r[0] : 1u;
     uint32_t header[HEADER / 4u];
