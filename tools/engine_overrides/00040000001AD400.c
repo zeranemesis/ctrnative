@@ -115,7 +115,6 @@ static void on_pixels(Context *ctx) {
     g_mesh = outer;
 }
 RECOMP_OVERRIDE(0x003097A0) { /* a 3x4 matrix into the list (r0 where, r1 from, r2 its header) */
-//@si PIXELS
     if (g_draw && !g_mesh && g_alpha < 1.0f && (ctx->r[14] == 0x003391ECu || ctx->r[14] == 0x003392E8u) && ctx->r[1] - (ctx->r[13] - 0x20000u) >= 0x40000u) {
         const uint32_t lr = ctx->r[14];
         on_pixels(ctx);
@@ -135,7 +134,6 @@ RECOMP_OVERRIDE(0x003097A0) { /* a 3x4 matrix into the list (r0 where, r1 from, 
     }
     CALL(RECOMP_ORIGINAL(0x003097A0));
 }
-//@fin
 RECOMP_OVERRIDE(0x003097DC) { /* a 4x4 one */
     if (g_draw) {
         ctx->r[12] = 22u;
