@@ -42,6 +42,10 @@ struct State {
   // the samples: the game's by guest function, the rest by address (named at the report)
   std::unordered_map<uint32_t, uint64_t> guest;
   std::unordered_map<uint64_t, uint64_t> native;
+  // CTRN_PROFILE_STACKS=role: that thread's samples also by every function on its stack (callers included)
+  std::unordered_map<uint64_t, uint64_t> inclusive;
+  uint64_t inclusive_samples = 0;
+  std::unordered_map<uint64_t, uint64_t> system_from; // where the system's own code (the heap, a copy) was called from
   std::map<std::string, uint64_t> by_role;
   uint64_t samples = 0;
   // the last samples, in order, for spike(): when, which thread, where
@@ -83,6 +87,10 @@ void sampler() {
   State& s = state();
   timeBeginPeriod(1);
   std::vector<std::pair<uint64_t, size_t>> taken;
+  static const char* stacks_of = std::getenv("CTRN_PROFILE_STACKS");
+  constexpr int kDepth = 48;
+  uint64_t frames[kDepth];
+  int depth = 0;
   for (;;) {
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
     taken.clear();
@@ -91,11 +99,41 @@ void sampler() {
       // nothing allocated while a thread is stopped (it may hold the heap's lock)
       for (size_t i = 0; i < s.threads.size(); ++i) {
         CONTEXT context{};
-        context.ContextFlags = CONTEXT_CONTROL;
+        const bool stack = stacks_of && s.threads[i].role == stacks_of;
+        context.ContextFlags = stack ? CONTEXT_FULL : CONTEXT_CONTROL;
         if (SuspendThread(s.threads[i].thread) == static_cast<DWORD>(-1)) continue;
         const bool got = GetThreadContext(s.threads[i].thread, &context);
-        ResumeThread(s.threads[i].thread);
         if (got) taken.emplace_back(context.Rip, i);
+        if (got && stack) { // unwound while stopped, nothing allocated (shortcut: a function table added meanwhile can be missed)
+          depth = 0;
+          for (CONTEXT c = context; depth < kDepth && c.Rip;) {
+            frames[depth++] = c.Rip;
+            DWORD64 base = 0;
+            const PRUNTIME_FUNCTION f = RtlLookupFunctionEntry(c.Rip, &base, nullptr);
+            if (!f) { // a leaf: its return address on top of the stack
+              c.Rip = *reinterpret_cast<DWORD64*>(c.Rsp), c.Rsp += 8;
+              continue;
+            }
+            void* data = nullptr;
+            DWORD64 frame = 0;
+            RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, c.Rip, f, &c, &data, &frame, nullptr);
+          }
+        }
+        ResumeThread(s.threads[i].thread);
+      }
+      if (depth) {
+        ++s.inclusive_samples;
+        for (int k = 0; k < depth; ++k)
+          if (std::find(frames, frames + k, frames[k]) == frames + k) ++s.inclusive[frames[k]];
+        static const HMODULE ours[2] = {GetModuleHandleA("picanative_engine.dll"), GetModuleHandleA(nullptr)};
+        const HMODULE leaf = module_of(frames[0]);
+        if (leaf != ours[0] && leaf != ours[1])
+          for (int k = 1; k < depth; ++k)
+            if (const HMODULE m = module_of(frames[k]); m == ours[0] || m == ours[1]) {
+              ++s.system_from[frames[k]];
+              break;
+            }
+        depth = 0;
       }
       const double at = now_ms();
       for (const auto& [rip, i] : taken) {
@@ -221,6 +259,29 @@ void report() {
   for (size_t i = 0; i < order.size() && i < 40; ++i)
     std::printf("[profile] %5.1f %%  %-12s %s\n", 100.0 * order[i].first / samples,
                 functions[order[i].second].first.c_str(), order[i].second.c_str());
+  if (s.inclusive_samples) { // by name: each function's share of the thread's samples, with what it called
+    std::unordered_map<uint64_t, uint64_t> inclusive;
+    uint64_t n = 0;
+    {
+      std::lock_guard lock(s.mutex);
+      inclusive = s.inclusive, n = s.inclusive_samples;
+    }
+    std::unordered_map<uint64_t, uint64_t> from;
+    {
+      std::lock_guard lock(s.mutex);
+      from = s.system_from;
+    }
+    for (const auto* table : {&inclusive, &from}) {
+      std::map<std::string, uint64_t> by_name; // shortcut: a function at two places of one stack counted twice
+      for (const auto& [address, k] : *table) by_name[name_of(address - 1).name] += k;
+      std::vector<std::pair<uint64_t, std::string>> top;
+      for (const auto& [name, k] : by_name) top.emplace_back(k, name);
+      std::sort(top.rbegin(), top.rend());
+      for (size_t i = 0; i < top.size() && i < 70; ++i)
+        std::printf("[profile-%s] %5.1f %%  %s\n", table == &inclusive ? "stack" : "outside-from", 100.0 * top[i].first / n,
+                    top[i].second.c_str());
+    }
+  }
   const char* path = setting();
   if (path && std::strcmp(path, "1") != 0)
     if (std::FILE* f = std::fopen(path, "w")) {
