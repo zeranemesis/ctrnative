@@ -1191,6 +1191,9 @@ def default_recomp():
 
 
 def default_compiler():
+    own = HERE.parent / "llvm" / "bin" / "clang.exe"  # the release's zip carries its own
+    if own.is_file():
+        return str(own)
     if found := shutil.which("clang"):
         return found
     if os.name == "nt":

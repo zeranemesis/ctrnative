@@ -1,11 +1,8 @@
 ctrnative : des jeux Nintendo 3DS sur PC, nativement, sans émulateur
 =====================================================================
 
-Il faut, une seule fois :
-  - Python 3 (python.org ou Microsoft Store), dans le PATH ;
-  - LLVM (clang), dans C:\Program Files\LLVM : https://github.com/llvm/llvm-project/releases
+Rien à installer : Python, clang et le runtime Visual C++ sont dans ce dossier (python, llvm).
 
-Puis :
   1. Lancez ctrnative_menu.exe. Au premier lancement, il demande le dossier de vos ROM déchiffrées (.3ds ou .cci),
      ou garde le dossier « jeux » à côté de ce fichier. Seulement des copies de cartouches que vous possédez : rien
      d'un jeu n'est fourni ici. Le dossier se change ensuite dans les réglages (bouton « ROM », L / F3).

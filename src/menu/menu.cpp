@@ -1391,10 +1391,14 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
     top_row = std::clamp(top_row, std::max(0, row - kRows + 1), row);
   };
 #if defined(_WIN32)
+  // the release's own Python and clang (python\, llvm\ beside the menu): nothing to install on a new PC
+  const fs::path own_python = here / "python" / "python.exe", own_llvm = here / "llvm" / "bin";
+  const std::wstring python = fs::is_regular_file(own_python) ? L"\"" + own_python.wstring() + L"\"" : L"python";
+  if (fs::is_regular_file(own_python)) SetEnvironmentVariableW(L"PYTHONHOME", nullptr), SetEnvironmentVariableW(L"PYTHONPATH", nullptr);
   // ctrn.py's command for a game, and what it needs from the environment
   auto ctrn_command = [&](const Game& g) {
     fs::path host = here / "ctrnative.exe";
-    std::wstring command = L"python -u \"" + (root / "tools" / "ctrn.py").wstring() + L"\" \"" + g.rom.wstring() + L"\"";
+    std::wstring command = python + L" -u \"" + (root / "tools" / "ctrn.py").wstring() + L"\" \"" + g.rom.wstring() + L"\"";
     if (fs::is_regular_file(host)) command += L" --host \"" + host.wstring() + L"\"";
     // 3dsrecomp for a first launch: CTRN_3DSRECOMP, else the setting, else a build beside the repository
     if (!_wgetenv(L"CTRN_3DSRECOMP")) {
@@ -1405,10 +1409,11 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
       if (!recomp.empty()) command += L" --3dsrecomp \"" + recomp.wstring() + L"\"";
     }
     SetEnvironmentVariableW(L"PYTHONIOENCODING", L"utf-8");
-    if (fs::is_directory(L"C:\\Program Files\\LLVM\\bin")) { // clang, for the module's compilation
+    const fs::path llvm = fs::is_directory(own_llvm) ? own_llvm : fs::path(L"C:\\Program Files\\LLVM\\bin");
+    if (fs::is_directory(llvm)) { // clang, for the module's compilation: the release's own first
       std::wstring path(32767, L'\0');
       path.resize(GetEnvironmentVariableW(L"PATH", path.data(), DWORD(path.size())));
-      if (path.find(L"LLVM\\bin") == std::wstring::npos) SetEnvironmentVariableW(L"PATH", (L"C:\\Program Files\\LLVM\\bin;" + path).c_str());
+      if (path.find(llvm.wstring()) == std::wstring::npos) SetEnvironmentVariableW(L"PATH", (llvm.wstring() + L";" + path).c_str());
     }
     return command;
   };
@@ -1422,7 +1427,7 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
     std::error_code e;
     fs::create_directories(mods_dir(games[selected].title_id), e);
     mods_run = std::make_unique<Run>();
-    if (!mods_run->begin(L"python -u \"" + (root / "tools" / "mods.py").wstring() + L"\" " + args, root))
+    if (!mods_run->begin(python + L" -u \"" + (root / "tools" / "mods.py").wstring() + L"\" " + args, root))
       mods_run.reset(), mods_installing = false, mods_failed = true, mods_note = tr(L"échec : python introuvable (Python 3 est nécessaire)");
   };
   auto merge_mods = [&] {
@@ -2060,7 +2065,7 @@ static int menu(int argc, char** argv, std::string* chosen, std::vector<std::pai
       if (!id.empty() && id.find_first_not_of(L"0123456789") == std::wstring::npos && !previews.count(id)) {
         preview_id = id;
         preview_run = std::make_unique<Run>();
-        if (!preview_run->begin(L"python -u \"" + (root / "tools" / "mods.py").wstring() + L"\" apercu " + id, root))
+        if (!preview_run->begin(python + L" -u \"" + (root / "tools" / "mods.py").wstring() + L"\" apercu " + id, root))
           preview_run.reset(), previews[id] = {};
       }
     }
