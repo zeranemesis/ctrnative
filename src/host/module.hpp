@@ -39,6 +39,13 @@ public:
   // what the module wants done before the process ends (a coverage build
   // writes its counts), as the host leaves with _Exit and no atexit runs
   void finish() const { if (finish_) finish_(); }
+  // save states: the CRO modules placed and where; the range of its hand-written code (section ovtext), 0 0 without
+  void save(class Writer& w) const;
+  bool load(class Reader& r);
+  std::pair<uintptr_t, uintptr_t> hand_code() const;
+  uint64_t run_token() const;                                // this run's, for what only it may put back
+  std::vector<std::pair<uintptr_t, size_t>> writable() const; // the overrides' variables (ovdata, ovbss)
+  std::vector<std::vector<uint8_t>> fresh_;                   // them as the module starts
 
 private:
   void* library_ = nullptr;

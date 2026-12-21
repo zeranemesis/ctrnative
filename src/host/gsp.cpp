@@ -1,4 +1,5 @@
 #include "gsp.hpp"
+#include "savestate.hpp"
 #include "profiler.hpp"
 #include "trace.hpp"
 
@@ -48,7 +49,7 @@ Gsp::Gsp(Kernel& kernel, pn_engine* engine)
 // a virtual address a title hands GSP (VRAM, the linear heap) to the physical one the GPU takes
 uint32_t Gsp::physical(uint32_t address) const {
   if (address >= 0x1F000000 && address < 0x1F600000) return Memory::kVram + (address - 0x1F000000);
-  if (address >= 0x14000000 && address < 0x1C000000) return Memory::kFcram + (address - 0x14000000);
+  if (const uint32_t linear = kernel_.linear_base(); address - linear < Memory::fcram_size) return Memory::kFcram + (address - linear);
   // any other page of the process, through its page table (a plugin's own pictures in its heap at 0x06000000,
   // CTGP-7's)
   if (const uint32_t mapped = kernel_.memory().to_physical(address)) return mapped;
@@ -119,6 +120,15 @@ void Gsp::note_top(uint32_t left, uint32_t right) {
 bool Gsp::right_eye(uint32_t output) const {
   return std::find(top_right_.begin(), top_right_.end(), output) != top_right_.end() &&
          std::find(top_left_.begin(), top_left_.end(), output) == top_left_.end();
+}
+
+// the top screen's picture may be copied to it, no transfer, from some lines before what the screen shows (Luigi's Mansion 2)
+void Gsp::note_copy(Job& job) const {
+  const uint32_t output = physical(job.d[1]), width = job.d[4] & 0xFFFF, gap = job.d[4] >> 16;
+  const uint64_t end = output + (width ? uint64_t(job.d[2]) * (width + gap) / width : job.d[2]);
+  const auto in = [&](uint32_t picture) { return picture >= output && picture < end; };
+  for (const uint32_t picture : top_right_) if (in(picture)) job.top = picture, job.right = true;
+  for (const uint32_t picture : top_left_) if (in(picture)) job.top = picture, job.right = false;
 }
 
 bool Gsp::right_only(uint32_t output) const {
@@ -264,6 +274,7 @@ void Gsp::work() {
   }
   int64_t hint_ns = 0;
   int hint_lists = 0;
+  const bool per_image = std::getenv("CTRN_MPIT_DIRECT") != nullptr;
 #endif
   for (;;) {
     Job job;
@@ -281,7 +292,8 @@ void Gsp::work() {
 #endif
       static const int look_us = std::getenv("CTRN_GPU_WORKER_LOOK_US") ? std::atoi(std::getenv("CTRN_GPU_WORKER_LOOK_US")) : usual_look_us;
       for (const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(look_us);
-           pending_.load(std::memory_order_relaxed) == 0 && std::chrono::steady_clock::now() < until;)
+           pending_.load(std::memory_order_relaxed) == 0 && !image_over_.load(std::memory_order_relaxed) &&
+           std::chrono::steady_clock::now() < until;)
         std::this_thread::yield();
       std::unique_lock<std::mutex> hold(jobs_mutex_);
       jobs_wake_.wait(hold, [&] { return !jobs_.empty() || leaving_.load(); });
@@ -311,11 +323,21 @@ void Gsp::work() {
       waited += std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
     }
     execute(job);
+    if (job.put_back) engine_interp_->cmdlist_restore(*job.put_back);
     if (log) pn_unlock(engine_);
 #if defined(__ANDROID__)
-    if (hint_session) { // every 7 lists (about an image): the time they took
-      hint_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - hint_from).count();
-      if (job.id == 0x01 && ++hint_lists == 7) hint_report(hint_session, std::max<int64_t>(hint_ns, 1)), hint_ns = 0, hint_lists = 0;
+    if (hint_session) {
+      const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - hint_from).count();
+      hint_ns += elapsed;
+      const bool top = job.id == 3 && !job.skip && !job.right && job.d[3] == 0x019000F0u;
+      if (job.id == 1) ++hint_lists;
+      // Island Tour submits dozens of short lists per image. Count the work
+      // between top transfers, with a bound for offscreen-only sequences.
+      if (per_image ? (top || hint_lists >= 96) : hint_lists == 7) {
+        hint_report(hint_session, std::max<int64_t>(hint_ns, 1));
+        hint_ns = 0;
+        hint_lists = 0;
+      }
     }
 #endif
     if (log) {
@@ -388,6 +410,7 @@ void Gsp::run_quiet(uint32_t id, const uint32_t* d) {
     job.skip = right_only(physical(d[1]));
     job.right = (d[3] >> 16) == 0x0190u && right_eye(physical(d[1]));
   }
+  if (id == 0x04) note_copy(job);
   quiet_ = true;
   execute(job);
   quiet_ = false;
@@ -417,7 +440,9 @@ void Gsp::execute(const Job& job) {
       const uint32_t p = physical(start);
       Timed t{kind_seconds[3]};
       pn_memory_fill(engine_, p, p + (end - start), value, fill_width(d[6] >> (bank * 16)));
-      post(bank ? kPsc1 : kPsc0);
+      // two buffers filled by one request (colour and depth) end with one interrupt, PSC0: nngx counts one a request, and
+      // two made it take its list for finished, the requests added last never sent (Super Smash Bros.' top screen)
+      if (bank == 0 || !(d[0] && d[2] > d[0])) post(bank ? kPsc1 : kPsc0);
     }
     break;
   case 0x03: // DisplayTransfer(input, output, input dims, output dims, flags)
@@ -436,7 +461,15 @@ void Gsp::execute(const Job& job) {
     // the bottom screen's picture: 320 lines of 240 pixels, or of 256 (Mario Kart 7)
     if (!job.skip && (d[3] == 0x014000F0u || d[3] == 0x01400100u)) made_bottom_.store(physical(d[1]), std::memory_order_relaxed);
     // the top screen's: 400 lines (240 wide, or 480 with both eyes as Mario Golf makes it)
-    if (!job.skip && (d[3] >> 16) == 0x0190u) (job.right ? made_top_right_ : made_top_any_).store(physical(d[1]), std::memory_order_relaxed);
+    // not a light's blur, as high but 256 wide and never shown (Metroid Prime: Federation Force)
+    if (!job.skip && (d[3] >> 16) == 0x0190u &&
+        ((d[3] & 0xFFFFu) != 0x0100u || job.right || std::find(top_left_.begin(), top_left_.end(), physical(d[1])) != top_left_.end())) {
+      // nor the right eye's that a game goes on making with the 3D off and never names (Miitopia): after the left's, unknown
+      const bool left = std::find(top_left_.begin(), top_left_.end(), physical(d[1])) != top_left_.end();
+      if (job.right) made_top_right_.store(physical(d[1]), std::memory_order_relaxed);
+      else if (left || !left_made_) made_top_any_.store(physical(d[1]), std::memory_order_relaxed);
+      left_made_ = left_made_ || left;
+    }
     if (!job.skip && show_pictures.load(std::memory_order_relaxed) && on_picture) {
       if (d[3] == 0x019000F0u || d[3] == 0x032000F0u) made_top_ = physical(d[1]);
       if (d[3] == 0x014000F0u && made_top_) { // the bottom screen's: the image is whole
@@ -450,6 +483,7 @@ void Gsp::execute(const Job& job) {
     break;
   case 0x04: // TextureCopy(input, output, size, input gap, output gap)
     { Timed t{kind_seconds[6]}; pn_texture_copy(engine_, physical(d[0]), physical(d[1]), d[2], d[3], d[4]); }
+    if (job.top) (job.right ? made_top_right_ : made_top_any_).store(job.top, std::memory_order_relaxed);
     post(kPpf);
     break;
   case 0x108: // FlushDataCache(address, size), from handle()
@@ -497,24 +531,26 @@ void Gsp::run_ring() {
     case 0x01: { // ProcessCommandList(address, size)
       const uint32_t cva = d[0] & ~7u, csz = d[1] & ~3u;
       if (trace::on()) trace::submitted(m, cva, csz);
-      // a list the engine mode patches in the game's memory around its run: at once, the memory put back after
-      if (engine_interp_ && engine_interp_->cmdlist_mode()) drain(), at_once = true;
+      // a list the engine mode patches in the game's memory around its run: the worker idle first (none of its lists
+      // read while this one is patched), then run by the worker, which puts the memory back after it and before the
+      // list's interrupt, as the console's GPU reads a list while the game goes on (the game's thread did all its
+      // lists itself before: half its time in Mario Party: The Top 100 on the AYN Thor, the worker idle meanwhile).
+      // CTRN_LIST_AT_ONCE=1: on the game's thread as before.
+      static const bool lists_at_once = std::getenv("CTRN_LIST_AT_ONCE") != nullptr;
+      if (engine_interp_ && engine_interp_->cmdlist_mode()) drain(), at_once = at_once || lists_at_once;
       patched = engine_interp_ && engine_interp_->cmdlist_begin(physical(cva), csz);
-      if (patched || !engine_interp_ || !engine_interp_->in_intermediate()) dirty_since_transfer_ = true;
+      if (patched && !at_once) job.put_back = engine_interp_->cmdlist_take();
       break;
     }
     case 0x03: { // DisplayTransfer(input, output, input dims, output dims, flags)
       const bool is_bottom_fb = (d[3] == 0x014000F0u);
       const bool is_top_fb = (d[3] == 0x019000F0u || d[3] == 0x032000F0u);
-      job.skip = is_bottom_fb && engine_interp_ && engine_interp_->pure_replay() &&
-                 engine_interp_->in_intermediate() && engine_interp_->cur_sub_idx() > 0u && !dirty_since_transfer_;
-      job.skip = job.skip || (is_top_fb && right_only(physical(d[1])));
+      job.skip = is_top_fb && right_only(physical(d[1]));
       job.right = (d[3] >> 16) == 0x0190u && right_eye(physical(d[1]));
-      if ((is_top_fb || is_bottom_fb) && engine_interp_ && engine_interp_->in_intermediate())
-        dirty_since_transfer_ = false;
       break;
     }
-    case 0x02: case 0x04: break;
+    case 0x04: note_copy(job); break;
+    case 0x02: break;
     default: continue; // 0x05 CacheFlush: memory is coherent
     }
     if (at_once) {
@@ -532,12 +568,25 @@ void Gsp::run_ring() {
     } else {
       {
         std::lock_guard<std::mutex> hold(jobs_mutex_);
-        jobs_.push_back(job), ++pending_;
+        jobs_.push_back(job), ++pending_, image_over_.store(false, std::memory_order_relaxed);
       }
       if (!trip_asked_.load()) trip_asked_ = trip_now();
       if (const int64_t given = trip_given_.exchange(0)) trip_[2] += trip_now() - given;
       jobs_wake_.notify_one();
     }
+  }
+}
+
+
+void Gsp::cpu_flushed(uint32_t address, uint32_t size) {
+  if (threaded_ || deferring(engine_interp_)) {
+    Job job{};
+    job.id = 0x108, job.d[0] = physical(address), job.d[1] = size;
+    { std::lock_guard<std::mutex> hold(jobs_mutex_); jobs_.push_back(job), ++pending_, image_over_.store(false, std::memory_order_relaxed); }
+    jobs_wake_.notify_one();
+  } else {
+    Timed t{kind_seconds[1]};
+    pn_cpu_flushed(engine_, physical(address), size);
   }
 }
 
@@ -618,7 +667,7 @@ bool Gsp::handle(Thread& thread, uint32_t* c) {
     if (threaded_ || deferring(engine_interp_)) { // in its place among the lists: asked for here, it waited for the list the worker was running
       Job job{};
       job.id = 0x108, job.d[0] = physical(c[1]), job.d[1] = c[2];
-      { std::lock_guard<std::mutex> hold(jobs_mutex_); jobs_.push_back(job), ++pending_; }
+      { std::lock_guard<std::mutex> hold(jobs_mutex_); jobs_.push_back(job), ++pending_, image_over_.store(false, std::memory_order_relaxed); }
       jobs_wake_.notify_one();
     } else {
       Timed t{kind_seconds[1]};
@@ -668,10 +717,10 @@ bool Gsp::handle(Thread& thread, uint32_t* c) {
   case 0x0017: reply(); return true;                   // ReleaseRight
   case 0x0018: { // ImportDisplayCaptureInfo -> per screen: left and right framebuffers, format, stride
     // the screens' registers hold physical addresses; the game wants its own: VRAM at 0x1F000000,
-    // FCRAM at the linear heap's 0x14000000
-    auto virtual_of = [](uint32_t p) {
+    // FCRAM at the linear heap's
+    auto virtual_of = [linear = kernel_.linear_base()](uint32_t p) {
       if (p >= 0x18000000 && p < 0x18600000) return p - 0x18000000 + 0x1F000000;
-      if (p >= 0x20000000 && p < 0x28000000) return p - 0x20000000 + 0x14000000;
+      if (p >= 0x20000000 && p < 0x28000000) return p - 0x20000000 + linear;
       return p;
     };
     const auto s = screens();
@@ -685,6 +734,31 @@ bool Gsp::handle(Thread& thread, uint32_t* c) {
   }
   default: return false;
   }
+}
+
+// ---- save states ----
+// with the kernel's lock and the worker drained (drain): its queue empty, every interrupt out
+
+void Gsp::collect(Writer& w) { w.id(block_), w.id(event_); }
+
+void Gsp::save(Writer& w) {
+  const auto at = w.begin("GSP ");
+  w.put(w.id_of(block_.get())), w.put(w.id_of(event_.get())), w.put(block_handle_);
+  w.put(uint8_t(held_)), w.put(uint8_t(force_black_)), w.put(uint8_t(1)) /* a flag gone, its byte kept for the saves made before */, w.put(made_top_);
+  w.put(made_bottom_.load()), w.put(made_top_any_.load()), w.put(made_top_right_.load());
+  w.vec(top_left_), w.vec(top_right_), w.raw(&waiting_, sizeof waiting_), w.put(has_waiting_);
+  w.end(at);
+}
+
+bool Gsp::load(Reader& r) {
+  if (!r.section("GSP ")) return false;
+  block_ = r.object_as<SharedMemory>(r.get<uint32_t>()), event_ = r.object(r.get<uint32_t>());
+  r.get(block_handle_);
+  held_ = r.get<uint8_t>(), force_black_ = r.get<uint8_t>(), r.get<uint8_t>();
+  r.get(made_top_);
+  made_bottom_ = r.get<uint32_t>(), made_top_any_ = r.get<uint32_t>(), made_top_right_ = r.get<uint32_t>();
+  r.vec(top_left_), r.vec(top_right_), r.raw(&waiting_, sizeof waiting_), r.get(has_waiting_);
+  return r.section_done("GSP ");
 }
 
 } // namespace host

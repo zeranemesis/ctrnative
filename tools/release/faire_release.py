@@ -85,6 +85,29 @@ fichiers.update({"maj.ps1": ICI / "maj.ps1", "LICENSE": C / "LICENSE", "README.m
                  "licences/SDL3-LICENSE.txt": Path(SDL3_PC).parent / "LICENSE.txt"})
 fichiers.update({"sysdata/" + f.name: f for f in (C / "sysdata").iterdir()})
 fichiers.update({"nouveautes/%s.txt" % l: OUT / "nouveautes" / (l + ".txt") for l in LANGUES})
+# a new PC has nothing installed: the Visual C++ runtime beside the programs (app-local, as Microsoft allows),
+# Python in python\ and clang in llvm\ (the menu and ctrn.py take these first)
+VC = sorted(Path(r"C:\Program Files\Microsoft Visual Studio").glob("*/*/VC/Redist/MSVC/*/x64/Microsoft.VC*.CRT"))[-1]
+fichiers.update({f.name: f for f in VC.glob("*.dll")})
+PY = Path(os.environ.get("CTRN_PYTHON_DIST", Path(os.environ["LOCALAPPDATA"]) / "Programs" / "Python" / "Python313"))
+# all of it but its tests, IDLE and what builds extensions; tkinter and Tcl/Tk stay (mii_setup.py's window)
+SANS = {"test", "idlelib", "turtledemo", "ensurepip", "site-packages", "__pycache__", "Scripts", "Doc", "include", "libs"}
+for f in PY.rglob("*"):
+    r = f.relative_to(PY)
+    if f.is_file() and not SANS & set(r.parts) and not f.name.startswith(("_test", "pythonw")) \
+            and f.suffix.lower() not in (".ico", ".cat", ".lib", ".chm") and f.name != "NEWS.txt":
+        fichiers["python/" + r.as_posix()] = f
+import PIL  # Pillow, for tools/shared_font.py (the stand-in font, drawn from Windows' own)
+PIL_DIR = Path(PIL.__file__).parent
+assert any(PIL_DIR.glob("*.cp%s-win_amd64.pyd" % PY.name[6:])), "Pillow built for another Python than " + PY.name
+fichiers.update({"python/Lib/site-packages/PIL/" + f.relative_to(PIL_DIR).as_posix(): f for f in PIL_DIR.rglob("*")
+                 if f.is_file() and "__pycache__" not in f.parts})
+fichiers["licences/Pillow-LICENSE"] = next(PIL_DIR.parent.glob("pillow-*.dist-info/licenses/LICENSE"))
+LLVM = Path(r"C:\Program Files\LLVM")
+fichiers.update({"llvm/bin/" + n: LLVM / "bin" / n for n in ["clang.exe", "lld-link.exe", "llvm-dlltool.exe"]})
+fichiers.update({"llvm/" + f.relative_to(LLVM).as_posix(): f for f in (LLVM / "lib" / "clang").glob("*/include/**/*") if f.is_file()})
+fichiers["licences/LLVM-LICENSE.txt"] = NDK / "toolchains" / "llvm" / "prebuilt" / "windows-x86_64" / "NOTICE"  # the installer has none: the same Apache 2.0 with LLVM exceptions
+fichiers["licences/Python-LICENSE.txt"] = PY / "LICENSE.txt"
 with zipfile.ZipFile(pc, "w", zipfile.ZIP_DEFLATED) as z:
     for nom, chemin in fichiers.items():
         z.write(chemin, "ctrnative/" + nom)

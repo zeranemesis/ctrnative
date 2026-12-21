@@ -19,10 +19,14 @@
 #include "overlay.hpp"
 #include "services.hpp"
 #include "trace.hpp"
+#include "savestate.hpp"
+#include "state_ui.hpp"
+#include "fetch.hpp"
 #include "y2r.hpp"
 
 #include <chrono>
 #include <filesystem>
+#include <future>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -31,6 +35,8 @@
 #include <thread>
 #include <array>
 #include <atomic>
+#include <set>
+#include <memory>
 #include <condition_variable>
 #include <mutex>
 #include <optional>
@@ -198,17 +204,17 @@ LONG WINAPI report_crash(EXCEPTION_POINTERS* e) {
 // pages with a drawing pending are read-only in the game's view; its first write there has the drawing written
 // first (pn_cpu_wrote), as on the console, then goes on. CTRN_NO_GUARD=1 turns it off.
 struct Guard {
-  static constexpr uint32_t kLinear = 0x14000000, kPages = host::Memory::kFcramSize >> 12;
   host::Kernel* kernel = nullptr;
   host::Memory* memory = nullptr;
   pn_engine* engine = nullptr;
-  std::vector<uint16_t> count = std::vector<uint16_t>(kPages); // pending ranges over each linear page
+  std::vector<uint16_t> count; // pending ranges over each linear page
   std::vector<std::pair<uint32_t, uint32_t>> ranges;              // the pending ranges themselves (physical, size)
   uint64_t faults = 0;
+  uint32_t linear() const { return kernel->linear_base(); } // asked each time: a save state brings its own
 } g_guard;
 
 void guard_protect(uint32_t page, bool guarded, uint32_t pages = 1) { // page: of the linear heap
-  uint8_t* at = g_guard.memory->fastmem() + g_guard.kLinear + (uint64_t{page} << 12);
+  uint8_t* at = g_guard.memory->fastmem() + g_guard.linear() + (uint64_t{page} << 12);
 #if defined(_WIN32)
   DWORD old;
   VirtualProtect(at, size_t{pages} << 12, guarded ? PAGE_READONLY : PAGE_READWRITE, &old);
@@ -220,8 +226,8 @@ void guard_protect(uint32_t page, bool guarded, uint32_t pages = 1) { // page: o
 // the game wrote to a guarded page (at: in the game's view): the drawing pending there written first, the page
 // the game's again; false when the page is not one of ours
 bool guard_hit(uintptr_t at) {
-  const uintptr_t linear = reinterpret_cast<uintptr_t>(g_guard.memory->fastmem()) + g_guard.kLinear;
-  if (at < linear || at >= linear + host::Memory::kFcramSize) return false;
+  const uintptr_t linear = reinterpret_cast<uintptr_t>(g_guard.memory->fastmem()) + g_guard.linear();
+  if (at < linear || at >= linear + host::Memory::fcram_size) return false;
   const uint32_t page = static_cast<uint32_t>((at - linear) >> 12);
   auto lock = g_guard.kernel->lock();
   // the counts are the engine's hook's, which a present may call without the kernel's lock: under the engine's
@@ -252,17 +258,17 @@ bool guard_hit(uintptr_t at) {
 
 // picanative's pending ranges (physical), under the kernel's lock
 void guard_pending(void*, uint32_t address, uint32_t size, int pending) {
-  if (address < host::Memory::kFcram || address >= host::Memory::kFcram + host::Memory::kFcramSize || !size) return;
+  if (address < host::Memory::kFcram || address >= host::Memory::kFcram + host::Memory::fcram_size || !size) return;
   if (pending) g_guard.ranges.emplace_back(address, size);
   else if (const auto it = std::find(g_guard.ranges.begin(), g_guard.ranges.end(), std::make_pair(address, size)); it != g_guard.ranges.end())
     g_guard.ranges.erase(it);
   const uint32_t first = (address - host::Memory::kFcram) >> 12;
-  const uint32_t last = std::min((address - host::Memory::kFcram + size - 1) >> 12, g_guard.kPages - 1);
+  const uint32_t last = std::min((address - host::Memory::kFcram + size - 1) >> 12, static_cast<uint32_t>(g_guard.count.size()) - 1);
   uint32_t run = 0, run_pages = 0; // consecutive pages to change, in one call (a 384 KiB picture: 96 pages)
   for (uint32_t p = first; p <= last; ++p) {
     bool change = false;
     // the game's linear mapping of that page (none: nothing of the game's code writes there)
-    if (g_guard.memory->to_physical(g_guard.kLinear + (p << 12)) == host::Memory::kFcram + (p << 12)) {
+    if (g_guard.memory->to_physical(g_guard.linear() + (p << 12)) == host::Memory::kFcram + (p << 12)) {
       uint16_t& n = g_guard.count[p];
       if (pending) change = n++ == 0;
       else if (n) change = --n == 0;
@@ -295,9 +301,9 @@ struct sigaction g_guard_previous;
 void guard_writes(int signal, siginfo_t* info, void* context) {
   if (info->si_code == SEGV_ACCERR && g_guard.memory && guard_hit(reinterpret_cast<uintptr_t>(info->si_addr))) return;
   if (g_guard.memory) { // released by another thread meanwhile: the page writable again, the write retried
-    const uintptr_t linear = reinterpret_cast<uintptr_t>(g_guard.memory->fastmem()) + g_guard.kLinear;
+    const uintptr_t linear = reinterpret_cast<uintptr_t>(g_guard.memory->fastmem()) + g_guard.linear();
     const uintptr_t at = reinterpret_cast<uintptr_t>(info->si_addr);
-    if (info->si_code == SEGV_ACCERR && at - linear < host::Memory::kFcramSize &&
+    if (info->si_code == SEGV_ACCERR && at - linear < host::Memory::fcram_size &&
         !g_guard.count[(at - linear) >> 12]) {
       guard_protect(static_cast<uint32_t>((at - linear) >> 12), false);
       return;
@@ -374,7 +380,7 @@ LONG WINAPI watch_writes(EXCEPTION_POINTERS* e) {
 } // namespace
 
 #if defined(__ANDROID__)
-void ctrn_android_game_over(); // android.cpp
+void ctrn_android_game_over(const std::string& why); // android.cpp
 #endif
 
 int main(int argc, char** argv) {
@@ -441,6 +447,8 @@ int main(int argc, char** argv) {
   image.priority = exheader[0x20F];
   std::memcpy(image.name, exheader.data(), 8);
   std::memcpy(&image.program_id, exheader.data() + 0x200, 8);
+  for (uint32_t at = 0x370; at < 0x3E0; at += 4) // the kernel's descriptors: 1111110 and the version the game is made for
+    if (const uint32_t d = u32(exheader, at); d >> 25 == 0x7E) image.kernel_version = d & 0xFFFF;
   // the application's memory by the old 3DS's system mode, flag 0's high nibble: 0 prod 64 MiB, 2 dev1 96 MiB,
   // 3 dev2 80 MiB, 4 dev3 72 MiB, 5 dev4 32 MiB
   // CTRN_MEMORY_MODE: the loader's override (Luma's, as a plugin loader sets it for the title it starts)
@@ -453,6 +461,11 @@ int main(int argc, char** argv) {
   default: image.app_memory = 64u << 20; break;
   }
   // CTRN_APP_MEMORY_MB=n: another size, to tell a game short of memory from one that is broken (diagnosis only)
+  // a game for the New 3DS alone (title IDs 000400000F7xxxxx: Xenoblade Chronicles 3D, Fire Emblem Warriors): that
+  // console's memory. One that runs on both stays on the old 3DS, the one every game here is known to run on
+  image.new_3ds = exheader[0x20D] & 15 && (u32(exheader, 0x200) >> 24) == 0x0F;
+  if (image.new_3ds) host::Memory::fcram_size = 0x10000000, image.app_memory = ((exheader[0x20D] & 15) == 2 ? 178u : 124u) << 20;
+  g_guard.count.resize(host::Memory::fcram_size >> 12);
   if (const char* mb = std::getenv("CTRN_APP_MEMORY_MB")) image.app_memory = static_cast<uint32_t>(std::atoi(mb)) << 20;
   const std::string& title = rom.title;
   const uint64_t program_id = uint64_t{u32(exheader, 0x200)} | uint64_t{u32(exheader, 0x204)} << 32;
@@ -501,7 +514,7 @@ int main(int argc, char** argv) {
   const auto motion_of = [](const pn_input& in, host::Services::Input& to) {
     if (in.tilt_vertical) to.accel[1] = 0.0f, to.accel[2] = -1.0f;
     if (in.accel_on) std::copy(in.accel, in.accel + 3, to.accel);
-    to.gyro[in.tilt_vertical ? 2 : 1] = 90.0f * in.tilt_yaw;
+    to.gyro[in.tilt_vertical ? 2 : 1] = -90.0f * in.tilt_yaw; // to the right: clockwise
     if (in.gyro_on)
       for (int i = 0; i < 3; ++i) to.gyro[i] += in.gyro[i];
   };
@@ -510,7 +523,11 @@ int main(int argc, char** argv) {
       // CTRN_UNCACHED=1: no surfaces kept on the GPU, every one read back (4 times slower; captures
       // work either way, each copies its screen back from the GPU first)
       &memory,
-      (std::getenv("CTRN_UNCACHED") ? 0 : PN_CACHE_SURFACES) | (std::getenv("CTRN_FIXED_STEP") ? 0 : PN_ASYNC_PIPELINES),
+      // CTRN_TRUST_FLUSHES=1 (a game's game.env): decoded textures kept until the game flushes its cache over them (GSP's
+      // FlushDataCache, the kernel's Store/FlushProcessDataCache), as the console's GPU sees only what was flushed;
+      // otherwise forgotten at each command list and hashed again (Animal Crossing: Welcome amiibo, 0.25 ms an image)
+      (std::getenv("CTRN_UNCACHED") ? 0 : PN_CACHE_SURFACES) | (std::getenv("CTRN_FIXED_STEP") ? 0 : PN_ASYNC_PIPELINES) |
+          (std::getenv("CTRN_TRUST_FLUSHES") && !std::getenv("CTRN_UNCACHED") ? PN_TRUST_CPU_WRITES : 0),
       message, sizeof message);
   if (!engine) {
     std::fprintf(stderr, "picanative: %s\n", message);
@@ -527,14 +544,14 @@ int main(int argc, char** argv) {
     const std::string recipes = (std::filesystem::path(argv[1]).parent_path() / "pipelines.pnpl").string();
     std::printf("[host] %u GPU pipelines of earlier runs made again ahead\n", pn_warm_pipelines(engine, recipes.c_str()));
     // Fixed step waits for the pipelines it actually draws with.
-    // Android: all of them before the game starts (one compiled during the game is a stop of 9 to 81 ms). A PC's are
-    // made ahead when the game is built (CTRN_WARM_ONLY): 10 s at most here, the rest as the game needs them
+    // All of them before the game starts: one compiled during the game is a stop of 9 to 81 ms. A PC had 10 s, and
+    // left the rest once three in a row took over 20 ms, as on an integrated GPU: objects missing at every launch
 #if defined(__ANDROID__)
-    constexpr uint32_t kWarmTime = UINT32_MAX;
+    const bool warm = true;
 #else
-    constexpr uint32_t kWarmTime = 10000000;
+    const bool warm = !std::getenv("CTRN_WARM_ONLY"); // that one makes them below, telling how many are left
 #endif
-    if (!std::getenv("CTRN_FIXED_STEP")) pn_warm_some(engine, kWarmTime);
+    if (warm && !std::getenv("CTRN_FIXED_STEP")) pn_warm_some(engine, UINT32_MAX);
   }
   // CTRN_WARM_ONLY=1 (tools/ctrn.py, once the game is built): the pipelines made, kept in the GPU's disk cache, and
   // nothing run. The game's first launch then finds them there instead of compiling them (minutes for the games of
@@ -666,11 +683,11 @@ int main(int argc, char** argv) {
   services.language = console_language(rom.regions); // the player's language, as a console of the game's region has it
   services.region = console_region(rom.regions);
   host::Gsp gsp(kernel, engine);
+  if (std::getenv("CTRN_TRUST_FLUSHES")) kernel.on_cache_flushed = [&gsp](uint32_t address, uint32_t size) { gsp.cpu_flushed(address, size); };
   host::EngineInterp engine_interp(memory);
   gfx_natives.set_engine_interp(&engine_interp);
   gsp.set_engine_interp(&engine_interp);
   gsp.set_stereo(settings_look.stereo != 0);
-  engine_interp.set_subframe_mode_callback([&](bool on) { pn_engine_set_subframe_mode(engine, on ? 1 : 0); });
   host::Dsp dsp(kernel);
   host::Csnd csnd(kernel);
   host::Y2r y2r;
@@ -689,6 +706,20 @@ int main(int argc, char** argv) {
   std::fflush(stdout);
 #if defined(_WIN32)
   timeBeginPeriod(1); // waits to the millisecond: audio frames are 4.9 ms
+  {
+    // Windows 11 lets a process with no window in view (minimised, covered, CTRN_HEADLESS) wait to 15.6 ms
+    // whatever it asked: the audio frames came three at a time, the game between them none. DKCR 3D's sound
+    // thread then saw three frames at once, started a voice whose buffers were still queued and froze. Kept
+    // to the millisecond in view or not
+#if !defined(PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION)
+#define PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION 0x4
+#endif
+    PROCESS_POWER_THROTTLING_STATE state{};
+    state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    state.ControlMask = PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+    state.StateMask = 0; // not ignored
+    SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state, sizeof state);
+  }
 #endif
   // CTRN_FIXED_STEP=1: the game's time is virtual, moved frame by frame and audio block by audio block: a run
   // replays the same (same inputs, same pictures), to compare two builds picture by picture
@@ -718,6 +749,7 @@ int main(int argc, char** argv) {
   //   decoupled sub-frames directly from the game engine.
   // - All other 3DS games seamlessly use picanative's universal GPU frame interpolation via the presenter thread.
   std::atomic<double> active_present_hz{0.0};
+  host::StateUi state_ui(window); // what a save state shows over the game
   std::mutex shown_mutex;
   std::array<pn_screen, 2> shown_now{};
   double shown_at = 0; // the console's refresh they are of
@@ -837,6 +869,8 @@ int main(int argc, char** argv) {
           });
           lk.unlock();
           if (came) continue;
+          const bool animated = state_ui.active(); // a save state's, over a game that waits
+          if (animated) pn_window_present_again(window);
 #if defined(__ANDROID__)
           // No image for this refresh: the last one handed over again. With a picture every other refresh only (a
           // step's images but one given up), Android held each hand-over 11 to 13 ms, the renderer kept meanwhile:
@@ -850,7 +884,7 @@ int main(int argc, char** argv) {
           // Kart 7 on the AYN Thor: 16 of a game's 46 steps over 36 ms, the game's requests waiting up to 93 ms).
           static const auto rest = std::chrono::milliseconds(std::getenv("CTRN_PRESENT_AGAIN_REST_MS") ? std::atoll(std::getenv("CTRN_PRESENT_AGAIN_REST_MS")) : 250);
           const auto now_again = std::chrono::steady_clock::now();
-          if (again && engine_interp.exact() && now_again - shown_last < std::chrono::milliseconds(100) && now_again - held_last >= rest)
+          if (!animated && again && engine_interp.exact() && now_again - shown_last < std::chrono::milliseconds(100) && now_again - held_last >= rest)
             pn_window_present_again(window);
 #endif
           next_at += std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(1.0 / std::max(1.0, engine_interp.pace_hz())));
@@ -1114,6 +1148,156 @@ int main(int argc, char** argv) {
   uint32_t last_top = 0, pictures = 0;
   double longest_gap = 0, usual_gap = 0;
   uint64_t late_pictures = 0;
+  // save states (savestate.hpp): F5 saves the game as it is into the slot, F8 puts it back, F6 and F7 choose the slot
+  // (1 to 10); files in CTRN_USER_DIR/savestates/<title ID>/, each with its picture (.bmp: both screens at twice the
+  // console's size), shown by StateUi. Between two frames, with every game thread stopped
+  // where none is inside hand-written code (Kernel::freeze). CTRN_SAVESTATE_AT=<frame>s or <frame>l (comma separated):
+  // a save or a load of the slot at that frame, for tests
+  kernel.set_hand_code(module.hand_code().first, module.hand_code().second);
+  int state_slot = 1;
+  constexpr char kStateMagic[8] = {'C', 'T', 'R', 'N', 'S', 'T', 'A', 'T'};
+  constexpr uint32_t kStateVersion = 1;
+  const auto state_file = [&](int slot) {
+    const char* user = std::getenv("CTRN_USER_DIR");
+    char id[17];
+    std::snprintf(id, sizeof id, "%016llX", static_cast<unsigned long long>(program_id));
+    return std::filesystem::path(user ? user : ".") / "savestates" / id / ("etat" + std::to_string(slot) + ".ctrs");
+  };
+  const auto state_say = [&](const std::string& text) {
+    std::fprintf(stderr, "[savestate] %s\n", text.c_str());
+  };
+  const auto state_fails = [&](const std::string& text, const wchar_t* shown) { state_say(text), state_ui.say(tr(shown)); };
+  const auto state_slots = [&](int from, int slot) {
+    std::array<std::filesystem::path, host::kStateSlots> files;
+    for (int i = 0; i < host::kStateSlots; ++i) files[size_t(i)] = state_file(i + 1);
+    state_ui.choose(from, slot, files);
+  };
+#if defined(__ANDROID__)
+  host::overlay_slots = state_slots;
+#endif
+  // a window of no screen, for the states' pictures: the two screens as they are, no filter nor effect. Made at the first
+  pn_window* state_camera = nullptr;
+  std::atomic<bool> state_write_failed{false}; // said by the main loop
+  std::future<void> state_writing; // the last state saved on its way to its file (waited for before another, and at the end)
+  // false: no safe moment yet (a thread inside hand-written code), to try again at the next frame
+  const auto save_state = [&](int slot, bool last_try) {
+    if (!kernel.save_states())
+      return state_fails("sauvegarde d'etat impossible ici (module sans section ovtext, ou sans fibres)", L"Sauvegarde impossible ici"), true;
+    if (state_writing.valid()) state_writing.get();
+    const auto file = state_file(slot), picture = host::StateUi::picture_of(file);
+    const auto new_picture = std::filesystem::path(file).concat(".tmp.bmp");
+    std::error_code error;
+    std::filesystem::create_directories(file.parent_path(), error);
+    bool pictured = false;
+    host::Writer w;
+    {
+      auto lock = kernel.lock();
+      // fixed step: between two frames no game thread runs, so there is nothing to wait for
+      if (!kernel.freeze(lock, true, std::chrono::milliseconds(guest_deadlines ? 0 : 20), guest_deadlines && !last_try)) {
+        if (last_try) kernel.say_unsafe(), state_fails("pas de moment sur pour sauvegarder (code ecrit a la main en cours)", L"Sauvegarde impossible pour l'instant");
+        return last_try;
+      }
+      gsp.drain();
+      pn_sync_for_cpu(engine, host::Memory::kFcram, host::Memory::fcram_size);
+      pn_sync_for_cpu(engine, host::Memory::kVram, host::Memory::kVramSize);
+      w.raw(kStateMagic, 8), w.put(kStateVersion), w.put(program_id), w.put(module.entry_count());
+      kernel.collect(w), services.collect(w), gsp.collect(w), dsp.collect(w), csnd.collect(w), y2r.collect(w);
+      kernel.save(w), memory.save(w), module.save(w), services.save(w), gsp.save(w), dsp.save(w), csnd.save(w), y2r.save(w);
+      const auto main_at = w.begin("MAIN"); // the refreshes and sound blocks so far (fixed step: the game's clock)
+      w.put(frames), w.put(audio_at);
+      w.end(main_at);
+      const auto at = w.begin("GPU ");
+      std::vector<uint8_t> gpu(pn_state_size());
+      pn_save_state(engine, gpu.data());
+      w.vec(gpu);
+      w.end(at);
+      if (!state_camera) state_camera = pn_offscreen_open(engine, 2);
+      pictured = state_camera && pn_window_shot(state_camera, gsp.screens().data(), new_picture.string().c_str());
+      kernel.thaw();
+    }
+    state_ui.saved(slot, pictured ? new_picture : std::filesystem::path());
+    // the file written beside the game, which goes on (100 to 200 MB). The old state and its picture stay until then
+    state_writing = std::async(std::launch::async, [&, slot, file, picture, new_picture, pictured, bytes = std::move(w.bytes)] {
+      const auto temporary = std::filesystem::path(file).concat(".tmp");
+      std::ofstream out(temporary, std::ios::binary);
+      out.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
+      out.close();
+      std::error_code error;
+      if (!out || (std::filesystem::rename(temporary, file, error), error)) {
+        std::filesystem::remove(temporary, error), std::filesystem::remove(new_picture, error);
+        state_write_failed.store(true);
+        return state_say("etat " + std::to_string(slot) + " non ecrit: " + file.string());
+      }
+      if (pictured) std::filesystem::rename(new_picture, picture, error);
+      else std::filesystem::remove(picture, error); // not the state before's
+      state_say("etat " + std::to_string(slot) + " sauvegarde (" + std::to_string(bytes.size() >> 20) + " Mo)");
+    });
+    return true;
+  };
+  int save_tries = 0; // a save asked and not taken yet: tried again at each frame, up to 5 s of them
+  int save_slot = 1;  // the slot it was asked for
+  const auto load_state = [&](int slot) {
+    if (!kernel.save_states()) return state_fails("chargement d'etat impossible ici", L"Chargement impossible ici");
+    if (state_writing.valid()) state_writing.get();
+    const auto file = state_file(slot);
+    std::ifstream in(file, std::ios::binary);
+    if (!in) return state_fails("etat " + std::to_string(slot) + " vide", L"Emplacement vide");
+    state_ui.loading(slot, host::StateUi::picture_of(file));
+    const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    host::Reader r(bytes.data(), bytes.size());
+    char magic[8];
+    r.raw(magic, 8);
+    const auto version = r.get<uint32_t>();
+    const auto id = r.get<uint64_t>();
+    const auto entries = r.get<uint32_t>();
+    if (!r.ok || std::memcmp(magic, kStateMagic, 8) != 0 || version != kStateVersion)
+      return state_fails("etat " + std::to_string(slot) + ": pas un etat de cette version de l'hote", L"État d'une autre version");
+    if (id != program_id || entries != module.entry_count())
+      return state_fails("etat " + std::to_string(slot) + ": d'un autre jeu ou d'un autre module", L"État d'une autre version");
+    {
+      auto lock = kernel.lock();
+      if (!kernel.freeze(lock, false, std::chrono::milliseconds(3000))) return state_fails("le jeu ne s'arrete pas", L"Chargement impossible pour l'instant");
+      gsp.drain();
+      // from here the game as it was is gone: a file that fails now stops the run (the old state is not kept)
+      pn_cpu_wrote(engine, host::Memory::kFcram, host::Memory::fcram_size);
+      pn_cpu_wrote(engine, host::Memory::kVram, host::Memory::kVramSize);
+      bool loaded = kernel.load(r) && memory.load(r) && module.load(r) && services.load(r, kernel) && gsp.load(r) &&
+                          dsp.load(r) && csnd.load(r) && y2r.load(r) && r.section("MAIN");
+      uint64_t saved_frames = 0, saved_audio = 0;
+      if (loaded) r.get(saved_frames), r.get(saved_audio);
+      loaded = loaded && r.section_done("MAIN") && r.section("GPU ");
+      std::vector<uint8_t> gpu;
+      if (loaded) r.vec(gpu);
+      pn_cpu_flushed(engine, host::Memory::kFcram, host::Memory::fcram_size);
+      pn_cpu_flushed(engine, host::Memory::kVram, host::Memory::kVramSize);
+      if (!loaded || !r.section_done("GPU ") || !pn_load_state(engine, gpu.data(), uint32_t(gpu.size()))) {
+        state_say("etat " + std::to_string(slot) + " illisible: " + (r.error.empty() ? "GPU" : r.error));
+        kernel.stop("a save state could not be put back");
+        return;
+      }
+      engine_interp.request_reset();
+      if (guest_deadlines) frames = saved_frames, audio_at = saved_audio; // the game's clock went back or forward
+#if defined(_WIN32)
+      if (g_watch.page[0]) { // CTRN_WATCH_WRITE: the memory put back is new pages, armed again on them
+        DWORD old;
+        for (void*& page : g_watch.page) VirtualProtect(page, 0x1000, PAGE_READWRITE, &old), page = nullptr;
+      }
+#endif
+      kernel.thaw();
+    }
+    state_ui.loaded(slot);
+    state_say("etat " + std::to_string(slot) + " charge");
+  };
+  std::vector<std::pair<uint64_t, char>> state_tests;
+  if (const char* at = std::getenv("CTRN_SAVESTATE_AT"))
+    for (const char* p = at; *p;) {
+      char* end;
+      const uint64_t frame = std::strtoull(p, &end, 10);
+      if (end == p || !*end) break;
+      state_tests.emplace_back(frame, *end);
+      p = end + 1;
+      if (*p == ',') ++p;
+    }
   auto picture_at = std::chrono::steady_clock::now();
   bool shown = false; // the first picture, for the start time
   // CTRN_SHOT_EVERY=n: the top screen every n frames into CTRN_SHOT_DIR (default .), f<frame>.ppm
@@ -1180,6 +1364,7 @@ int main(int argc, char** argv) {
     {
       auto lock = kernel.lock();
       if (mode != 4) gsp.drain();
+      gsp.image_over();
       gsp.apply_framebuffer_updates();
       screens = gsp.screens();
       if (engine_interp.bottom_kept()) gsp.last_bottom(screens);
@@ -1243,7 +1428,12 @@ int main(int argc, char** argv) {
       }
     }
     if (engine_shots && look && shot_every) {
-      const uint64_t cur_f = engine_frame_counter.load(std::memory_order_relaxed);
+      // the step's own image named by its step's frame, as the images before it: shown after the frame count moved on
+      // (Animal Crossing: Welcome amiibo's, after its refresh wait), it sorted before them, a step behind
+      static uint64_t step_f = 0;
+      const uint64_t now_f = engine_frame_counter.load(std::memory_order_relaxed);
+      const uint64_t cur_f = is_last && step_f ? step_f : now_f;
+      step_f = is_last ? 0 : now_f;
       // CTRN_SHOT_BURST=n: the images of n frames in a row from each shot frame (bench-ref\saccades.py)
       static const uint64_t burst = std::getenv("CTRN_SHOT_BURST") ? std::strtoull(std::getenv("CTRN_SHOT_BURST"), nullptr, 10) : 0;
       if (cur_f >= shot_start && cur_f > 0 &&
@@ -1254,7 +1444,6 @@ int main(int argc, char** argv) {
         pn_window_shot(look, screens.data(), (shot_dir + name).c_str());
       }
     }
-    (void)is_last;
   });
   auto rate_since = std::chrono::steady_clock::now();
   double idle_at = 0, engine_at = 0;
@@ -1327,6 +1516,75 @@ int main(int argc, char** argv) {
           std::fprintf(f, "%s\n%g,%g,%g,%g\n%g,%g,%g,%g\n", names[std::clamp(chosen, 0, 5)], t[0], t[1], t[2], t[3], b[0], b[1], b[2], b[3]);
           std::fclose(f);
         }
+    }
+    for (size_t i = 0; i < state_tests.size(); ++i) // once each: a load takes the frames back
+      if (state_tests[i].first == frames) {
+        const char what = state_tests[i].second;
+        state_tests.erase(state_tests.begin() + std::ptrdiff_t(i));
+        if (what == 'l') load_state(state_slot);
+        else save_tries = 1, save_slot = state_slot;
+        break;
+      }
+    if (save_tries && save_state(save_slot, save_tries >= 300)) save_tries = 0;
+    else if (save_tries && ++save_tries == 20) state_ui.say(tr(L"Sauvegarde en attente…")); // a third of a second already
+    if (state_write_failed.exchange(false)) state_ui.say(tr(L"Sauvegarde non écrite : disque plein ?"));
+    if (window && services.amiibo_did.load()) { // the amiibo put on the reader, read by the game...
+      using S = host::Services;
+      std::wstring name;
+      std::filesystem::path picture;
+      std::string picture_name;
+      bool card;
+      {
+        auto lock = kernel.lock();
+        name = services.amiibo_label(), card = services.amiibo_card(), picture = services.amiibo_picture();
+        picture_name = services.amiibo_picture_name();
+      }
+      // its picture, when the player has none yet: the one amiibo's, from AmiiboAPI's, kept in the amiibo folder for
+      // the next times. Waited for 3 s, the animation starting then without it. CTRN_NO_AMIIBO_PICTURES=1: never
+      static const bool pictures = std::getenv("CTRN_NO_AMIIBO_PICTURES") == nullptr;
+      static std::set<std::string> asked; // once a run
+      static std::shared_ptr<std::atomic<bool>> fetched;
+      static std::chrono::steady_clock::time_point until;
+      if (pictures && picture.empty() && !picture_name.empty() && asked.insert(picture_name).second) {
+#if defined(__ANDROID__)
+        const char* dir = std::getenv("CTRN_AMIIBO_DIR"); // the app's, for every game
+        const std::filesystem::path folder = dir ? dir : "";
+#else
+        const char* user = std::getenv("CTRN_USER_DIR"); // not among the player's dumps, wherever they are
+        const std::filesystem::path folder = user ? std::filesystem::path(user).parent_path() / "amiibo" : std::filesystem::path();
+#endif
+        if (!folder.empty()) {
+          fetched = std::make_shared<std::atomic<bool>>(false);
+          until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+          std::thread([done = fetched, picture_name, to = folder / "images" / picture_name] {
+            const bool ok = host::fetch("raw.githubusercontent.com", "/N3evin/AmiiboAPI/master/images/" + picture_name, to, 8u << 20);
+            std::printf("[host] amiibo: its picture %s %s\n", picture_name.c_str(), ok ? "fetched" : "not found, or no network");
+            *done = true;
+          }).detach();
+        }
+      }
+      const bool waiting = fetched && !*fetched && picture.empty() && std::chrono::steady_clock::now() < until;
+      const int did = waiting ? 0 : services.amiibo_did.exchange(0);
+      if (did & S::kAmiiboWrong) state_ui.say(tr(L"Ce fichier n'est pas un amiibo"));
+      if (did & S::kAmiiboLifted) state_ui.amiibo(host::StateUi::LIFTED, name, card, picture);
+      if (did & S::kAmiiboPlaced) state_ui.amiibo(host::StateUi::PLACED, name, card, picture);
+      if (did & S::kAmiiboRead) state_ui.amiibo(host::StateUi::READ, name, card, picture);
+      if (did & S::kAmiiboWritten) state_ui.amiibo(host::StateUi::WRITTEN, name, card, picture);
+    }
+    if (int key = window ? host::state_key() : 0) {
+      if (key / 100) state_slot = key / 100; // Android's menu: the slot chosen there with what it asks
+      switch (key % 100) {
+      case 5: save_tries = 1, save_slot = state_slot; break;
+      case 8: load_state(state_slot); break;
+      case 6:
+      case 7: {
+        const int from = state_slot;
+        state_slot = key % 100 == 7 ? state_slot % host::kStateSlots + 1 : state_slot == 1 ? host::kStateSlots : state_slot - 1;
+        state_slots(from, state_slot);
+        break;
+      }
+      default: break;
+      }
     }
     // F1: the settings over the game, the game paused (its threads wait for the kernel's lock, the sound too)
     if (window && host::overlay_asked(input.buttons)) {
@@ -1507,6 +1765,15 @@ int main(int argc, char** argv) {
         usual_gap = usual_gap > 0 ? usual_gap * 0.9 + std::min(gap, 2 * usual_gap) * 0.1 : gap;
         picture_at = at;
       }
+      // no new picture for 10 s, the window alive: what each game thread does, three times a second apart (a loop shows
+      // by its changing pc), for a bug report. A long loading says so too: five times a run at most
+      static uint32_t still = 0, reports = 0;
+      still = screens[0].address != last_top ? 0 : still + 1;
+      if (shown && still >= 600 && still <= 720 && still % 60 == 0 && reports < 15) {
+        ++reports;
+        std::printf("[host] no new picture for %u refreshes (frame %llu)\n", still, static_cast<unsigned long long>(frames));
+        kernel.print_threads(true);
+      }
       last_top = screens[0].address;
       // a plugin's writes into the game's .text (its hooks, CTRPF's: a branch to it, written before the game runs):
       // the translation is of the code before them. Once a second, the words that differ from the code loaded; some
@@ -1531,6 +1798,8 @@ int main(int argc, char** argv) {
           }
         };
         if (!services.plugin_loaded() && !translated.empty()) save({});
+        // no plugin: writes into the code are the game's own (Animal Crossing Welcome amiibo stores pointers in its
+        // .text), not hooks to translate; looked at, they made it translate with them and without them by turns
         static std::vector<std::pair<uint32_t, uint32_t>> before;
         std::vector<std::pair<uint32_t, uint32_t>> now;
         bool fresh = false;
@@ -1548,7 +1817,7 @@ int main(int argc, char** argv) {
             fresh |= known == translated.end() || known->second != is;
           }
         }
-        if (fresh && now == before) {
+        if (fresh && now == before && services.plugin_loaded()) {
           std::map<uint32_t, uint32_t> writes = translated;
           for (const auto& [address, word] : now) writes[address] = word;
           save(writes);
@@ -1561,6 +1830,18 @@ int main(int argc, char** argv) {
         save_screen(engine, memory, screens[0], shot_dir + name, 400);
         std::snprintf(name, sizeof name, "/b%06llu.ppm", static_cast<unsigned long long>(frames));
         save_screen(engine, memory, screens[1], shot_dir + name, 320); // the bottom screen
+        // with CTRN_PEEK, three floats at each address beside each picture (a position, to find the way in a test)
+        for (const char* p = std::getenv("CTRN_PEEK"); p && *p;) {
+          char* end;
+          const uint32_t address = static_cast<uint32_t>(std::strtoul(p, &end, 16));
+          if (end == p) break;
+          float v[3] = {};
+          memory.read(address, v, sizeof v);
+          uint32_t w;
+          std::memcpy(&w, v, 4);
+          std::printf("[host] frame %llu peek %08x: %.1f %.1f %.1f (%08x)\n", static_cast<unsigned long long>(frames), address, v[0], v[1], v[2], w);
+          p = *end == ',' ? end + 1 : end;
+        }
         if (look) {
           std::snprintf(name, sizeof name, "/w%06llu.ppm", static_cast<unsigned long long>(frames));
           pn_window_shot(look, screens.data(), (shot_dir + name).c_str());
@@ -1815,8 +2096,9 @@ int main(int argc, char** argv) {
     host::report::write(why);
   module.finish();
 #if defined(__ANDROID__)
-  ctrn_android_game_over(); // android.cpp: the menu again when the game was chosen there
+  ctrn_android_game_over(why); // android.cpp: the menu again when the game was chosen there, or to learn
 #endif
+  if (state_writing.valid()) state_writing.get(); // the state just saved, all of it in its file
   host::report::finish(); // the output's pipe emptied first: _Exit used to kill its reader before the last lines were out
   std::_Exit(0); // game threads may still be parked: no unwinding them
 }

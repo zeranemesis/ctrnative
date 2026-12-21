@@ -1,6 +1,7 @@
 #include "engine_interp.hpp"
 #include "profiler.hpp"
 
+#include <bit>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -16,6 +17,9 @@
 namespace host {
 
 EngineInterp::EngineInterp(Memory& memory) : memory_(memory) {
+#if defined(__ANDROID__)
+  island_tour_ = std::getenv("CTRN_MPIT_DIRECT") != nullptr;
+#endif
   if (const char* thz = std::getenv("CTRN_ENGINE_TICK_HZ")) {
     const double v = std::atof(thz);
     if (v >= 15.0 && v <= 120.0) native_tick_hz_ = v;
@@ -206,13 +210,38 @@ void EngineInterp::interp_mtx34(const Mtx34& a, const Mtx34& b, float alpha, flo
   const auto too_far = [](float d, float mg) { return !std::isfinite(d) || d > std::max(500.0f, 0.35f * mg); };
   if (too_far(dist, mag)) {
     float ea[3], eb[3], da = 0, db = 0;
-    const bool still = pivot(a.m, ea, da) && pivot(b.m, eb, db) && std::fabs(da / db - 1.0f) < 0.25f &&
-                       !too_far(std::sqrt((eb[0] - ea[0]) * (eb[0] - ea[0]) + (eb[1] - ea[1]) * (eb[1] - ea[1]) + (eb[2] - ea[2]) * (eb[2] - ea[2])),
-                            std::max({100.0f, std::fabs(ea[0]), std::fabs(ea[1]), std::fabs(ea[2]), std::fabs(eb[0]), std::fabs(eb[1]), std::fabs(eb[2])}));
+    bool still = pivot(a.m, ea, da) && pivot(b.m, eb, db) && std::fabs(da / db - 1.0f) < 0.25f;
+    if (still) { // at the matrix's own scale: a picture 7.5 times its size gone 1200 units away (Sticker Star's title,
+                 // a sticker from the left edge to the right) moved its point by 160, and crossed the screen
+      const float scale = std::cbrt(std::fabs(db));
+      for (int i = 0; i < 3; ++i) ea[i] *= scale, eb[i] *= scale;
+      still = !too_far(std::sqrt((eb[0] - ea[0]) * (eb[0] - ea[0]) + (eb[1] - ea[1]) * (eb[1] - ea[1]) + (eb[2] - ea[2]) * (eb[2] - ea[2])),
+                       std::max({100.0f, std::fabs(ea[0]), std::fabs(ea[1]), std::fabs(ea[2]), std::fabs(eb[0]), std::fabs(eb[1]), std::fabs(eb[2])}));
+    }
     if (!still) {
       std::memcpy(out, b.m, sizeof a.m);
       return;
     }
+  }
+  // a 2D picture on whole pixels (no turn, its size and x, y whole numbers at both steps): on its way, on whole pixels
+  // still (Mini-Land's hint text, 128 x 32, rising a pixel every third step: at 106.4 its letters showed grey;
+  // a picture has its size as its scale: at 1 x 1 it is a model on whole units (Island Tour's minigame 3455, its blocks))
+  const auto on_pixels = [](const float (*m)[4]) {
+    for (int i = 0; i < 3; ++i)
+      for (int k = 0; k < 4; ++k)
+        if ((k < 3 && k != i && m[i][k] != 0.0f) || ((i < 2 || k < 3) && m[i][k] != std::floor(m[i][k]))) return false;
+    return m[0][0] != 1.0f || m[1][1] != 1.0f;
+  };
+  if (on_pixels(a.m) && on_pixels(b.m) && a.m[0][0] == b.m[0][0] && a.m[1][1] == b.m[1][1] && a.m[2][2] == b.m[2][2]) {
+    std::memcpy(out, b.m, sizeof a.m);
+    for (int i = 0; i < 3; ++i) out[i][3] = a.m[i][3] + (b.m[i][3] - a.m[i][3]) * alpha;
+    out[0][3] = std::round(out[0][3]), out[1][3] = std::round(out[1][3]); // its depth as it goes
+    return;
+  }
+  if (a.rigid && b.rigid && a.mirrored != b.mirrored) { // turned over (a sprite facing the other way): at once, moving on;
+    std::memcpy(out, b.m, sizeof a.m);                  // blended, it was a sliver halfway (Dream Team's Luigis)
+    for (int i = 0; i < 3; ++i) out[i][3] = a.m[i][3] + (b.m[i][3] - a.m[i][3]) * alpha;
+    return;
   }
   if (a.rigid && b.rigid && a.mirrored == b.mirrored) {
     float dotq = std::fabs(a.q.x * b.q.x + a.q.y * b.q.y + a.q.z * b.q.z + a.q.w * b.q.w);
@@ -246,7 +275,7 @@ void EngineInterp::interp_mtx34(const Mtx34& a, const Mtx34& b, float alpha, flo
 }
 
 bool EngineInterp::is_heap_addr(uint32_t addr, uint32_t sp) {
-  if (addr < 0x00400000u || addr >= 0x30000000u) return false;
+  if (addr < 0x00400000u || addr >= 0x38000000u) return false;
   // Stack on 3DS lives around 0x0FFFFFFF; exclude anything within 128 KiB of current SP
   if (sp >= 0x00020000u && addr >= sp - 0x00020000u && addr <= sp + 0x00020000u) return false;
   return true;
@@ -278,19 +307,19 @@ void EngineInterp::restore_ram() {
   patched_mtx44_.clear();
 }
 
-uint32_t EngineInterp::tick_start(bool cmdlist_mode) {
+uint32_t EngineInterp::tick_start() {
   if (!enabled()) return 1;
   if (!work_from_set_) work_from_ = Clock::now(), mark(1); // a game without kEngineCalc: its step starts here (CTRN_ENGINE_TIMES)
   work_from_set_ = false;
   step_from_ns_.store(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count(), std::memory_order_relaxed);
   step_busy_.store(true, std::memory_order_relaxed);
-  if (cmdlist_mode) cmdlist_mode_ = true;
   placed_at_.clear();
   if (reset_requested_.exchange(false, std::memory_order_relaxed)) {
     prev_mtx34_.clear();
     curr_mtx34_.clear();
     prev_mtx44_.clear();
     curr_mtx44_.clear();
+    image_mtx44_.clear();
     prev_lights_.clear();
     curr_lights_.clear();
     prev_cam_views_.clear();
@@ -303,6 +332,10 @@ uint32_t EngineInterp::tick_start(bool cmdlist_mode) {
     curr_vsh_mtx44_.clear();
     prev_vsh_pal_.clear();
     curr_vsh_pal_.clear();
+    prev_values_.clear();
+    curr_values_.clear();
+    prev_effects_.clear();
+    curr_effects_.clear();
     prev_cl_mtx34_.clear();
     curr_cl_mtx34_.clear();
     prev_cl_mtx44_.clear();
@@ -325,6 +358,14 @@ uint32_t EngineInterp::tick_start(bool cmdlist_mode) {
     active_baked_patches_.clear();
   }
   const auto now = Clock::now();
+  // the game's own word on its step's length (native 81: 1 to 3 refreshes), taken at once, in fixed step too: Fire
+  // Emblem Awakening's menus step 30 times a second, its map 60; measured, the change came 24 steps late, never in
+  // fixed step, and on Android not at all to a slower rate than the one it started with
+  if (told_q_ >= 1 && told_q_ <= 3 && static_cast<int>(60.0 / native_tick_hz_ + 0.5) != static_cast<int>(told_q_)) {
+    native_tick_hz_ = 60.0 / told_q_;
+    image_cap_ = 0, single_steps_ = 0, same_q_ = 0;
+    set_target_hz(target_hz());
+  }
   if (ticks_ > 0 && !fixed_step_) {
     const double dt = std::chrono::duration<double>(now - tick_time_).count();
     if (dt > 0.008 && dt < 0.050) tick_period_s_ = std::clamp(tick_period_s_ * 0.85 + dt * 0.15, 0.0120, 0.0360);
@@ -337,7 +378,7 @@ uint32_t EngineInterp::tick_start(bool cmdlist_mode) {
     // end (its last image done a refresh before): one the host was too slow for is no other rate.
     // CTRN_ENGINE_TICK_FIXED=1: the rate it was started with, always.
     static const bool tick_fixed = std::getenv("CTRN_ENGINE_TICK_FIXED") != nullptr;
-    if (exact_ && !tick_fixed && dt < 0.25) {
+    if (exact_ && !tick_fixed && !told_q_ && dt < 0.25) {
       const int64_t period_ns = refresh_period_ns_.load(std::memory_order_relaxed);
       const double refresh_s = period_ns > 0 ? static_cast<double>(period_ns) * 1e-9 : 1.0 / 59.834;
       const int q = static_cast<int>(dt / refresh_s + 0.5), now_q = static_cast<int>(60.0 / native_tick_hz_ + 0.5);
@@ -442,6 +483,10 @@ uint32_t EngineInterp::tick_start(bool cmdlist_mode) {
   curr_vsh_mtx44_.clear();
   prev_vsh_pal_.swap(curr_vsh_pal_);
   curr_vsh_pal_.clear();
+  prev_values_.swap(curr_values_);
+  curr_values_.clear();
+  prev_effects_.swap(curr_effects_);
+  curr_effects_.clear();
   prev_cl_mtx34_.swap(curr_cl_mtx34_);
   curr_cl_mtx34_.clear();
   prev_cl_mtx44_.swap(curr_cl_mtx44_);
@@ -535,10 +580,25 @@ uint32_t EngineInterp::plan_tick(bool single) {
           image_cap_ < std::max(1u, (full * 2 + 2) / 3))
         image_cap_ = std::max(1u, (full * 2 + 2) / 3), single_steps_ = static_cast<uint32_t>(native_tick_hz_ + 0.5); // back up by one level
     }
-    if (tick_alphas_.size() > image_cap_) tick_alphas_.erase(tick_alphas_.begin(), tick_alphas_.end() - image_cap_);
+    if (tick_alphas_.size() > image_cap_) {
+#if defined(__ANDROID__)
+      if (island_tour_ && image_cap_ > 1) {
+        // Space the surviving poses across the step instead of keeping
+        // only its tail (e.g. 1/2, 1 instead of 3/4, 1 at two images).
+        tick_alphas_.resize(image_cap_);
+        for (uint32_t k = 0; k < image_cap_; ++k)
+          tick_alphas_[k] = static_cast<float>(k + 1) / image_cap_;
+      } else
+#endif
+        tick_alphas_.erase(tick_alphas_.begin(), tick_alphas_.end() - image_cap_);
+    }
   }
   if (tick_alphas_.empty()) tick_alphas_.push_back(1.0f);
   else if (tick_alphas_.back() >= 0.98f) tick_alphas_.back() = 1.0f;
+  else if (single_steps_ == 0) // no refresh at the step's end: the last one an image between the two steps as the others, the
+    // step's own drawn after it, not shown (shown at 0.83 of the step, Gates to Infinity's walk was a pixel ahead there
+    // and still at the next step's first; while the images are capped, as before)
+    tick_alphas_.push_back(1.0f), hidden_last_ = true;
   return static_cast<uint32_t>(tick_alphas_.size());
 }
 
@@ -596,14 +656,14 @@ void EngineInterp::subframe_begin(uint32_t sub, uint32_t count) {
   alpha_ = count == tick_alphas_.size() ? tick_alphas_[sub] : is_last_ ? 1.0f : static_cast<float>(sub + 1) / static_cast<float>(count);
   light_seq_ = 0;
   mtx34_uses_.clear();
+  image_mtx44_.clear();
   cmdlist_pass_idx_ = 0;
   saved_cmdlist_spans_.clear();
   saved_cmdlist_blob_.clear();
   vsh_seq_.clear();
+  effect_lists_.clear();
+  placed_arrays_.clear();
   cl_seq_.clear();
-  // On sub >= 1 in pure GPU replay mode, game logic & CPU rendering are completely frozen since sub == 0!
-  // CPU RenderFrame overrides (OoT3D, MM3D, etc.) can still update dynamic FCRAM textures during sub >= 1.
-  set_subframe_mode(pure_replay_ && sub > 0);
   saved_vsh_.clear();
   saved_ram_.clear();
   saved_lyt_.clear();
@@ -734,10 +794,7 @@ void EngineInterp::subframe_end() {
     memory_.write(it->addr, it->bytes, sizeof it->bytes);
   saved_emitters_.clear();
   restore_ram();
-  if (is_last_) {
-    in_frame_ = false;
-    set_subframe_mode(false);
-  }
+  if (is_last_) in_frame_ = false;
 }
 
 void EngineInterp::subframe_present(int mode) {
@@ -792,9 +849,11 @@ void EngineInterp::subframe_present(int mode) {
   }
   shown_tick_ = mode > 0 && mode != 3 ? image_tick_ : prev_image_tick_;
   ++subframes_drawn_;
-  if (mode == 2 && !palettes_only_) pure_replay_ = true; // a list drawn again for each image is no replay
   // the step's last image when no refresh of the display falls on it: drawn, never shown
-  const bool hidden = is_last_ && hidden_last_;
+  // shown all the same when the images just before it were given up (skipped to the last, or not drawn: London 2012's match,
+  // 2 images of 5 fit): hidden, the screen kept the step's second image for three refreshes
+  const bool hidden = is_last_ && hidden_last_ && shown_sub_ + 2 >= static_cast<int>(cur_count_);
+  shown_sub_ = is_last_ ? -1 : static_cast<int>(cur_sub_idx_);
   if (mode > 0 && mode != 3) {
     if (on_present_ && !hidden) on_present_(alpha_, is_last_, mode);
   } else {
@@ -816,7 +875,6 @@ uint64_t EngineInterp::native_frame_pace() {
   ++subframes_drawn_;
   in_frame_ = false;
   cmdlist_mode_ = false;
-  pure_replay_ = false;
   if (on_present_) on_present_(1.0f, true, 1);
   if (fixed_step_) return 0;
   const double hz = target_hz_.load(std::memory_order_relaxed);
@@ -873,7 +931,11 @@ uint64_t EngineInterp::subframe_pace(bool& skip_to_last, bool by_first_refresh) 
   }
   static const bool no_projection = std::getenv("CTRN_TEST_NO_PROJECTION") != nullptr; // a test's switch
   (void)ends_s, (void)by_s, (void)no_projection; // kept for the log: giving images up on this estimate dropped ones that fitted
-  const bool too_many = left >= 2 && elapsed_s + left * ema_sub_s_ > tick_period_s_ + 0.0025;
+  // Given up when the next image and the step's own would not end in time, not when all those left would not: the
+  // ones that fit are made first (Animal Crossing walking, an image 6 ms instead of 4 for a moment: 7 ms into the step
+  // with 5 left, all those between were given up where 3 fitted; 170 steps of 2 images in 263 s). CTRN_TOO_MANY_ALL=1: all.
+  static const bool all_left = std::getenv("CTRN_TOO_MANY_ALL") != nullptr;
+  const bool too_many = left >= 2 && elapsed_s + (all_left ? left : 2u) * ema_sub_s_ > tick_period_s_ + 0.0025;
   // CTRN_BUDGET_REFRESH_US=n: the images left given up when they would end later than n microseconds after the
   // refresh that ends the step (negative: before it). For a game whose update comes before its images and whose
   // images are long (each waits for the GPU): it starts counting late and the guard above lets them through. Set
@@ -932,7 +994,7 @@ uint64_t EngineInterp::subframe_pace(bool& skip_to_last, bool by_first_refresh) 
 }
 
 void EngineInterp::note_camera(uint32_t camera_ptr) {
-  if (!enabled() || camera_ptr < 0x00400000u || camera_ptr >= 0x30000000u) return;
+  if (!enabled() || camera_ptr < 0x00400000u || camera_ptr >= 0x38000000u) return;
   known_cameras_.insert(camera_ptr);
   if (known_cameras_.size() > 16) known_cameras_.clear(), known_cameras_.insert(camera_ptr);
   const uint32_t view_addr = camera_ptr + 0x148u;
@@ -1015,11 +1077,65 @@ void EngineInterp::note_camera(uint32_t camera_ptr) {
   if (ok) patch_ram(proj_addr, out_proj, sizeof out_proj);
 }
 
+void EngineInterp::lyt_pane_begin(uint32_t pane, uint32_t mtx_addr, uint32_t alpha_addr) {
+  saved_lyt_.clear();
+  if (active() && pane >= 0x00400000u && pane < 0x38000000u) lyt_pane(pane, mtx_addr, alpha_addr);
+}
+
+void EngineInterp::lyt_pane(uint32_t pane, uint32_t mtx_addr, uint32_t alpha_addr) {
+  float cur_m[3][4];
+  uint8_t cur_a = 255;
+  memory_.read(mtx_addr, cur_m, sizeof cur_m);
+  memory_.read(alpha_addr, &cur_a, 1);
+
+  // noted on the step's last image, placed on the others; in exact_ noted on every image and placed on each that
+  // is not at the step's end (noted(), placed())
+  if (noted()) curr_lyt_[pane] = {make_mtx34(cur_m), cur_a};
+  if (placed()) {
+    if (const auto it = prev_lyt_.find(pane); it != prev_lyt_.end()) {
+      if (std::memcmp(it->second.mtx.m, cur_m, sizeof cur_m) != 0) {
+        const float dx = cur_m[0][3] - it->second.mtx.m[0][3];
+        const float dy = cur_m[1][3] - it->second.mtx.m[1][3];
+        const float dz = cur_m[2][3] - it->second.mtx.m[2][3];
+        const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+        if (std::isfinite(dist) && dist <= 160.0f) {
+          float out_m[3][4];
+          interp_mtx34(it->second.mtx, make_mtx34(cur_m), alpha_, out_m);
+          if (std::memcmp(out_m, cur_m, sizeof cur_m) != 0) {
+            SavedBytes sb;
+            sb.addr = mtx_addr;
+            sb.bytes.resize(sizeof cur_m);
+            std::memcpy(sb.bytes.data(), cur_m, sizeof cur_m);
+            saved_lyt_.push_back(std::move(sb));
+            memory_.write(mtx_addr, out_m, sizeof out_m);
+            ++lyt_hits_;
+          }
+        }
+      }
+      if (it->second.alpha != cur_a) {
+        const int da = static_cast<int>(cur_a) - static_cast<int>(it->second.alpha);
+        if (std::abs(da) < 180) {
+          const uint8_t out_a = static_cast<uint8_t>(std::clamp<int>(
+              static_cast<int>(std::lround(static_cast<float>(it->second.alpha) + static_cast<float>(da) * alpha_)), 0, 255));
+          if (out_a != cur_a) {
+            SavedBytes sb;
+            sb.addr = alpha_addr;
+            sb.bytes = {cur_a};
+            saved_lyt_.push_back(std::move(sb));
+            memory_.write(alpha_addr, &out_a, 1);
+            ++lyt_hits_;
+          }
+        }
+      }
+    }
+  }
+}
+
 void EngineInterp::lyt_layout_begin(uint32_t layout_ptr, bool root_pane) {
   saved_lyt_.clear();
-  if (!active() || layout_ptr < 0x00400000u || layout_ptr >= 0x30000000u) return;
+  if (!active() || layout_ptr < 0x00400000u || layout_ptr >= 0x38000000u) return;
   const uint32_t root = root_pane ? layout_ptr : memory_.read32(layout_ptr + 0x10u);
-  if (root < 0x00400000u || root >= 0x30000000u) return;
+  if (root < 0x00400000u || root >= 0x38000000u) return;
 
   uint32_t stack[256];
   int sp = 0;
@@ -1033,59 +1149,12 @@ void EngineInterp::lyt_layout_begin(uint32_t layout_ptr, bool root_pane) {
     memory_.read(pane + 0xB7u, &flag, 1);
     if ((flag & 1u) == 0u) continue; // invisible pane (matches Pane::Draw 0x0033CC40)
 
-    const uint32_t mtx_addr = pane + 0x80u;
-    const uint32_t alpha_addr = pane + 0xB5u;
-    float cur_m[3][4];
-    uint8_t cur_a = 255;
-    memory_.read(mtx_addr, cur_m, sizeof cur_m);
-    memory_.read(alpha_addr, &cur_a, 1);
-
-    // noted on the step's last image, placed on the others; in exact_ noted on every image and placed on each that
-    // is not at the step's end (noted(), placed())
-    if (noted()) curr_lyt_[pane] = {make_mtx34(cur_m), cur_a};
-    if (placed()) {
-      if (const auto it = prev_lyt_.find(pane); it != prev_lyt_.end()) {
-        if (std::memcmp(it->second.mtx.m, cur_m, sizeof cur_m) != 0) {
-          const float dx = cur_m[0][3] - it->second.mtx.m[0][3];
-          const float dy = cur_m[1][3] - it->second.mtx.m[1][3];
-          const float dz = cur_m[2][3] - it->second.mtx.m[2][3];
-          const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
-          if (std::isfinite(dist) && dist <= 160.0f) {
-            float out_m[3][4];
-            interp_mtx34(it->second.mtx, make_mtx34(cur_m), alpha_, out_m);
-            if (std::memcmp(out_m, cur_m, sizeof cur_m) != 0) {
-              SavedBytes sb;
-              sb.addr = mtx_addr;
-              sb.bytes.resize(sizeof cur_m);
-              std::memcpy(sb.bytes.data(), cur_m, sizeof cur_m);
-              saved_lyt_.push_back(std::move(sb));
-              memory_.write(mtx_addr, out_m, sizeof out_m);
-              ++lyt_hits_;
-            }
-          }
-        }
-        if (it->second.alpha != cur_a) {
-          const int da = static_cast<int>(cur_a) - static_cast<int>(it->second.alpha);
-          if (std::abs(da) < 180) {
-            const uint8_t out_a = static_cast<uint8_t>(std::clamp<int>(
-                static_cast<int>(std::lround(static_cast<float>(it->second.alpha) + static_cast<float>(da) * alpha_)), 0, 255));
-            if (out_a != cur_a) {
-              SavedBytes sb;
-              sb.addr = alpha_addr;
-              sb.bytes = {cur_a};
-              saved_lyt_.push_back(std::move(sb));
-              memory_.write(alpha_addr, &out_a, 1);
-              ++lyt_hits_;
-            }
-          }
-        }
-      }
-    }
+    lyt_pane(pane, pane + 0x80u, pane + 0xB5u);
 
     // Push children from intrusive LinkList at pane + 0x14 (sentinel = pane + 0x14, child = node - 4)
     const uint32_t sentinel = pane + 0x14u;
     uint32_t node = memory_.read32(sentinel);
-    for (int g = 0; node != sentinel && node >= 0x00400000u && node < 0x30000000u && g < 128; ++g) {
+    for (int g = 0; node != sentinel && node >= 0x00400000u && node < 0x38000000u && g < 128; ++g) {
       const uint32_t child = node - 4u;
       if (sp < 256) stack[sp++] = child;
       node = memory_.read32(node);
@@ -1100,11 +1169,11 @@ void EngineInterp::lyt_layout_end() {
 }
 
 void EngineInterp::cpu_ptcl_begin(uint32_t emitter_ptr, uint32_t cmd_start, bool is_child) {
-  if (!enabled() || emitter_ptr < 0x00400000u || emitter_ptr >= 0x30000000u) return;
+  if (!enabled() || emitter_ptr < 0x00400000u || emitter_ptr >= 0x38000000u) return;
   PendingCpuPtclCall call{};
   call.cmd_start = cmd_start;
   uint32_t p = memory_.read32(emitter_ptr + (is_child ? 0xB0u : 0xACu));
-  for (int guard = 0; p >= 0x00400000u && p < 0x30000000u && guard < 512; ++guard) {
+  for (int guard = 0; p >= 0x00400000u && p < 0x38000000u && guard < 512; ++guard) {
     const int32_t age = static_cast<int32_t>(memory_.read32(p + 0xF0u));
     const int32_t life = static_cast<int32_t>(memory_.read32(p + 0xF4u));
     if (age < life) {
@@ -1291,11 +1360,33 @@ static void write_pica_mtx44_cmd(Memory& m, uint32_t dst, uint32_t header, const
   m.write(dst, w, sizeof w);
 }
 
+// A view sent once a mesh (Dragon Quest VIII) is sent more times when more meshes are seen: those had no step before, and
+// the scene stayed at the step's end while the rest was on its way
+const EngineInterp::Mtx34* EngineInterp::before34(uint64_t at, const float cur[3][4]) const {
+  if (const auto it = prev_mtx34_.find(at); it != prev_mtx34_.end()) return &it->second;
+  for (uint64_t n = at; n >> 32;) {
+    n -= uint64_t{1} << 32;
+    const auto now = curr_mtx34_.find(n);
+    if (now == curr_mtx34_.end() || std::memcmp(now->second.m, cur, 48) != 0) return nullptr;
+    if (const auto it = prev_mtx34_.find(n); it != prev_mtx34_.end()) return &it->second;
+  }
+  return nullptr;
+}
+
 bool EngineInterp::write_mtx34_cmd(uint32_t dst, uint32_t src, uint32_t header, uint32_t sp, uint32_t lr, uint32_t key) {
   if (!active()) return false;
   if (but_matrices_) placed_at_.insert(memory_.to_physical(dst));
   float cur[3][4];
   memory_.read(src, cur, sizeof cur);
+#if defined(__ANDROID__)
+  // Island Tour EUR: the material routine at 0x207038 sends a texture
+  // transform. A change of atlas row (e.g. 7/8 -> 0) is discrete. Blending
+  // across rows made the spectators and the characters' faces jump.
+  if (island_tour_ && lr == 0x002075F4u) {
+    write_pica_mtx34_cmd(memory_, dst, header, cur);
+    return true;
+  }
+#endif
   const bool heap = key || is_heap_addr(src, sp);
   if (key) src = key; // followed by the name given, not by where its copy lies
   const uint64_t at = heap ? mtx34_key(src) : 0;
@@ -1311,9 +1402,9 @@ bool EngineInterp::write_mtx34_cmd(uint32_t dst, uint32_t src, uint32_t header, 
   for (auto it2 = patched_mtx34_.begin(); !already_patched && it2 != patched_mtx34_.end(); ++it2)
     already_patched = std::memcmp(cur, it2->second.data(), 48) == 0;
   if (heap && !already_patched) {
-    if (const auto it = prev_mtx34_.find(at); it != prev_mtx34_.end()) {
+    if (const Mtx34* before = before34(at, cur)) {
       float out[3][4];
-      interp_mtx34(it->second, make_mtx34(cur), alpha_, out);
+      interp_mtx34(*before, make_mtx34(cur), alpha_, out);
       write_pica_mtx34_cmd(memory_, dst, header, out);
       ++mtx34_hits_;
       return true;
@@ -1348,9 +1439,9 @@ bool EngineInterp::write_mtx34_data(uint32_t dst, uint32_t src, uint32_t sp, uin
   for (auto it2 = patched_mtx34_.begin(); !already_patched && it2 != patched_mtx34_.end(); ++it2)
     already_patched = std::memcmp(cur, it2->second.data(), 48) == 0;
   if (heap && !already_patched) {
-    if (const auto it = prev_mtx34_.find(at); it != prev_mtx34_.end()) {
+    if (const Mtx34* before = before34(at, cur)) {
       float out[3][4];
-      interp_mtx34(it->second, make_mtx34(cur), alpha_, out);
+      interp_mtx34(*before, make_mtx34(cur), alpha_, out);
       write_pica_mtx34_data(memory_, dst, out);
       ++mtx34_hits_;
       return true;
@@ -1372,10 +1463,18 @@ bool EngineInterp::write_mtx44_cmd(uint32_t dst, uint32_t src, uint32_t header, 
   float cur[4][4];
   memory_.read(src, cur, sizeof cur);
   const bool heap = is_heap_addr(src, sp);
-  if (heap && noted()) {
-    Mtx44 m{};
-    std::memcpy(m.m, cur, sizeof cur);
-    curr_mtx44_[src] = m;
+  const auto find_in = [&](const std::vector<Mtx44>& all) {
+    return static_cast<size_t>(std::find_if(all.begin(), all.end(), [&](const Mtx44& m) { return std::memcmp(m.m, cur, sizeof cur) == 0; }) - all.begin());
+  };
+  size_t rank = 0;
+  if (heap) {
+    auto& sent = image_mtx44_[src];
+    if ((rank = find_in(sent)) == sent.size()) {
+      Mtx44 m{};
+      std::memcpy(m.m, cur, sizeof cur);
+      sent.push_back(m);
+      if (noted()) curr_mtx44_[src] = sent; // each image in exact_: the last one drawn
+    }
   }
   if (!placed()) {
     write_pica_mtx44_cmd(memory_, dst, header, cur);
@@ -1384,16 +1483,18 @@ bool EngineInterp::write_mtx44_cmd(uint32_t dst, uint32_t src, uint32_t header, 
   const auto pit = patched_mtx44_.find(src);
   const bool already_patched = pit != patched_mtx44_.end() && std::memcmp(cur, pit->second.data(), 64) == 0;
   if (heap && !already_patched) {
-    if (const auto it = prev_mtx44_.find(src); it != prev_mtx44_.end()) {
+    // one the step before had too stayed still, whatever came in before it
+    if (const auto it = prev_mtx44_.find(src); it != prev_mtx44_.end() && rank < it->second.size() && find_in(it->second) == it->second.size()) {
+      const Mtx44& prev = it->second[rank];
       float out[4][4];
       bool ok = true;
       for (int i = 0; i < 4 && ok; ++i)
         for (int k = 0; k < 4; ++k) {
-          if (!std::isfinite(cur[i][k]) || std::fabs(cur[i][k] - it->second.m[i][k]) > 5.0f) {
+          if (!std::isfinite(cur[i][k]) || std::fabs(cur[i][k] - prev.m[i][k]) > 5.0f) {
             ok = false;
             break;
           }
-          out[i][k] = it->second.m[i][k] + (cur[i][k] - it->second.m[i][k]) * alpha_;
+          out[i][k] = prev.m[i][k] + (cur[i][k] - prev.m[i][k]) * alpha_;
         }
       if (ok) {
         write_pica_mtx44_cmd(memory_, dst, header, out);
@@ -1406,7 +1507,9 @@ bool EngineInterp::write_mtx44_cmd(uint32_t dst, uint32_t src, uint32_t header, 
 }
 
 void EngineInterp::vsh_uniform_begin(uint32_t reg_idx, uint32_t vec4_count, uint32_t src_va, uint32_t sp, uint32_t lr) {
-  if (!active() || src_va < 0x00100000u || src_va >= 0x30000000u) return;
+  saved_vsh_.emplace_back(); // always one, for the vsh_uniform_end() that follows: nothing to put back when nothing moved
+  SavedBytes& sb = saved_vsh_.back();
+  if (!active() || src_va < 0x00100000u || src_va >= 0x38000000u) return;
   const bool is_m34 = (vec4_count == 3u);
   const bool is_m44 = (vec4_count == 4u);
   const bool is_pal = (vec4_count >= 6u && vec4_count <= 96u && (vec4_count % 3u) == 0u);
@@ -1421,10 +1524,8 @@ void EngineInterp::vsh_uniform_begin(uint32_t reg_idx, uint32_t vec4_count, uint
   if (is_m34) {
     float cur[3][4];
     memory_.read(src_va, cur, sizeof cur);
-    if (is_last_) {
-      curr_vsh_mtx34_[key] = make_mtx34(cur);
-      return;
-    }
+    if (noted()) curr_vsh_mtx34_[key] = make_mtx34(cur);
+    if (!placed()) return;
     const auto it = prev_vsh_mtx34_.find(key);
     if (it == prev_vsh_mtx34_.end()) {
       ++vsh_misses_;
@@ -1435,11 +1536,9 @@ void EngineInterp::vsh_uniform_begin(uint32_t reg_idx, uint32_t vec4_count, uint
     float out[3][4];
     interp_mtx34(it->second, make_mtx34(cur), alpha_, out);
     if (std::memcmp(out, cur, sizeof cur) == 0) return;
-    SavedBytes sb;
     sb.addr = src_va;
     sb.bytes.resize(sizeof cur);
     std::memcpy(sb.bytes.data(), cur, sizeof cur);
-    saved_vsh_.push_back(std::move(sb));
     memory_.write(src_va, out, sizeof out);
     return;
   }
@@ -1447,12 +1546,12 @@ void EngineInterp::vsh_uniform_begin(uint32_t reg_idx, uint32_t vec4_count, uint
   if (is_m44) {
     float cur[4][4];
     memory_.read(src_va, cur, sizeof cur);
-    if (is_last_) {
+    if (noted()) {
       Mtx44 m{};
       std::memcpy(m.m, cur, sizeof cur);
       curr_vsh_mtx44_[key] = m;
-      return;
     }
+    if (!placed()) return;
     const auto it = prev_vsh_mtx44_.find(key);
     if (it == prev_vsh_mtx44_.end()) {
       ++vsh_misses_;
@@ -1491,11 +1590,9 @@ void EngineInterp::vsh_uniform_begin(uint32_t reg_idx, uint32_t vec4_count, uint
     }
     if (!ok) return;
     if (std::memcmp(out, cur, sizeof cur) == 0) return;
-    SavedBytes sb;
     sb.addr = src_va;
     sb.bytes.resize(sizeof cur);
     std::memcpy(sb.bytes.data(), cur, sizeof cur);
-    saved_vsh_.push_back(std::move(sb));
     memory_.write(src_va, out, sizeof out);
     return;
   }
@@ -1505,7 +1602,7 @@ void EngineInterp::vsh_uniform_begin(uint32_t reg_idx, uint32_t vec4_count, uint
   const uint32_t nbytes = vec4_count * 16u;
   std::vector<float> cur_buf(vec4_count * 4u);
   memory_.read(src_va, cur_buf.data(), nbytes);
-  if (is_last_) {
+  if (noted()) {
     std::vector<Mtx34> bones(nbones);
     for (uint32_t i = 0; i < nbones; ++i) {
       float m[3][4];
@@ -1513,8 +1610,8 @@ void EngineInterp::vsh_uniform_begin(uint32_t reg_idx, uint32_t vec4_count, uint
       bones[i] = make_mtx34(m);
     }
     curr_vsh_pal_[key] = std::move(bones);
-    return;
   }
+  if (!placed()) return;
   const auto it = prev_vsh_pal_.find(key);
   if (it == prev_vsh_pal_.end() || it->second.size() != nbones) {
     ++vsh_misses_;
@@ -1531,23 +1628,229 @@ void EngineInterp::vsh_uniform_begin(uint32_t reg_idx, uint32_t vec4_count, uint
     std::memcpy(&out_buf[i * 12u], out_m, sizeof out_m);
   }
   if (!changed) return;
-  SavedBytes sb;
   sb.addr = src_va;
   sb.bytes.resize(nbytes);
   std::memcpy(sb.bytes.data(), cur_buf.data(), nbytes);
-  saved_vsh_.push_back(std::move(sb));
   memory_.write(src_va, out_buf.data(), nbytes);
+}
+
+// not one that went on: an emitter started again elsewhere, a scroll going round
+bool EngineInterp::jumps(float by, float before) {
+  return !(std::fabs(by) <= 4.0f * std::fabs(before) + (by * before < 0.0f ? 0.0f : 0.5f));
+}
+
+void EngineInterp::values_begin(uint32_t address, uint32_t count, uint32_t kind, uint32_t name) {
+  const bool colours = kind == 1u;
+  if (!active()) return;
+  if (kind == 3u) {
+    if (const uint32_t at = memory_.to_physical(address)) placed_arrays_.push_back({at, at + count * 4u});
+    return;
+  }
+  SavedBytes saved{}; // always one, for the vsh_uniform_end() that follows: nothing to put back when nothing moved
+  saved.addr = address;
+  if (count && count <= 64u && address >= 0x00100000u && address < 0x38000000u) {
+    uint64_t key = uint64_t{name ? name : address} << 32 | count;
+    if (name) key ^= (uint64_t{vsh_seq_[key]++} + 1u) * 0x9E3779B97F4A7C15ull; // a name's n-th in this image
+    std::vector<uint32_t> now(count);
+    memory_.read(address, now.data(), count * 4u);
+    const auto it = prev_values_.find(key);
+    const Values* before = it == prev_values_.end() ? nullptr : &it->second;
+    Values& kept = curr_values_[key];
+    const bool note = kept.words.empty() || noted();
+    if (note) kept.words = now, kept.moved.assign(count, 0.0f);
+    if (before) {
+      std::vector<uint32_t> out = now;
+      for (uint32_t i = 0; i < count; ++i) {
+        if (before->words[i] == now[i]) continue;
+        if (colours) {
+          uint32_t c = 0;
+          bool jumps = false;
+          for (uint32_t k = 0; k < 32u; k += 8u) {
+            const int a = before->words[i] >> k & 0xFF, b = now[i] >> k & 0xFF;
+            jumps |= std::abs(b - a) > 100;
+            c |= static_cast<uint32_t>(std::lround(a + (b - a) * alpha_)) << k;
+          }
+          if (!jumps) out[i] = c;
+          continue;
+        }
+        float a, b;
+        std::memcpy(&a, &before->words[i], 4), std::memcpy(&b, &now[i], 4);
+        float d = b - a;
+        if (kind == 2u && (!(std::isnormal(a) || a == 0.0f) || !(std::isnormal(b) || b == 0.0f))) continue;
+        if (kind == 0u && i % 4u == 3u) d -= std::round(d); // a scroll starts again from the other side of its texture
+        if (note) kept.moved[i] = d;
+        // on its way only when it went on as the step before: a texture animated by jumps from one of its pictures to
+        // the next would slide across them
+        if (kind == 2u ? jumps(d, before->moved[i]) : !(std::fabs(d) <= 0.125f) || std::fabs(d - before->moved[i]) > 0.5f * std::fabs(d)) continue;
+        const float v = b - d * (1.0f - alpha_);
+        std::memcpy(&out[i], &v, 4);
+      }
+      if (placed() && out != now) {
+        saved.bytes.resize(count * 4u);
+        std::memcpy(saved.bytes.data(), now.data(), count * 4u);
+        memory_.write(address, out.data(), count * 4u);
+        ++vsh_hits_;
+      }
+    }
+  }
+  saved_vsh_.push_back(std::move(saved));
+}
+
+// a list's particles (per words each: nn::eft's are 10 vec4) -> which of the step before's each one is, -1: none (just born). By what they
+// hold, not by their rank: new ones come in at the head and push the others along (A Link Between Worlds' snow, three a
+// step, each flake was blended with the one three places before). Each value counts by how far it is of its spread
+std::vector<int> EngineInterp::same_particles(const std::vector<uint32_t>& before, const std::vector<uint32_t>& now, uint32_t per) {
+  const int nb = static_cast<int>(before.size() / per), nn = static_cast<int>(now.size() / per);
+  std::vector<int> of(nn, -1);
+  if (per != 40u || nb < 4 || nn < 4) { // a ribbon's points, whose place along it is their rank; too few to tell apart
+    for (int k = 0; k < std::min(nb, nn); ++k) of[k] = k;
+    return of;
+  }
+  const auto value = [per](const std::vector<uint32_t>& v, int k, uint32_t w) { return std::bit_cast<float>(v[k * per + w]); };
+  std::vector<float> scale(per), shared(per); // shared: by how much what they have in common (the camera, their emitter) moved
+  for (uint32_t w = 0; w < per; ++w) {
+    float spread = 0.0f; // among the particles of a step: what all of them share (their emitter's) tells none apart
+    bool known = true;   // some words are never written: whatever the memory held
+    for (const auto* v : {&before, &now}) {
+      float lo = INFINITY, hi = -INFINITY;
+      for (int k = 0; k < static_cast<int>(v->size() / per); ++k) {
+        const float f = value(*v, k, w);
+        known = known && std::fabs(f) < 1e6f, lo = std::min(lo, f), hi = std::max(hi, f);
+      }
+      spread = std::max(spread, hi - lo);
+    }
+    scale[w] = known && spread > 1e-6f ? 1.0f / spread : 0.0f;
+    const auto middle = [&](const std::vector<uint32_t>& v) {
+      std::vector<float> all;
+      for (int k = 0; k < static_cast<int>(v.size() / per); ++k) all.push_back(value(v, k, w));
+      std::nth_element(all.begin(), all.begin() + all.size() / 2, all.end());
+      return all[all.size() / 2];
+    };
+    if (scale[w] > 0.0f) shared[w] = middle(now) - middle(before);
+  }
+  constexpr int reach = 32; // shortcut: up to 32 born or gone before it in a step, more are left at the step's place
+  constexpr float none = 1e9f;
+  std::vector<float> cost(size_t(nn) * (2 * reach + 1), none);
+  for (int k = 0; k < nn; ++k)
+    for (int b = std::max(0, k - reach); b <= std::min(nb - 1, k + reach); ++b) {
+      float c = 0.0f;
+      for (uint32_t w = 0; w < per; ++w) if (scale[w] > 0.0f) {
+        const float d = value(now, k, w) - value(before, b, w);
+        c += std::min(std::fabs(d), std::fabs(d - shared[w])) * scale[w];
+      }
+      cost[size_t(k) * (2 * reach + 1) + (b - k + reach)] = c;
+    }
+  int usual = 2 * reach + 1; // the second time, by how many places most of them moved counts too
+  for (int pass = 0; pass < 2; ++pass) {
+    const auto at = [&](int k, int b) {
+      return cost[size_t(k) * (2 * reach + 1) + (b - k + reach)] - (b - k + reach == usual ? 0.2f : 0.0f);
+    };
+    std::vector<int> back(nb, -1);
+    std::fill(of.begin(), of.end(), -1);
+    for (int k = 0; k < nn; ++k)
+      for (int b = std::max(0, k - reach); b <= std::min(nb - 1, k + reach); ++b) {
+        if (of[k] < 0 || at(k, b) < at(k, of[k])) of[k] = b;
+        if (back[b] < 0 || at(k, b) < at(back[b], b)) back[b] = k;
+      }
+    int moved[2 * reach + 1] = {};
+    for (int k = 0; k < nn; ++k) {
+      if (of[k] >= 0 && (back[of[k]] != k || at(k, of[k]) > 1.0f)) { // far, unwritten words among them: kept when all the others are much farther
+        const int b = of[k];
+        bool alone = back[b] == k && at(k, b) <= 4.0f;
+        for (int o = std::max(0, k - reach); alone && o <= std::min(nb - 1, k + reach); ++o) alone = o == b || at(k, o) >= 2.5f * at(k, b);
+        for (int o = std::max(0, b - reach); alone && o <= std::min(nn - 1, b + reach); ++o) alone = o == k || at(o, b) >= 2.5f * at(k, b);
+        if (!alone) of[k] = -1;
+      }
+      if (of[k] >= 0) ++moved[of[k] - k + reach];
+    }
+    usual = static_cast<int>(std::max_element(moved, moved + 2 * reach + 1) - moved);
+  }
+  return of;
+}
+
+void EngineInterp::effect_list(uint32_t address, uint32_t bytes) {
+  if (!active() || !in_frame_ || bytes < 8u || bytes > 0x40000u || address < 0x00100000u || address >= 0x38000000u) return;
+  if (!effect_lists_.insert(address).second) return; // drawn twice in an image: placed already
+  const uint32_t n = bytes / 4u;
+  std::vector<uint32_t> ws(n);
+  memory_.read(address, ws.data(), n * 4u);
+  struct Sent { std::vector<uint32_t> at, now; }; // float32 uniforms: where in the list, and their words
+  std::vector<Sent> sent; // since the last draw, one an upload
+  std::map<std::pair<uint64_t, uint32_t>, Sent> all; // by what draws them (its vertices, its indices) and words each
+  uint32_t vr[0x30] = {};
+  bool f32 = false, moved_any = false;
+  for (uint32_t i = 0; i + 2u <= n;) {
+    const uint32_t hdr = ws[i + 1u], reg = hdr & 0xFFFFu, extra = hdr >> 20 & 0xFFu;
+    if (reg >= 0x300u || i + 2u + extra > n) break;
+    for (uint32_t k = 0; k <= extra; ++k) {
+      const uint32_t r = hdr >> 31 ? reg + k : reg, where = k ? i + 1u + k : i, v = ws[where];
+      if (r == 0x2C0u) {
+        f32 = v >> 31;
+        if (f32) sent.emplace_back();
+      } else if (r >= 0x2C1u && r <= 0x2C8u && f32 && !sent.empty()) sent.back().at.push_back(where), sent.back().now.push_back(v);
+      else if (r >= 0x200u && r < 0x22Eu && (hdr >> 16 & 0xFu)) vr[r - 0x200u] = v;
+      else if (r == 0x22Eu || r == 0x22Fu) {
+        const uint64_t drawn = (uint64_t{vr[0x00]} << 32 | vr[0x03]) * 0x9E3779B97F4A7C15ull ^ vr[r == 0x22Fu ? 0x27 : 0x2A];
+        for (Sent& one : sent) {
+          if (one.now.empty()) continue;
+          Sent& to = all[{drawn, static_cast<uint32_t>(one.now.size())}];
+          to.at.insert(to.at.end(), one.at.begin(), one.at.end());
+          to.now.insert(to.now.end(), one.now.begin(), one.now.end());
+        }
+        sent.clear();
+      }
+    }
+    i += 2u + extra;
+    i += i & 1u;
+  }
+  std::vector<uint32_t> out = ws;
+  for (const auto& [by, those] : all) {
+    const uint32_t per = by.second;
+    uint64_t key = by.first ^ uint64_t{per} * 0xC2B2AE3D27D4EB4Full;
+    key ^= (uint64_t{vsh_seq_[key]++} + 1u) * 0xD6E8FEB86659FD93ull;
+    const auto it = prev_effects_.find(key);
+    const Values* before = it != prev_effects_.end() ? &it->second : nullptr;
+    Values& kept = curr_effects_[key];
+    if (kept.words != those.now) { // once a step: its images draw the same list
+      kept.words = those.now, kept.moved.assign(those.now.size(), 0.0f);
+      kept.of = before ? same_particles(before->words, those.now, per) : std::vector<int>(those.now.size() / per, -1);
+    }
+    // an emitter's settings (how its texture is cut among them) or a ribbon's point, known by rank alone: one word that
+    // jumped and it is another's, an emitter born or gone before it; blended, their textures slid from cut to cut
+    std::vector<bool> other(those.now.size() / per);
+    for (size_t w = 0; before && per != 40u && w < those.now.size() / per * per; ++w) {
+      if (kept.of[w / per] < 0) continue;
+      const size_t was = size_t(kept.of[w / per]) * per + w % per;
+      const float a = std::bit_cast<float>(before->words[was]), b = std::bit_cast<float>(those.now[w]);
+      if (std::isfinite(a) && std::isfinite(b) && (jumps(b - a, before->moved[was]) || (before->moved[was] == 0.0f && std::fabs(b - a) > 0.125f))) other[w / per] = true;
+    }
+    for (size_t w = 0; before && w < those.now.size(); ++w) {
+      const int from = kept.of[w / per];
+      if (from < 0) continue;
+      const size_t was = size_t(from) * per + w % per;
+      const float a = std::bit_cast<float>(before->words[was]), b = std::bit_cast<float>(those.now[w]);
+      if (before->words[was] == those.now[w] || !(std::isnormal(a) || a == 0.0f) || !(std::isnormal(b) || b == 0.0f)) continue;
+      const float d = b - a;
+      kept.moved[w] = d;
+      if (other[w / per] || jumps(d, before->moved[was])) continue;
+      // a particle's place in its texture's pictures: from one to the next at once, as in values_begin()
+      if (per == 40u && (w % per == 10u || w % per == 11u) && (std::fabs(d) > 0.125f || std::fabs(d - before->moved[was]) > 0.5f * std::fabs(d))) continue;
+      out[those.at[w]] = std::bit_cast<uint32_t>(b - d * (1.0f - alpha_));
+      moved_any = true;
+    }
+  }
+  if (placed() && moved_any) patch_ram(address, out.data(), n * 4u), ++cpu_ptcl_hits_;
 }
 
 void EngineInterp::vsh_uniform_end() {
   if (saved_vsh_.empty()) return;
   const SavedBytes& sb = saved_vsh_.back();
-  memory_.write(sb.addr, sb.bytes.data(), static_cast<uint32_t>(sb.bytes.size()));
+  if (!sb.bytes.empty()) memory_.write(sb.addr, sb.bytes.data(), static_cast<uint32_t>(sb.bytes.size()));
   saved_vsh_.pop_back();
 }
 
 void EngineInterp::vsh_record_baked(uint32_t cmd_dst, uint32_t reg_idx, uint32_t vec4_count, uint32_t src_va, uint32_t sp, uint32_t lr) {
-  if (!enabled() || in_frame_ || cmd_dst < 0x14000000u || src_va < 0x00100000u || src_va >= 0x30000000u) return;
+  if (!enabled() || in_frame_ || cmd_dst < 0x14000000u || src_va < 0x00100000u || src_va >= 0x38000000u) return;
   const bool is_m34 = (vec4_count == 3u);
   const bool is_m44 = (vec4_count == 4u);
   const bool is_pal = (vec4_count >= 6u && vec4_count <= 96u && (vec4_count % 3u) == 0u);
@@ -1616,6 +1919,79 @@ void EngineInterp::vsh_record_baked(uint32_t cmd_dst, uint32_t reg_idx, uint32_t
   building_baked_pal_[key] = std::move(bones);
 }
 
+// CTRN_STUCK=n (a test): what the lists send that moves from one step to the next but never between two images of a
+// step, every n steps: register (uniforms: cXX, and how many words), how many draws of it, and one of them (its place in
+// the list, the values before and after)
+void EngineInterp::stuck_values(uint32_t phys, uint32_t size) const {
+  static const int every = std::atoi(std::getenv("CTRN_STUCK"));
+  struct Seen { std::vector<uint32_t> words, before; uint64_t image = 0, tick = 0; uint32_t within = 0, across = 0, at = 0; };
+  static std::unordered_map<uint64_t, Seen> seen;
+  static std::unordered_map<uint64_t, uint32_t> rank;
+  static uint64_t image = 0, told = 0;
+  if (cmdlist_pass_idx_ == 0) {
+    rank.clear(), ++image;
+    if (ticks_ >= told + every) {
+      struct Sum { uint32_t stuck = 0, moving = 0; const Seen* one = nullptr; };
+      std::map<std::pair<uint32_t, uint32_t>, Sum> sums;
+      for (const auto& [k, v] : seen) {
+        Sum& t = sums[{static_cast<uint32_t>(k >> 44), static_cast<uint32_t>(v.words.size())}];
+        if (v.across >= 3 && !v.within) { if (!t.stuck++ || v.across > t.one->across) t.one = &v; }
+        else t.moving += v.within != 0;
+      }
+      std::printf("[stuck] steps %llu to %llu\n", static_cast<unsigned long long>(told), static_cast<unsigned long long>(ticks_));
+      for (const auto& [k, t] : sums) {
+        if (!t.stuck) continue;
+        std::printf("[stuck]   %s%03x %3u words: %u stuck, %u moving; %08x x%u:", k.first & 0x1000u ? "c" : " ", k.first & 0xFFFu, k.second, t.stuck, t.moving, t.one->at, t.one->across);
+        for (size_t w = 0, n = 0; w < t.one->words.size() && n < 6; ++w) {
+          if (t.one->words[w] == t.one->before[w]) continue;
+          float a, b;
+          std::memcpy(&a, &t.one->before[w], 4), std::memcpy(&b, &t.one->words[w], 4), ++n;
+          if (k.first & 0x1000u) std::printf(" [%zu] %.4g>%.4g", w, a, b);
+          else std::printf(" [%zu] %08x>%08x", w, t.one->before[w], t.one->words[w]);
+        }
+        std::printf("\n");
+      }
+      std::fflush(stdout);
+      seen.clear(), told = ticks_;
+    }
+  }
+  uint32_t tex = 0, uniform = 0, cb_size[2] = {}, cb_addr[2] = {};
+  for (uint32_t jumps = 0; jumps < 4096u && size >= 8u && size <= 0x400000u; ++jumps) {
+    const uint32_t n = size / 4u;
+    const uint8_t* raw = memory_.physical(phys, n * 4u);
+    if (!raw) return;
+    const auto word = [&](uint32_t i) { uint32_t v; std::memcpy(&v, raw + i * 4u, 4); return v; };
+    uint32_t next = 0, next_size = 0;
+    for (uint32_t i = 0; i + 2u <= n && !next_size;) {
+      const uint32_t hdr = word(i + 1u), reg = hdr & 0xFFFFu, extra = hdr >> 20 & 0xFFu;
+      if (reg >= 0x300u || i + 2u + extra > n) return;
+      std::vector<uint32_t> values(extra + 1u);
+      for (uint32_t k = 0; k <= extra; ++k) {
+        const uint32_t r = hdr >> 31 ? reg + k : reg, v = values[k] = k ? word(i + 1u + k) : word(i);
+        if (r == 0x085u) tex = v;
+        else if (r == 0x2C0u) uniform = v & 0xFFu;
+        else if (r == 0x238u || r == 0x239u) cb_size[r - 0x238u] = (v & 0x1FFFFFu) * 8u;
+        else if (r == 0x23Au || r == 0x23Bu) cb_addr[r - 0x23Au] = (v & 0x1FFFFFFFu) * 8u;
+        else if (r == 0x23Cu || r == 0x23Du) next = cb_addr[r - 0x23Cu], next_size = cb_size[r - 0x23Cu];
+      }
+      if ((reg < 0x200u || reg == 0x232u || reg == 0x233u || reg == 0x2C1u || (reg == 0x2C0u && extra)) && reg != 0x085u && reg != 0x095u && reg != 0x09Du) {
+        const uint32_t name = reg >= 0x2C0u ? 0x1000u | uniform : reg;
+        const uint64_t kind = uint64_t{name} << 44 | (uint64_t{tex} & 0xFFFFFFFu) << 12;
+        Seen& s = seen[kind | std::min(rank[kind]++, 4095u)];
+        if (s.image + 1u == image && s.words.size() == values.size() && s.words != values) {
+          ++(s.tick == ticks_ ? s.within : s.across);
+          if (s.tick != ticks_) s.before = s.words, s.at = phys + i * 4u;
+        }
+        s.words = std::move(values), s.image = image, s.tick = ticks_;
+      }
+      i += 2u + extra;
+      i += i & 1u;
+    }
+    if (!next_size) return;
+    phys = next, size = next_size;
+  }
+}
+
 bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
   saved_cmdlist_spans_.clear();
   saved_cmdlist_blob_.clear();
@@ -1629,6 +2005,8 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
   }
   if (!active() || !cmdlist_mode_ || size < 8u || size > 4u * 1024u * 1024u) return false;
 
+  static const bool stuck = std::getenv("CTRN_STUCK") != nullptr;
+  if (stuck) stuck_values(phys_addr, size);
   const uint32_t pass = cmdlist_pass_idx_++;
   // CTRN_INTERP_VEC: what of it is blended, a mask (default 5): 1 the 1-2 vec4 uniforms, 2 the combiner and blend colours
   // (off: paired by place they took another object's, A Link Between Worlds' castle darker between two steps than at
@@ -1722,13 +2100,10 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
     ++cmdlist_patched_;
   };
 
-  // FAST PATH for pure GPU-replayed command lists on sub = 1..K-1:
-  // ONLY used when pure_replay_ is true (command list bytes are immutable across sub-frames).
-  // CPU-rebuilt command lists (OoT3D, MM3D, etc.) always run the full scan and record curr_cl_* on is_last_.
-  // the same with native 51's mode 10 for the images before the step's own when the game drew each at the same place
+  // FAST PATH: native 51's mode 10, for the images before the step's own when the game drew each at the same place
   // (Super Pokemon Rumble: each put there before it runs): the same list but the matrices the natives placed, the
   // first image's scan done again at each cost 0.4 ms (the step's own, elsewhere, is scanned in full as before)
-  if ((pure_replay_ || (placed_by_step_ && !is_last_)) && cur_sub_idx_ > 0u && pass < pass_cache_.size()) {
+  if (placed_by_step_ && !is_last_ && cur_sub_idx_ > 0u && pass < pass_cache_.size()) {
     const PassCache& pc = pass_cache_[pass];
     if (pc.valid && pc.phys_addr == phys_addr && pc.size == size) {
       if (!placed()) return false; // curr_cl_* already recorded on sub == 0, alpha == 1.0 needs no patch
@@ -1784,12 +2159,11 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
   }
 
   // FULL SCAN PATH:
-  // - In pure_replay_ mode: runs on sub == 0 to build pass_cache_ and populate curr_cl_* once per tick.
-  // - In CPU-rebuilt mode (OoT3D, MM3D, etc.): runs on every sub-frame and records curr_cl_* ONLY on is_last_.
+  // - Runs on every image and records curr_cl_* ONLY on is_last_.
   // - With mode 10 (placed_by_step_): on the first image before the step's own, for the images after it at the same
   //   place; the step's values recorded from the step's own list only (is_last_), as before.
-  const bool build_cache = (pure_replay_ || placed_by_step_) && !is_last_ && cur_sub_idx_ == 0u;
-  const bool record_curr = is_last_ || (build_cache && pure_replay_);
+  const bool build_cache = placed_by_step_ && !is_last_ && cur_sub_idx_ == 0u;
+  const bool record_curr = is_last_;
   const uint32_t patch_start = static_cast<uint32_t>(active_cmd_patches_.size());
   uint32_t hits_in_pass = 0;
 
@@ -1815,6 +2189,9 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
   };
   static thread_local std::vector<MovedM34> moved_m34;
   moved_m34.clear();
+  // the earlier ones found again as they were (a matrix that did not move): no other's to take (below)
+  static thread_local std::vector<uint64_t> kept_m34;
+  kept_m34.clear();
 
   auto is_affine_row3 = [](const float r[4]) {
     return std::fabs(r[0]) < 1e-4f && std::fabs(r[1]) < 1e-4f && std::fabs(r[2]) < 1e-4f &&
@@ -1854,6 +2231,8 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
       }
       if (!nfloats || size > stride) continue;
       const uint32_t phys = base + (vr[0x03 + l * 3u] & 0x0FFFFFFFu);
+      // placed by the game's override already (native 82, kind 3): blended again, its pictures moved by the square of the time
+      if (std::any_of(placed_arrays_.begin(), placed_arrays_.end(), [&](const auto& a) { return phys < a.second && phys + stride * (indexed ? 1u : vr[0x2A] + 1u) > a.first; })) continue;
       const uint64_t key = draw_key ^ (uint64_t{l + 1u} * 0xD6E8FEB86659FD93ull);
       const VtxSnap* prev = prev_cl_vtx_.find(key);
       if (!prev || prev->sig != sig) {
@@ -1889,7 +2268,9 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
       const uint32_t samples = std::min(nverts, 32u);
       for (uint32_t s = 0; s < samples; ++s) {
         const uint8_t* p = cur + uint64_t{s} * nverts / samples * stride;
-        for (uint32_t b = 0; b < size; ++b) h = (h ^ p[b]) * 0x100000001B3ull;
+        uint32_t b = 0; // by words (a quarter of the multiplies): only ever compared with itself a step later
+        for (uint32_t w; b + 4u <= size; b += 4u) std::memcpy(&w, p + b, 4), h = (h ^ w) * 0x100000001B3ull;
+        for (; b < size; ++b) h = (h ^ p[b]) * 0x100000001B3ull;
       }
       const bool moved = prev->phys != phys || (prev->hash && prev->hash != h);
       if (g_moved_dbg_on && record_curr) ++g_moved_dbg[6u << 8 | (prev->phys != phys ? 2u : moved ? 1u : 0u)][0];
@@ -2024,7 +2405,7 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
       // the texture combiner stages' constant colours and the blend colour (fades, flashes, tints: RGBA8), each on its
       // way between the steps as the 1-2 vec4 uniforms below; a channel that jumps leaves the colour at the step's.
       // Off by default (CTRN_INTERP_VEC).
-      if ((vec_mask & 2) && (!palettes_only_ || but_matrices_) && ((hdr >> 16) & 0xFu) == 0xFu && reg <= 0x103u && last_reg >= 0x0C3u) {
+      if ((vec_mask & 2) && !arrays_only_ && (!palettes_only_ || but_matrices_) && ((hdr >> 16) & 0xFu) == 0xFu && reg <= 0x103u && last_reg >= 0x0C3u) {
         for (uint32_t k = 0; k <= extra; ++k) {
           const uint32_t r = consec ? reg + k : reg;
           if (r != 0x0C3u && r != 0x0CBu && r != 0x0D3u && r != 0x0DBu && r != 0x0F3u && r != 0x0FBu && r != 0x103u) continue;
@@ -2075,7 +2456,10 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
           else vr[r - 0x200u] = (vr[r - 0x200u] & ~bits) | ((k ? ws[i + 1u + k] : first) & bits);
         }
       }
-      if (reg == 0x2C0u) {
+      // a command writing 0x2C0 on to 0x2C1.. (consecutive): the index, then the data (Donkey Kong Country Returns 3D's
+      // [index, 0x804F02C0, a vec4] for each row of its matrices): the data as a write of 0x2C1
+      const bool lead = reg == 0x2C0u && consec && extra >= 3u && extra <= 8u;
+      if (reg == 0x2C0u && !lead) {
         cur_f32 = (first >> 31) != 0;
         cur_reg = first & 0xFFu;
       } else if (reg == 0x22Eu || reg == 0x22Fu) {
@@ -2094,17 +2478,20 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
           }
         }
         if (jumped) break;
-      } else if (reg >= 0x2C1u && reg <= 0x2C8u && (!consec || (reg + extra <= 0x2C8u))) {
-        const uint32_t nwords = extra + 1u;
+      } else if (lead || (reg >= 0x2C1u && reg <= 0x2C8u && (!consec || (reg + extra <= 0x2C8u)))) {
+        if (lead) cur_f32 = (first >> 31) != 0, cur_reg = first & 0xFFu;
+        const uint32_t nwords = lead ? extra : extra + 1u;
+        const uint32_t dfirst = lead ? ws[i + 2u] : first; // the data's first word; word k after it at ws[dbase + k]
+        const uint32_t dbase = lead ? i + 2u : i + 1u;
         const bool is_f24 = !cur_f32;
         const uint32_t wpr = is_f24 ? 3u : 4u;
         const uint32_t nvec4 = (nwords % wpr == 0u) ? (nwords / wpr) : 0u;
-        const bool mtx_ours = !palettes_only_ || (but_matrices_ && !placed_at_.count(cur_phys + static_cast<uint32_t>(i * 4u)));
+        const bool mtx_ours = !palettes_only_ || (but_matrices_ && !vectors_only_ && !placed_at_.count(cur_phys + static_cast<uint32_t>(i * 4u)));
         const bool is_m34 = mtx_ours && (nvec4 == 3u);
         const bool is_m44 = mtx_ours && (nvec4 == 4u);
-        const bool is_pal = (nvec4 >= 6u && nvec4 <= 96u && (nvec4 % 3u) == 0u);
-        const bool is_vec = (!palettes_only_ || but_matrices_) && (vec_mask & 1) && (nvec4 == 1u || nvec4 == 2u);
-        const bool is_blk = (!palettes_only_ || but_matrices_) && (vec_mask & 4) && !is_f24 && nvec4 >= 5u && nvec4 <= 32u && !is_pal;
+        const bool is_pal = !vectors_only_ && (nvec4 >= 6u && nvec4 <= 96u && (nvec4 % 3u) == 0u);
+        const bool is_vec = !arrays_only_ && (!palettes_only_ || but_matrices_) && (vec_mask & 1) && (nvec4 == 1u || nvec4 == 2u);
+        const bool is_blk = !arrays_only_ && (!palettes_only_ || but_matrices_) && (vec_mask & 4) && !is_f24 && nvec4 >= 5u && nvec4 <= 32u && !is_pal;
         if (g_moved_dbg_on && build_cache && !(is_m34 || is_m44 || is_pal || is_vec || is_blk)) ++g_moved_dbg[4u << 8 | (nwords & 0xFFu)][1];
         if (is_m34 || is_m44 || is_pal || is_vec || is_blk) {
           // Key by (pass, cur_reg, nvec4, texture_addresses, per-texture ordinal) — NOT draw_idx!
@@ -2115,15 +2502,15 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
             base_key = (base_key ^ (address & 0x0FFFFFFFu)) * 0x9E3779B97F4A7C15ull;
           const uint32_t ord = cl_seq_.next_seq(base_key);
           const uint64_t key = base_key ^ (uint64_t{ord} * 0x9E3779B97F4A7C15ull);
-          const uint32_t phys_w0 = cur_phys + static_cast<uint32_t>(i * 4u);
-          const uint32_t phys_rest = cur_phys + static_cast<uint32_t>((i + 2u) * 4u);
+          const uint32_t phys_w0 = cur_phys + static_cast<uint32_t>((lead ? dbase : dbase - 1u) * 4u);
+          const uint32_t phys_rest = cur_phys + static_cast<uint32_t>((dbase + 1u) * 4u);
 
           auto decode_rows = [&](float* out_rows) {
             if (is_f24) {
               for (uint32_t r = 0; r < nvec4; ++r) {
-                const uint32_t s0 = (r == 0u) ? first : ws[i + 1u + r * 3u];
-                const uint32_t s1 = ws[i + 1u + r * 3u + 1u];
-                const uint32_t s2 = ws[i + 1u + r * 3u + 2u];
+                const uint32_t s0 = (r == 0u) ? dfirst : ws[dbase + r * 3u];
+                const uint32_t s1 = ws[dbase + r * 3u + 1u];
+                const uint32_t s2 = ws[dbase + r * 3u + 2u];
                 out_rows[r * 4u + 0u] = decode_f24(s2 & 0xFFFFFFu);
                 out_rows[r * 4u + 1u] = decode_f24(((s1 & 0xFFFFu) << 8) | (s2 >> 24));
                 out_rows[r * 4u + 2u] = decode_f24(((s0 & 0xFFu) << 16) | (s1 >> 16));
@@ -2134,7 +2521,7 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
             for (uint32_t r = 0; r < nvec4; ++r) {
               for (uint32_t c = 0; c < 4u; ++c) {
                 const uint32_t widx = r * 4u + (3u - c);
-                const uint32_t w = (widx == 0u) ? first : ws[i + 1u + widx];
+                const uint32_t w = (widx == 0u) ? dfirst : ws[dbase + widx];
                 std::memcpy(&out_rows[r * 4u + c], &w, 4);
               }
             }
@@ -2146,6 +2533,7 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
             const Mtx34* prev = !is_last_ ? prev_cl_mtx34_.find(key) : nullptr;
             if (prev && std::memcmp(prev->m, cur, sizeof cur) == 0) {
               // Static matrix: copy already-decomposed Mtx34 directly into curr_cl_mtx34_ (0 decompose!)
+              kept_m34.push_back(key);
               ++cmdlist_hits_;
               ++hits_in_pass;
               if (record_curr) curr_cl_mtx34_.emplace_or_assign(key, *prev);
@@ -2394,6 +2782,14 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
     auto earlier = [&](uint64_t base, int ord) -> const Mtx34* {
       return ord < 0 ? nullptr : prev_cl_mtx34_.find(base ^ (uint64_t(static_cast<uint32_t>(ord)) * kOrd));
     };
+    std::sort(kept_m34.begin(), kept_m34.end());
+    // one of another order: not one still there as it was (an object appearing next to one that stayed: Gates to
+    // Infinity's dungeon, a new one drawn sliding from the next square, a dark streak)
+    auto earlier_free = [&](uint64_t base, int ord) -> const Mtx34* {
+      return ord < 0 || std::binary_search(kept_m34.begin(), kept_m34.end(), base ^ (uint64_t(static_cast<uint32_t>(ord)) * kOrd))
+                 ? nullptr
+                 : earlier(base, ord);
+    };
     auto apart = [](const float a[3][4], const float b[3][4], const float* less = nullptr) {
       const float dx = a[0][3] - b[0][3] - (less ? less[0] : 0.0f), dy = a[1][3] - b[1][3] - (less ? less[1] : 0.0f),
                   dz = a[2][3] - b[2][3] - (less ? less[2] : 0.0f);
@@ -2439,7 +2835,7 @@ bool EngineInterp::cmdlist_begin(uint32_t phys_addr, uint32_t size) {
           float best = INFINITY;
           int best_ord = 0;
           for (int k = -8; k <= 8; ++k)
-            if (const Mtx34* other = earlier(base, static_cast<int>(m.ord) + k))
+            if (const Mtx34* other = earlier_free(base, static_cast<int>(m.ord) + k))
               if (const float d = apart(m.cur, other->m); d < best) prev = other, best = d, best_ord = static_cast<int>(m.ord) + k;
           if (prev && best > 0.25f * room(base, best_ord, *prev)) prev = nullptr;
           for (size_t o = n > from + 16 ? n - 16 : from; prev && o < to && o <= n + 16; ++o) // another that moved (of the places around) is nearer to it: theirs
@@ -2490,6 +2886,20 @@ void EngineInterp::cmdlist_end() {
   }
   saved_cmdlist_spans_.clear();
   saved_cmdlist_blob_.clear();
+}
+
+std::shared_ptr<EngineInterp::Restore> EngineInterp::cmdlist_take() {
+  auto r = std::make_shared<Restore>();
+  r->spans.reserve(saved_cmdlist_spans_.size());
+  for (const auto& s : saved_cmdlist_spans_) r->spans.push_back({s.phys, s.offset, s.size});
+  r->blob.swap(saved_cmdlist_blob_);
+  saved_cmdlist_spans_.clear();
+  return r;
+}
+
+void EngineInterp::cmdlist_restore(const Restore& r) {
+  for (auto it = r.spans.rbegin(); it != r.spans.rend(); ++it)
+    if (uint8_t* ptr = memory_.physical((*it)[0], (*it)[2])) std::memcpy(ptr, r.blob.data() + (*it)[1], (*it)[2]);
 }
 
 void EngineInterp::report() const {

@@ -109,7 +109,7 @@ Bug reports are welcome: give the game, its region, and the crash report.
 
 ## Using the release
 
-1. Install, once: Python 3 (in the PATH) and LLVM (clang, in `C:\Program Files\LLVM`).
+1. Unzip it anywhere: nothing to install. Python, clang (LLVM) and the Visual C++ runtime are in the zip.
 2. Run `ctrnative_menu.exe`. On the first launch it asks for the folder holding your
    decrypted ROMs (.3ds/.cci), or keeps the `jeux` folder next to it. The settings'
    "ROM" button (L / F3) changes it later.

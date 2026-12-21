@@ -274,7 +274,10 @@ std::array<uint8_t, Aac::kMessage> Aac::answer(Memory& memory, const uint8_t* re
     if (!decoder_->decode(f, frame, pcm)) std::printf("[dsp] an AAC frame did not decode\n");
     at += frame;
   }
-  if (pcm.empty() || !channels) return answer;
+  if (!channels) return answer;
+  // a decoder gives nothing for a stream's first frame: the header's rate and channels all the same, a frame of silence.
+  // Answered as a failure (48 kHz, stereo), Fire Emblem Echoes took its mono voices for stereo and stopped for good
+  if (pcm.empty()) pcm.assign(size_t{1024} * channels, 0);
   if (static bool said = false; !said) { // once: that the music decodes, and is not silence
     int peak = 0;
     for (int16_t v : pcm) peak = std::max(peak, std::abs(static_cast<int>(v)));

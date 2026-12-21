@@ -1,11 +1,8 @@
 ctrnative : des jeux Nintendo 3DS sur PC, nativement, sans émulateur
 =====================================================================
 
-Il faut, une seule fois :
-  - Python 3 (python.org ou Microsoft Store), dans le PATH ;
-  - LLVM (clang), dans C:\Program Files\LLVM : https://github.com/llvm/llvm-project/releases
+Rien à installer : Python, clang et le runtime Visual C++ sont dans ce dossier (python, llvm).
 
-Puis :
   1. Lancez ctrnative_menu.exe. Au premier lancement, il demande le dossier de vos ROM déchiffrées (.3ds ou .cci),
      ou garde le dossier « jeux » à côté de ce fichier. Seulement des copies de cartouches que vous possédez : rien
      d'un jeu n'est fourni ici. Le dossier se change ensuite dans les réglages (bouton « ROM », L / F3).
@@ -24,6 +21,9 @@ amiibo (fichier .bin) ; la flèche gauche le retire. Ce qu'un jeu y écrit est g
 %LOCALAPPDATA%\ctrnative\user\amiibo : votre fichier n'est jamais modifié. Le dialogue s'ouvre dans le
 dossier « amiibo » à côté de ce fichier, un bon endroit pour vos dumps ; il se change dans les réglages du menu
 (bouton « amiibo », R / F4).
+La première fois qu'un amiibo est posé, son image est récupérée sur Internet (AmiiboAPI, sur GitHub) et gardée dans
+%LOCALAPPDATA%\ctrnative\amiibo\images ; seul son modèle est demandé. Votre propre image à côté du .bin, sous le
+même nom (.png), passe avant. CTRN_NO_AMIIBO_PICTURES=1 : jamais d'Internet.
 
 Mods : touche L (manette) ou F3 dans le menu. Les mods du jeu choisi sur GameBanana, les plus téléchargés
 d'abord, chacun avec son image et sa description : A en installe un (archive vérifiée par GameBanana, sans

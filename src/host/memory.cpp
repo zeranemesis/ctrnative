@@ -1,4 +1,7 @@
 #include "memory.hpp"
+#include "savestate.hpp"
+
+#include <vector>
 
 #include <cstdio>
 #include <cstdlib>
@@ -22,8 +25,9 @@ namespace {
 constexpr uint32_t kPages = 1u << 20;                 // 4 GiB of 4 KiB pages
 constexpr uint64_t kSpace = (1ull << 32) + 0x10000;   // and 64 KiB past them, for a span near the end
 // the section: FCRAM, VRAM, DSP RAM, AXI, the GPU's registers one after another
-constexpr uint32_t kVramAt = Memory::kFcramSize, kDspAt = kVramAt + Memory::kVramSize, kAxiAt = kDspAt + Memory::kDspRamSize,
-                   kGpuIoAt = kAxiAt + Memory::kAxiSize, kSectionSize = kGpuIoAt + Memory::kGpuIoSize;
+const uint32_t& kVramAt = Memory::fcram_size;
+constexpr uint32_t kDspPast = Memory::kVramSize, kAxiPast = kDspPast + Memory::kDspRamSize, kGpuIoPast = kAxiPast + Memory::kAxiSize,
+                   kSectionPast = kGpuIoPast + Memory::kGpuIoSize;
 
 const Memory* the_memory = nullptr; // one process, for the fault handler
 
@@ -64,18 +68,18 @@ Memory::Memory() : reads_(new uint8_t*[kPages]()), writes_(new uint8_t*[kPages](
 #if defined(_WIN32)
   base_ = static_cast<uint8_t*>(
       VirtualAlloc2(nullptr, nullptr, kSpace, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, nullptr, 0));
-  HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, kSectionSize, nullptr);
+  HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, kVramAt + kSectionPast, nullptr);
   if (!base_ || !section) fail("reserving the guest's memory", 0);
   handle_ = reinterpret_cast<intptr_t>(section);
-  section_ = static_cast<uint8_t*>(MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, kSectionSize));
+  section_ = static_cast<uint8_t*>(MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, kVramAt + kSectionPast));
   if (!section_) fail("mapping physical memory", 0);
   AddVectoredExceptionHandler(1, on_fault);
 #else
   base_ = static_cast<uint8_t*>(mmap(nullptr, kSpace, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0));
   const int fd = static_cast<int>(syscall(SYS_memfd_create, "ctrnative", 0));
-  if (base_ == MAP_FAILED || fd < 0 || ftruncate(fd, kSectionSize) != 0) fail("reserving the guest's memory", 0);
+  if (base_ == MAP_FAILED || fd < 0 || ftruncate(fd, kVramAt + kSectionPast) != 0) fail("reserving the guest's memory", 0);
   handle_ = fd;
-  section_ = static_cast<uint8_t*>(mmap(nullptr, kSectionSize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
+  section_ = static_cast<uint8_t*>(mmap(nullptr, kVramAt + kSectionPast, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
   if (section_ == MAP_FAILED) fail("mapping physical memory", 0);
   struct sigaction action = {};
   action.sa_sigaction = on_fault;
@@ -87,11 +91,11 @@ Memory::Memory() : reads_(new uint8_t*[kPages]()), writes_(new uint8_t*[kPages](
 }
 
 int64_t Memory::section_offset(uint32_t address) {
-  if (address - kFcram < kFcramSize) return address - kFcram;
+  if (address - kFcram < fcram_size) return address - kFcram;
   if (address - kVram < kVramSize) return kVramAt + (address - kVram);
-  if (address - kDspRam < kDspRamSize) return kDspAt + (address - kDspRam);
-  if (address - kAxi < kAxiSize) return kAxiAt + (address - kAxi);
-  if (address - kGpuIo < kGpuIoSize) return kGpuIoAt + (address - kGpuIo);
+  if (address - kDspRam < kDspRamSize) return kVramAt + kDspPast + (address - kDspRam);
+  if (address - kAxi < kAxiSize) return kVramAt + kAxiPast + (address - kAxi);
+  if (address - kGpuIo < kGpuIoSize) return kVramAt + kGpuIoPast + (address - kGpuIo);
   return -1;
 }
 
@@ -234,6 +238,78 @@ bool Memory::write_any(uint32_t address, const void* from, uint32_t size) {
     else all = false;
   }
   return all;
+}
+
+// ---- save states ----
+
+void Memory::save(Writer& w) const {
+  const auto at = w.begin("MEMO");
+  // the section page by page: which hold anything, then those (most of FCRAM is zeros)
+  const uint32_t pages = (kVramAt + kSectionPast) / 0x1000;
+  std::vector<uint8_t> used(pages);
+  static const uint8_t zero[0x1000] = {};
+  for (uint32_t i = 0; i < pages; ++i) used[i] = std::memcmp(section_ + uint64_t(i) * 0x1000, zero, 0x1000) != 0;
+  w.put(kVramAt + kSectionPast), w.vec(used);
+  for (uint32_t i = 0; i < pages; ++i)
+    if (used[i]) w.raw(section_ + uint64_t(i) * 0x1000, 0x1000);
+  // the mappings, in runs contiguous in both address spaces and of one permission
+  struct Run {
+    uint32_t virtual_page, physical, pages;
+    uint8_t writable;
+  };
+  std::vector<Run> runs;
+  for (uint32_t page = 0; page < kPages; ++page) {
+    if (!reads_[page]) continue;
+    const uint8_t writable = writes_[page] != nullptr;
+    if (!runs.empty()) {
+      Run& last = runs.back();
+      if (last.virtual_page + last.pages == page && last.writable == writable &&
+          last.physical + last.pages * 0x1000 == physical_[page]) {
+        ++last.pages;
+        continue;
+      }
+    }
+    runs.push_back({page, physical_[page], 1, writable});
+  }
+  w.vec(runs), w.put(maps_), w.put(uint8_t(force_writable_));
+  w.end(at);
+}
+
+bool Memory::load(Reader& r) {
+  if (!r.section("MEMO")) return false;
+  if (r.get<uint32_t>() != kVramAt + kSectionPast) return r.fail("memory of another size"), false;
+  std::vector<uint8_t> used;
+  r.vec(used);
+  if (!r.ok || used.size() != (kVramAt + kSectionPast) / 0x1000) return r.fail("memory pages"), false;
+  for (uint32_t i = 0; i < used.size() && r.ok; ++i) {
+    uint8_t* page = section_ + uint64_t(i) * 0x1000;
+    if (used[i]) r.raw(page, 0x1000);
+    else std::memset(page, 0, 0x1000);
+  }
+  struct Run {
+    uint32_t virtual_page, physical, pages;
+    uint8_t writable;
+  };
+  std::vector<Run> runs;
+  r.vec(runs);
+  uint32_t maps = r.get<uint32_t>();
+  const bool force = r.get<uint8_t>() != 0;
+  if (!r.section_done("MEMO")) return false;
+  // every mapping of now gone, the saved ones made
+  for (uint32_t page = 0; page < kPages;) {
+    if (!reads_[page]) {
+      ++page;
+      continue;
+    }
+    uint32_t end = page;
+    while (end < kPages && reads_[end]) ++end;
+    unmap(page << 12, (end - page) << 12);
+    page = end;
+  }
+  force_writable_ = false;
+  for (const Run& run : runs) map(run.virtual_page << 12, run.physical, run.pages << 12, run.writable != 0);
+  force_writable_ = force, maps_ = maps;
+  return true;
 }
 
 } // namespace host

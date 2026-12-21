@@ -1,6 +1,10 @@
 #include "module.hpp"
+#include "savestate.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <cstring>
+#include <vector>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -62,6 +66,7 @@ bool Module::load(const std::string& path, const uint8_t* code, uint32_t base, u
   }
   finish_ =reinterpret_cast<void (*)()>(const_cast<void*>(symbol("recomp_finish")));
   origins_ = origins;
+  for (auto& [begin, size] : writable()) fresh_.emplace_back(reinterpret_cast<const uint8_t*>(begin), reinterpret_cast<const uint8_t*>(begin) + size);
   for (uint32_t i = 1; i < count_; ++i)
     if (entries_[i - 1].address >= entries_[i].address) {
       error = "the module's entries are not sorted";
@@ -223,6 +228,91 @@ bool Module::place(const std::string& name, uint32_t base) {
     return true;
   }
   return false;
+}
+
+// ---- save states ----
+
+void Module::save(Writer& w) const {
+  const auto at = w.begin("MODU");
+  w.put(uint32_t(placed_.size()));
+  for (const Placed& p : placed_) w.str(p.module->name), w.put(p.base);
+  // the module's own variables (the hand-written code's tables): put back only in this same run, where the pointers
+  // among them still point where they did
+  // shortcut: in another run they are as the module starts; upgrade if an override's state must cross runs
+  w.put(run_token());
+  const auto data = writable();
+  w.put(uint32_t(data.size()));
+  for (auto& [begin, size] : data) w.put(uint64_t(begin)), w.put(uint64_t(size)), w.raw(reinterpret_cast<const void*>(begin), size);
+  w.end(at);
+}
+
+bool Module::load(Reader& r) {
+  if (!r.section("MODU")) return false;
+  for (uint32_t i = 0; i < module_count_; ++i) place(modules_[i].name, 0); // none placed, then the saved ones
+  for (uint32_t n = r.get<uint32_t>(); n-- && r.ok;) {
+    const std::string name = r.str();
+    const uint32_t base = r.get<uint32_t>();
+    if (r.ok && !place(name, base)) r.fail("a CRO module this game's module has no code for: " + name);
+  }
+  const bool same_run = r.get<uint64_t>() == run_token();
+  const auto data = writable();
+  const uint32_t n = r.get<uint32_t>();
+  if (r.ok && same_run && n != data.size()) r.fail("the module's variables");
+  for (uint32_t i = 0; i < n && r.ok; ++i) {
+    const auto begin = r.get<uint64_t>(), size = r.get<uint64_t>();
+    std::vector<uint8_t> bytes(static_cast<size_t>(size));
+    r.raw(bytes.data(), bytes.size());
+    if (same_run && r.ok && begin == data[i].first && size == data[i].second) std::memcpy(reinterpret_cast<void*>(begin), bytes.data(), bytes.size());
+  }
+  // another run's state: as the module starts, not as the game replaced left them, whose drawing under way is gone
+  for (size_t i = 0; !same_run && i < data.size(); ++i) std::memcpy(reinterpret_cast<void*>(data[i].first), fresh_[i].data(), fresh_[i].size());
+  return r.section_done("MODU");
+}
+
+uint64_t Module::run_token() const {
+  static const uint64_t token = uint64_t(std::chrono::steady_clock::now().time_since_epoch().count()) ^ reinterpret_cast<uintptr_t>(library_);
+  return token;
+}
+
+// the hand-written code's variables (ovtext.h): ovdata and ovbss
+std::vector<std::pair<uintptr_t, size_t>> Module::writable() const {
+  std::vector<std::pair<uintptr_t, size_t>> out;
+#if defined(_WIN32)
+  if (!library_) return out;
+  const auto base = reinterpret_cast<uintptr_t>(library_);
+  const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
+  const IMAGE_SECTION_HEADER* section = IMAGE_FIRST_SECTION(nt);
+  for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++section)
+    if (std::strncmp(reinterpret_cast<const char*>(section->Name), "ovdata", 8) == 0 ||
+        std::strncmp(reinterpret_cast<const char*>(section->Name), "ovbss", 8) == 0)
+      out.emplace_back(base + section->VirtualAddress, section->Misc.VirtualSize);
+#else
+  uintptr_t s[6] = {};
+  if (auto f = library_ ? reinterpret_cast<void (*)(uintptr_t*)>(dlsym(library_, "ctrn_ov_sections")) : nullptr) f(s);
+  for (int i = 2; i < 6; i += 2)
+    if (s[i] && s[i + 1] > s[i]) out.emplace_back(s[i], s[i + 1] - s[i]);
+#endif
+  return out;
+}
+
+std::pair<uintptr_t, uintptr_t> Module::hand_code() const {
+#if defined(_WIN32)
+  // shortcut: the game's module only, not those added later (add, a plugin's): their hand-written code is not looked
+  // for on the stacks; upgrade when a plugin's module has overrides
+  if (!library_) return {0, 0};
+  const auto base = reinterpret_cast<uintptr_t>(library_);
+  const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+  const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+  const IMAGE_SECTION_HEADER* section = IMAGE_FIRST_SECTION(nt);
+  for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++section)
+    if (std::strncmp(reinterpret_cast<const char*>(section->Name), "ovtext", 8) == 0)
+      return {base + section->VirtualAddress, base + section->VirtualAddress + section->Misc.VirtualSize};
+  return {0, 0};
+#else
+  uintptr_t s[6] = {}; // a module built before (no ctrn_ov_sections): none, so no save states with it
+  if (auto f = library_ ? reinterpret_cast<void (*)(uintptr_t*)>(dlsym(library_, "ctrn_ov_sections")) : nullptr) f(s);
+  return s[0] && s[1] > s[0] ? std::pair<uintptr_t, uintptr_t>{s[0], s[1]} : std::pair<uintptr_t, uintptr_t>{0, 0};
+#endif
 }
 
 } // namespace host

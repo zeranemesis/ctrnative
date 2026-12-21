@@ -41,8 +41,13 @@ enum { MGWT_CALLS = 1024 };
 static uint32_t g_mgwt_call_lr[MGWT_CALLS], g_mgwt_call_gen[MGWT_CALLS], g_mgwt_call_n[MGWT_CALLS];
 /* A matrix copied on the stack has no address of its own (the same place serves every object): named by the call that
  * sends it (its return address) and its rank among that call's in this draw, the same each step as the game draws in
- * the same order. shortcut: an object appearing or leaving shifts the ranks of its call site for that step. */
-static uint32_t mgwt_stack_name(uint32_t lr) {
+ * the same order. f_005210F0's, sent for every model of the course, by the model and the mesh as well: by rank alone, a
+ * model leaving the view gave the others its place for a step, the trees and the ground strewn about.
+ * shortcut: an object appearing or leaving shifts the ranks of any other call site for that step. */
+static uint32_t mgwt_stack_name(Context *ctx) {
+    uint32_t lr = ctx->r[14];
+    if (lr == 0x0052124Cu || lr == 0x005212B4u) /* its callers' r4 (the model) and r5 (the mesh), pushed */
+        lr ^= mem_read32(ctx, ctx->r[13] + 0x74u) * 0x85EBCA77u ^ mem_read32(ctx, ctx->r[13] + 0x78u) * 0xC2B2AE3Du;
     uint32_t h = lr * 2654435761u >> 22;
     for (uint32_t probe = 0; probe < 32u; ++probe, h = (h + 1u) & (MGWT_CALLS - 1u)) {
         if (g_mgwt_call_gen[h] != g_mgwt_gen) g_mgwt_call_gen[h] = g_mgwt_gen, g_mgwt_call_lr[h] = lr, g_mgwt_call_n[h] = 0u;
@@ -289,7 +294,7 @@ RECOMP_OVERRIDE(0x004A6AA8) {
 RECOMP_OVERRIDE(0x00161E80) {
     if (g_mgwt_draw) {
         const uint32_t from = ctx->r[1];
-        const uint32_t key = from + 0x20000u >= ctx->r[13] && from <= ctx->r[13] + 0x20000u ? mgwt_stack_name(ctx->r[14]) : 0u;
+        const uint32_t key = from + 0x20000u >= ctx->r[13] && from <= ctx->r[13] + 0x20000u ? mgwt_stack_name(ctx) : 0u;
         ctx->r[3] = key;
         ctx->r[12] = key ? 77u : 21u;
         SVC(0x00161E80u, 0xF0u);
@@ -301,7 +306,7 @@ RECOMP_OVERRIDE(0x00161E80) {
 RECOMP_OVERRIDE(0x00293F90) {
     if (g_mgwt_draw) {
         const uint32_t from = ctx->r[1];
-        const uint32_t key = from + 0x20000u >= ctx->r[13] && from <= ctx->r[13] + 0x20000u ? mgwt_stack_name(ctx->r[14]) : 0u;
+        const uint32_t key = from + 0x20000u >= ctx->r[13] && from <= ctx->r[13] + 0x20000u ? mgwt_stack_name(ctx) : 0u;
         ctx->r[3] = key;
         ctx->r[12] = key ? 77u : 21u;
         SVC(0x00293F90u, 0xF0u);

@@ -9,7 +9,7 @@ Options:
   --build-only       translate and compile, do not run
 The game's saves go to CTRN_USER_DIR (default: <cache>/user)."""
 
-import argparse, hashlib, os, re, shutil, struct, subprocess, sys, time
+import argparse, hashlib, os, re, shutil, struct, subprocess, sys, time, zlib
 from pathlib import Path
 
 import cheats  # cheats that patch the code (tools/cheats.py)
@@ -1009,9 +1009,47 @@ def natives_source(found, cursor=None):
     return "\n".join(out)
 
 
+# a game's own host settings, in its game.env and the launch's environment (checked on that game only):
+# CTRN_TRUST_FLUSHES: textures kept until the game flushes its cache over them (Animal Crossing: Welcome amiibo, 78
+# captures from the train to the town the same as without, 2 images a second more walking)
+GAME_ENV = {
+    0x0004000000198F00: {"CTRN_TRUST_FLUSHES": "1"},  # Animal Crossing: New Leaf - Welcome amiibo (EUR)
+    # the GPU's work on a thread of its own: the game's next image prepared meanwhile (PC, real time: 131-133 -> 143.7;
+    # Rio's 110 m 134.9 -> 143.9)
+    0x00040000001BFB00: {"CTRN_GPU_THREAD": "1"},  # Metroid: Samus Returns (EUR)
+    0x000400000017E300: {"CTRN_GPU_THREAD": "1"},  # Mario & Sonic at the Rio 2016 Olympic Games (EUR)
+}
+
+
+def packed_modules(rom, modules_dir):
+    """Super Smash Bros.: its 160 modules (a character, a stage, an item each) are packed in cro.sarc, each compressed.
+    All of them unpacked before the first translation, not one stop and one rebuild at each new one the game loads.
+    Returns whether one was missing."""
+    at, _ = romfs.level3(rom)
+    path, offset, size = romfs.read_tree(str(rom), at).files["cro.sarc"]
+    with open(path, "rb") as f:
+        f.seek(offset)
+        sarc = f.read(size)
+    modules_dir.mkdir(parents=True, exist_ok=True)
+    added = False
+    for found in re.finditer(rb"\x78[\x01\x5e\x9c\xda]", sarc):
+        try:
+            if zlib.decompressobj().decompress(sarc[found.start():], 0x84)[0x80:] != b"CRO0":
+                continue
+            cro = zlib.decompressobj().decompress(sarc[found.start():])
+        except zlib.error:
+            continue
+        name = cro[struct.unpack_from("<I", cro, 0x84)[0]:].split(b"\0", 1)[0].decode("ascii")
+        if not (modules_dir / f"{name}.cro").is_file():
+            (modules_dir / f"{name}.cro").write_bytes(cro)
+            added = True
+    return added
+
+
 # Verified native engine-level decoupled high-FPS overrides (30/60 Hz logic + live Original/60/120/144 FPS rendering).
 # Stored under tools/engine_overrides/<TITLE_ID>.c and installed automatically into <game>/natives/.
 ENGINE_PROFILES = {
+    0x0004000000030200: ("kid_icarus_144hz.c", 30),  # Kid Icarus: Uprising (EUR)
     0x0004000000053F00: ("sm3dl_144hz.c",     30),  # Super Mario 3D Land (EUR Rev 2)
     0x000400000007AF00: ("nsmb2_144hz.c",     60),  # New Super Mario Bros. 2 (EUR)
     0x0004000000030700: ("mk7_144hz.c",       60),  # Mario Kart 7 (EUR Rev 1)
@@ -1051,7 +1089,47 @@ ENGINE_PROFILES = {
     0x0004000000167800: ("ykw1_144hz.c",      30),  # Yo-kai Watch (EUR)
     0x000400000019AB00: ("ykw2_144hz.c",      30),  # Yo-kai Watch 2 Bony Spirits (EUR)
     0x000400000019AC00: ("ykw2_144hz.c",      30),  # Yo-kai Watch 2 Fleshy Souls (EUR), same code
+    0x0004000000113100: ("fantasy_life_144hz.c", 30),  # Fantasy Life (EUR)
+    0x00040000001D1A00: ("lm_144hz.c",        30),  # Luigi's Mansion (EUR)
+    0x00040000001CB200: ("captain_toad_144hz.c", 30),  # Captain Toad: Treasure Tracker (EUR)
+    0x00040000000EE000: ("ssb_144hz.c",       60),  # Super Smash Bros. for Nintendo 3DS (EUR)
+    0x0004000000164800: ("pksm_144hz.c",      30),  # Pokemon Sun (EUR)
+    0x00040000001B5000: ("pkusum_144hz.c",    30),  # Pokemon Ultra Sun (EUR)
+    0x0004000000175E00: ("pksm_144hz.c",      30),  # Pokemon Moon (EUR), same code as Sun
+    0x00040000001B5100: ("pkusum_144hz.c",    30),  # Pokemon Ultra Moon (EUR)
+    0x0004000000049100: ("sf64_144hz.c",      30),  # Star Fox 64 3D (EUR Rev 3)
+    0x000400000014F200: ("achhd_144hz.c",       30),  # Animal Crossing: Happy Home Designer (EUR)
+    0x0004000000179500: ("fire_emblem_fates_144hz.c",60),  # Fire Emblem Fates (Birthright)
+    0x00040000001B4100: ("fire_emblem_echoes_144hz.c",60),  # Fire Emblem Echoes: Shadows of Valentia
+    0x0004000000076500: ("luigis_mansion_2_144hz.c",30),  # Luigi's Mansion 2
+    0x0004000000175200: ("metroid_prime_ff_144hz.c",30),  # Metroid Prime: Federation Force
+    0x0004000000111C00: ("yni_144hz.c",         60),  # Yoshi's New Island
+    0x00040000001AF800: ("pik_144hz.c",         30),  # Hey! Pikmin
+    0x00040000001B4F00: ("Miitopia_144hz.c",    30),  # Miitopia
+    0x00040000001AD400: ("HakoBoy_144hz.c",     30),  # Hako Boy! Hakozume Box
+    0x0004000000162F00: ("ChibiRobo_144hz.c",   30),  # Chibi-Robo! Zip Lash
+    0x00040000001D1C00: ("WarioWareGold_144hz.c",60),  # WarioWare Gold
+    0x00040000001CF400: ("Dillon_144hz.c",      30),  # Dillon's Dead-Heat Breakers
+    0x00040000001A4900: ("Ever Oasis_144hz.c",  30),  # Ever Oasis
+    0x000400000018F200: ("Dragon Quest VIII_144hz.c",30),  # Dragon Quest VIII
+    0x000400000018A500: ("Rhythm Paradise Megamix_144hz.c",60),  # Rhythm Paradise Megamix
+    0x0004000000132500: ("steam_144hz.c",       30),  # Code Name S.T.E.A.M.
+    0x0004000000066C00: ("rumble_blast_144hz.c",30),  # Pokemon Rumble Blast (USA)
+    0x00040000001C1E00: ("Detective Pikachu_144hz.c",30),  # Détective Pikachu
+    0x00040000000FC600: ("Bravely Default_144hz.c",30),  # Bravely Default
+    0x000400000017BB00: ("Bravely Second_144hz.c",30),  # Bravely Second: End Layer
+    0x000400000018F000: ("Dragon Quest VII_144hz.c",30),  # Dragon Quest VII: Fragments of the Forgotten Past
 }
+
+
+def merge_states(to, source):
+    """the states of source that to lacks, added to it (records of 84 bytes)"""
+    split = lambda p: [b[i:i + 84] for b in [p.read_bytes()] for i in range(0, len(b) - 83, 84)] if p.is_file() else []
+    have = split(to)
+    new = [r for r in dict.fromkeys(split(source)) if r not in set(have)]
+    if new:
+        to.write_bytes(b"".join(have + new))
+    return len(new)
 
 
 def warm_progress(hosts):
@@ -1113,6 +1191,9 @@ def default_recomp():
 
 
 def default_compiler():
+    own = HERE.parent / "llvm" / "bin" / "clang.exe"  # the release's zip carries its own
+    if own.is_file():
+        return str(own)
     if found := shutil.which("clang"):
         return found
     if os.name == "nt":
@@ -1246,7 +1327,7 @@ def main():
                     *mod_args]
         subprocess.run(generate, check=True)
         # code the translation stopped in the middle of: its next instruction a function of its own, translated again
-        known = {int(word, 16) for word in hints.read_text().split()}
+        known = {int(word, 16) for word in hints.read_text().split() if "+" not in word}
         if cuts := [a for a in cut_hints(game / "recomp") if a not in known]:
             print(f"[ctrn] {len(cuts)} places the translation left in the middle of code: hints, translating again",
                   flush=True)
@@ -1324,9 +1405,13 @@ def main():
               flush=True)
     hints.touch()  # 3dsrecomp refuses a missing --hints file, and a game may have none
     # what the code's own patterns say 3dsrecomp cannot find; a cache made before a pattern was known gets it too
-    known = {int(word, 16) for word in hints.read_text().split()} if hints.is_file() else set()
+    known = {int(word, 16) for word in hints.read_text().split() if "+" not in word} if hints.is_file() else set()
     constructors, tables = constructor_hints(code, text_start), jump_table_hints(code, text_start)
-    new = [a for a in dict.fromkeys(constructors + tables + hook_starts) if a not in known]
+    # what earlier runs of the same code learned (tools/known_hints/<id>-<code>.txt, from the PC's caches): a
+    # first preparation (an Android device's) gets them at once, not one stop and one rebuild each
+    shipped = HERE / "known_hints" / f"{base_game.name}.txt"
+    learned = [int(word, 16) for word in shipped.read_text().split()] if shipped.is_file() else []
+    new = [a for a in dict.fromkeys(constructors + tables + hook_starts + learned) if a not in known]
     if new:
         print(f"[ctrn] {len(constructors)} C++ constructors, {len(tables)} jump table targets in the code: "
               f"{len(new)} new hints", flush=True)
@@ -1346,6 +1431,7 @@ def main():
         env_lines.append(f"CTRN_COMMAND_CURSOR={cursor:08X}\n")
     if engine_profile is not None:
         env_lines.append(f"CTRN_ENGINE_TICK_HZ={engine_profile[1]}\n")
+    env_lines += [f"{k}={v}\n" for k, v in GAME_ENV.get(title_id, {}).items()]
     (game / "game.env").write_text("".join(env_lines), newline="\n")
     # only the natives checked on this game (a game works first): CTRN_ALL_NATIVES=1 takes them all, to check them
     checked = CHECKED_NATIVES.get(title_id, set())
@@ -1387,15 +1473,16 @@ def main():
                    f"    RETURN_TO(back);\n"
                    f"}}\n")
     natives_dir.mkdir(exist_ok=True)
-    if engine_profile is not None:
-        override_src = HERE / "engine_overrides" / f"{title_id:016X}.c"
-        override_dst = natives_dir / engine_profile[0]
-        if override_src.is_file():
-            want = override_src.read_text(encoding="utf-8")
-            have = override_dst.read_text(encoding="utf-8") if override_dst.is_file() else ""
-            if have != want:
-                override_dst.write_text(want, encoding="utf-8")
-                natives_changed = True
+    override_src = HERE / "engine_overrides" / f"{title_id:016X}.c"
+    # a game's overrides without a high-FPS profile (a test's teleport): installed the same, its rate left alone
+    if override_src.is_file() and (engine_profile is not None or code_rom == rom):
+        override_dst = natives_dir / (engine_profile[0] if engine_profile is not None else "overrides.c")
+        want = override_src.read_text(encoding="utf-8")
+        have = override_dst.read_text(encoding="utf-8") if override_dst.is_file() else ""
+        if have != want:
+            override_dst.write_text(want, encoding="utf-8")
+            natives_changed = True
+        if engine_profile is not None:
             print(f"[ctrn] native high-FPS engine profile: {engine_profile[0]} (native {engine_profile[1]} Hz)", flush=True)
     old = (natives_dir / "gfx_natives.c").read_text() if (natives_dir / "gfx_natives.c").is_file() else ""
     if old != source:
@@ -1403,10 +1490,13 @@ def main():
         natives_changed = True
     if found:
         print(f"[ctrn] graphics natives: {', '.join(f'{a:08X} ({n})' for a, n, _ in found)}", flush=True)
-    if new or natives_changed or not module.is_file():
+    modules_added = title_id == 0x00040000000EE000 and packed_modules(rom, modules_dir)  # Super Smash Bros. (EUR)
+    if new or natives_changed or modules_added or not module.is_file():
         build()
     # the GPU programs, translated ahead (picanative loads them at start); again when picanative changes
     shaders, translator = game / "shaders", args.host.parent / ("pn_shaders.exe" if os.name == "nt" else "pn_shaders")
+    if os.environ.get("CTRN_PN_SHADERS"):  # an Android device: its own, beside no host (the app is the host)
+        translator = Path(os.environ["CTRN_PN_SHADERS"])
     # again when the search finds more (SHADER_SEARCH): what it found before, and the programs the game translated
     # as it went (played-*.shbin, written by picanative), stay
     searched, found_again = game / "shaders.search", False
@@ -1426,6 +1516,9 @@ def main():
                                  or translated.stat().st_mtime < translator.stat().st_mtime
                                  or engine and version not in engine.read_bytes()):
         subprocess.run([str(translator), str(translated), str(shaders)], check=True)
+    # the draw states earlier runs met (tools/known_states/<id>-<code>.generic: 84 bytes each, a program's hash and its
+    # blending, depth, culling...): compiled now with the rest, not at a draw in play (add_states.py gathers them)
+    merge_states(game / "pipelines.pnpl.generic", HERE / "known_states" / f"{base_game.name}.generic")
     # the GPU pipelines of the game's programs compiled now, into the GPU's disk cache, rather than at its first
     # launch (minutes of a black screen for the games of 500 programs): again when the programs or the engine change
     warmed = game / "shaders.warmed"
@@ -1453,6 +1546,8 @@ def main():
     env = dict(os.environ)
     if engine_profile is not None:
         env.setdefault("CTRN_ENGINE_TICK_HZ", str(engine_profile[1]))
+    for k, v in GAME_ENV.get(title_id, {}).items():
+        env.setdefault(k, v)
     fps_choice = args.fps or env.get("CTRN_FPS")
     if fps_choice is not None:
         fps_norm = str(fps_choice).strip().lower()
@@ -1524,6 +1619,7 @@ def main():
         run = subprocess.Popen([str(args.host), str(module), *game_args], env=env, stdout=subprocess.PIPE,
                                text=True, errors="replace")
         missing = None
+        loaded = {}  # the game's CRO modules this run, by name: where the host placed them
         saved = None
         saved_code = None
         jump = None
@@ -1538,6 +1634,8 @@ def main():
                 missing = int(m.group(1), 16)
             if m := re.search(r"stopped after \d+ frames: module (\S+) saved for translation", line):
                 saved = m.group(1)
+            if m := re.search(r"ldr:ro: module (\S+) loaded at ([0-9a-f]{8})", line):
+                loaded[m.group(1)] = int(m.group(2), 16)
             if m := re.search(r"stopped after \d+ frames: code (\S+) saved for translation", line):
                 saved_code = m.group(1)
         code_returned = run.wait()
@@ -1574,12 +1672,26 @@ def main():
             env["CTRN_MODULES_REBUILT"] = ";".join(filter(None, [env.get("CTRN_MODULES_REBUILT"), saved]))
             build()
             continue
+        # in a CRO module of the RomFS, translated with the game: a hint <module>+<offset> (3dsrecomp, apply_module_hints)
+        # shortcut: the module placed nearest below it taken as its owner (modules have no size here); upgrade if two
+        # modules ever leave a gap a missing address falls in
+        if missing is not None and not text_start <= missing < text_start + text_pages * 0x1000 and \
+                (owners := [(base, name) for name, base in loaded.items() if base <= missing < base + 0x1000000]):
+            base, name = max(owners)
+            hint = f"{name}+{missing - base:08X}"
+            if hint in hints.read_text().split():
+                sys.exit(f"[ctrn] {hint} is a hint already and still not translated: 3dsrecomp needs a fix")
+            print(f"[ctrn] {missing:08X} was not translated: {hint} added to the hints, rebuilding", flush=True)
+            with hints.open("a") as f:
+                f.write(hint + "\n")
+            build()
+            continue
         if missing is None or not text_start <= missing < text_start + text_pages * 0x1000:
             if missing is not None:
                 print(f"[ctrn] {missing:08X} is outside the game's code (a loaded module, data): no hint for it",
                       flush=True)
             sys.exit(code_returned)
-        if missing in [int(word, 16) for word in hints.read_text().split()]:
+        if missing in [int(word, 16) for word in hints.read_text().split() if "+" not in word]:
             sys.exit(f"[ctrn] {missing:08X} is a hint already and still not translated: 3dsrecomp needs a fix")
         print(f"[ctrn] {missing:08X} was not translated: added to the hints, rebuilding", flush=True)
         with hints.open("a") as f:

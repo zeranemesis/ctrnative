@@ -1,4 +1,5 @@
 #include "cro.hpp"
+#include "savestate.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -106,6 +107,18 @@ void Cro::relocate(uint32_t target, uint8_t kind, uint32_t addend, uint32_t symb
   case 0: return;
   case 2: case 10: value = symbol + addend; break;
   case 3: value = symbol + addend - target_final; break;
+  case 28: { // a call written in place (Mario Sports Superstars' uniform_tennis), the code translated reads it back
+    const uint32_t old = memory_.read32(target);
+    const int32_t distance = static_cast<int32_t>(symbol + addend - target_final);
+    if ((symbol & 3) || distance < -0x2000000 || distance >= 0x2000000) {
+      std::printf("[host] ldr:ro: the call at %08x cannot reach %08x (Thumb code or too far), left as it was\n", target_final, symbol);
+      return;
+    }
+    // its own condition, always where the file has no instruction there
+    const uint32_t opcode = (old & 0x0F000000) == 0x0B000000 ? old & 0xFF000000 : 0xEB000000;
+    value = opcode | (static_cast<uint32_t>(distance) >> 2 & 0x00FFFFFF);
+    break;
+  }
   default: { // branches (4, 5, 6) and 42: no title seen using them; a wrong address would be worse than saying so
     static bool said = false;
     if (!said) std::printf("[host] ldr:ro: relocation type %u is not native yet\n", kind), said = true;
@@ -249,6 +262,9 @@ uint32_t Cro::fix(uint32_t base, uint32_t size, uint32_t level) {
   const uint32_t fixed = std::min((used + 0xFFF) & ~0xFFFu, size);
   for (uint32_t f = barrier; f <= kStaticRelocationTable; f += 8) set_field(base, f, base + fixed);
   set_field(base, kFixedSize, fixed);
+  // the mark of a module some tables of which are gone: the game reads it to unload one (Mario Sports Superstars'
+  // uniform_tennis: with "CRO0" it copied its data back into memory it had freed, leaving the tennis)
+  memory_.write_any(base + kMagic, "FIXD", 4);
   return fixed;
 }
 
@@ -489,6 +505,37 @@ void Cro::unload(uint32_t base) {
   }
   if (crs_) unregister_module(base);
   unrebase(base);
+}
+
+// ---- save states ----
+
+void Cro::save(Writer& w) const {
+  w.put(crs_), w.put(loading_base_), w.put(loading_data_), w.put(uint32_t(modules_.size()));
+  for (const Module& m : modules_) {
+    w.str(m.name), w.put(m.base), w.put(m.size), w.put(uint8_t(m.auto_link));
+    w.put(uint32_t(m.exports.size()));
+    for (auto& [name, address] : m.exports) w.str(name), w.put(address);
+    w.vec(m.indexed_exports), w.vec(m.segments);
+  }
+  w.put(uint32_t(unresolved_.size()));
+  for (auto& s : unresolved_) w.str(s);
+}
+
+void Cro::load(Reader& r) {
+  r.get(crs_), r.get(loading_base_), r.get(loading_data_);
+  modules_.clear();
+  for (uint32_t n = r.get<uint32_t>(); n-- && r.ok;) {
+    Module m;
+    m.name = r.str(), r.get(m.base), r.get(m.size), m.auto_link = r.get<uint8_t>();
+    for (uint32_t k = r.get<uint32_t>(); k-- && r.ok;) {
+      std::string name = r.str();
+      m.exports[name] = r.get<uint32_t>();
+    }
+    r.vec(m.indexed_exports), r.vec(m.segments);
+    modules_.push_back(std::move(m));
+  }
+  unresolved_.clear();
+  for (uint32_t n = r.get<uint32_t>(); n-- && r.ok;) unresolved_.push_back(r.str());
 }
 
 } // namespace host

@@ -27,6 +27,9 @@ struct Look {
 // true when the menu was just asked for: F1 over the game's window (Windows), Start and Select held together
 // (Android: buttons, the console's as just read); false elsewhere
 bool overlay_asked(unsigned buttons = 0);
+// save states: F5 save, F6 and F7 the slot before and after, F8 load (Windows, read after overlay_asked); 0 none.
+// Android: the menu's rows, 5 save or 8 load plus 100 times the slot chosen there
+int state_key();
 // the menu over the game's window until it is closed (F1, Escape); apply at each change; frame between messages
 // (the window kept alive, the console's buttons it read), false once the game's window is closed.
 // False when the player asked to leave the game (Android: its last row, back to the list of games)
@@ -37,6 +40,8 @@ bool overlay_run(Look& look, const std::function<void(const Look&)>& apply, cons
 extern std::function<void(const uint8_t*)> overlay_show;
 // the game's window, for the menu's gamepad row (pn_window_pad_*): set by main.cpp
 extern ::pn_window* overlay_window;
+// the save states' slots shown, as the menu's rows go from one to the next: set by main.cpp
+extern std::function<void(int from, int slot)> overlay_slots;
 // the bottom screen's touch as the keyboard's frame last read it (main.cpp), in the screen's pixels
 struct Touch { bool down = false; int x = 0, y = 0; };
 extern Touch overlay_touch;

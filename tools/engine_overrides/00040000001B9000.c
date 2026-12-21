@@ -1,20 +1,8 @@
 #include "overrides.h"
 #include <stdlib.h>
 
-/* The bottom screen drawn at every image (zero judder: its maps, menus and scrolling backgrounds moved 30 times a
- * second); CTRN_BAS_PAR_PAS=1, and on Android, at the step's last image only, as before (the GPU's cost) */
-static int ctrn_bottom_every(void) {
-    static int every = -1;
-#if defined(__ANDROID__)
-    if (every < 0) every = getenv("CTRN_BAS_PAR_PAS") ? atoi(getenv("CTRN_BAS_PAR_PAS")) == 0 : 0;
-#else
-    if (every < 0) every = !(getenv("CTRN_BAS_PAR_PAS") && atoi(getenv("CTRN_BAS_PAR_PAS")) != 0);
-#endif
-    return every;
-}
-
 /*
- * Mario & Luigi: Superstar Saga + Bowser's Minions (EUR, 00040000001B9000) - engine mode: the step's list replayed
+ * Mario & Luigi: Superstar Saga + Bowser's Minions (EUR, 00040000001B9000) - the game draws every image itself
  *
  * AlphaDream's 2017 engine, not Dream Team's: 60 steps a second (a new picture at every refresh, field, battle and
  * menus alike), drawn by a render thread of its own, f_00140448(renderer): a list made by the game's thread is taken
@@ -24,10 +12,8 @@ static int ctrn_bottom_every(void) {
  * 0x004B4058): the back buffer of each screen ((~manager+0xB8) & 1, entries of 28 bytes at manager +0x70) handed to
  * the display by 0x001118F8 (nngx's swap by address: the GSP framebuffer slot of each screen, nngx +0x14C/+0x150,
  * turned), then the buffers turned (f_002F1D64, manager +0xB8). nngx's state: 0x004B8090.
- * Here, at that run (nngxRunCmdlist called by f_002F1F34 called at 0x001406F4), the list is run K times, one image per
- * refresh of the display, each with its moving matrices placed at its time by the host, waited for, its pictures
- * shown by f_002F1D78 (the manager's and nngx's swap state put back after: the renderer's own show later shows the
- * same buffers) and handed to the host's queue. The step's last image is the game's own list.
+ * At that run (called by f_002F1F34 called at 0x001406F4: those courses), a step that is not redrawn (a start, a loading: no scene drawn) runs its own list once, waited for, its picture given to
+ * the host's queue (native 54, r0 7).
  * The list (28-byte requests at cl+0x18, count cl+0x20): fill, top commands, top transfer (out 256x416), fill, bottom
  * commands, bottom transfer (out 256x320), as Dream Team's.
  *
@@ -43,12 +29,13 @@ static int ctrn_bottom_every(void) {
  * the display 0x007C406C -> 0x004B4058 (its picture index 0x002D714C), the screens' light 0x00659C2C -> 0x002D6F4C.
  * The step taken here is the function's course without the queue (this+0x45 0 or 1): the update once, then for each
  * image the scene's own draw, run, wait and show, the host placing each matrix the game sends (0x002D5EF8, 0x002D5F34
- * below) where it is at the image's time. The courses this+0x45 2 and 3 keep the replay below.
+ * below) where it is at the image's time. The courses this+0x45 2 and 3 (never met) keep
+ * the game's own images.
  */
 
 enum {
-    MLSS_G_NNGX = 0x004B8090u, MLSS_RUN = 0x002F165Cu, MLSS_WAIT = 0x002F1838u, MLSS_SHOW = 0x002F1D78u,
-    MLSS_MGR = 0x004B4058u, MLSS_SENTINEL = 0x002F1660u, MLSS_RENDER_RUN_LR = 0x001406F8u
+    MLSS_G_NNGX = 0x004B8090u, MLSS_RUN = 0x002F165Cu, MLSS_WAIT = 0x002F1838u, 
+    MLSS_SENTINEL = 0x002F1660u, MLSS_RENDER_RUN_LR = 0x001406F8u
 };
 
 static uint32_t g_mlss_reenter = 0u;
@@ -95,19 +82,121 @@ enum { MLSS_DISPLAY = 0x004B4058u };
 
 static uint32_t g_mlss_draw = 0u; /* the override's own draw is under way: the matrices sent are the host's to place */
 static uint32_t g_mlss_between = 0u; /* that draw is of an image between two steps (not the step's last) */
+/* the sprites turned along their move (sparks, stars): where each was when last drawn, kept by the draw itself */
+enum { MLSS_TRAIL_MAX = 512 };
+static uint32_t g_trail_at[MLSS_TRAIL_MAX], g_trail[MLSS_TRAIL_MAX][4], g_trail_n = 0u;
+static uint32_t g_mlss_bottom = 0u; /* the bottom screen is being drawn */
+static uint32_t g_mlss_clear = 0u, g_mlss_clear_what, g_mlss_clear_self; /* the clearing it asked for, 0 for none, and whose */
+static uint32_t g_mlss_alpha = 0u; /* that image's time in the step (native 52's r0, a float's bits) */
+static uint32_t g_mlss_image_run = 0u; /* the image's list run by mlss_image, under way */
+
+/* The fades: the colour the scene's materials blend toward, the TEV stages' constant colour, written by the step's
+ * update once a step (as in Bowser's Inside Story). The constant colours written in the list (the buffers it calls
+ * followed) are placed at the image's time, from the step before's last image's, and put back once the image has run:
+ * the top screen's only (the first list run of the image; the bottom one is drawn at the step's last image). Each is
+ * known by the texture drawn with, the stage and its turn among those. */
+enum { MLSS_COLS = 1024 }; /* shortcut: as many stages set on the top screen at most, the rest keep the step's colour */
+static uint32_t g_mlss_col_prev[MLSS_COLS], g_mlss_col_cur[MLSS_COLS], g_mlss_col_va[MLSS_COLS];
+static uint32_t g_mlss_col_prev_name[MLSS_COLS], g_mlss_col_name[MLSS_COLS];
+static uint8_t g_mlss_col_reg[MLSS_COLS];
+static float mlss_half(uint32_t h) {
+    const uint32_t bits = h & 0x7FFFu ? (h & 0x8000u) << 16 | ((h & 0x7FFFu) + (112u << 10)) << 13 : 0u;
+    float f;
+    memcpy(&f, &bits, 4);
+    return f;
+}
+static uint32_t mlss_to_half(float f) {
+    uint32_t bits;
+    memcpy(&bits, &f, 4);
+    const uint32_t e = bits >> 23 & 0xFFu;
+    return e < 113u ? 0u : (bits >> 16 & 0x8000u) | ((bits & 0x7FFFFFFFu) >> 13) - (112u << 10);
+}
+static uint32_t g_mlss_col_prev_n = 0u, g_mlss_col_kept_n = 0u, g_mlss_col_kept_va[MLSS_COLS], g_mlss_col_kept[MLSS_COLS];
+
+static void mlss_colours(Context *ctx, uint32_t cl, uint32_t alpha_bits, uint32_t is_last) {
+    enum { REQS = 64, REQ_WORDS = 7 };
+    const uint32_t count = cl ? mem_read32(ctx, cl + 0x20u) : 0u, req_arr = cl ? mem_read32(ctx, cl + 0x18u) : 0u;
+    uint32_t n = 0u, texture = 0u;
+    g_mlss_col_kept_n = 0u;
+    uint32_t q = 0u;
+    while (q < count && q < REQS && req_arr && (mem_read32(ctx, req_arr + q * REQ_WORDS * 4u) & 0xFFu) != 1u) ++q; /* a list run */
+    if (q < count && q < REQS && req_arr) {
+        uint32_t base = mem_read32(ctx, req_arr + (q * REQ_WORDS + 1u) * 4u);
+        uint32_t words = (mem_read32(ctx, req_arr + (q * REQ_WORDS + 2u) * 4u) & ~3u) / 4u;
+        uint32_t jsz[2] = {0u, 0u}, jad[2] = {0u, 0u};
+        const uint32_t heap = base >= 0x30000000u ? 0x30000000u : 0x14000000u; /* where the linear heap is (0x14000000: a state saved before 2026-12-16) */
+        for (uint32_t hop = 0; hop < 4096u && base; ++hop) { /* the list, then the buffers it jumps to (a call: channel 0 there, channel 1 back) */
+            uint32_t next = 0u;
+            for (uint32_t i = 0; i + 2u <= words && !next;) {
+                const uint32_t hdr = mem_read32(ctx, base + (i + 1u) * 4u);
+                const uint32_t reg = hdr & 0x3FFu, extra = (hdr >> 20) & 0xFFu;
+                if (i + 2u + extra > words) break;
+                for (uint32_t e = 0; e <= extra; ++e) {
+                    const uint32_t r = (hdr >> 31) ? reg + e : reg, at = base + (e ? i + 1u + e : i) * 4u, v = mem_read32(ctx, at);
+                    if (r == 0x238u || r == 0x239u) jsz[r - 0x238u] = v;
+                    else if (r == 0x85u) texture = v;
+                    else if (r == 0x23Au || r == 0x23Bu) jad[r - 0x23Au] = v;
+                    else if ((r == 0x23Cu || r == 0x23Du) && jad[r - 0x23Cu] && jsz[r - 0x23Cu] && jsz[r - 0x23Cu] < 0x10000u) {
+                        const uint32_t jp = jad[r - 0x23Cu] << 3; /* FCRAM (the linear heap) or VRAM */
+                        next = jp >= 0x20000000u && jp < 0x28000000u ? jp - 0x20000000u + heap : jp >= 0x18000000u && jp < 0x18600000u ? jp + 0x07000000u : 0u;
+                        if (next) words = jsz[r - 0x23Cu] * 2u;
+                    } else if (((((r >= 0xC0u && r < 0xE0u) || r >= 0xF0u) && r < 0x100u && (r & 7u) == 3u) || r == 0xA9u || r == 0xAAu) && n < MLSS_COLS)
+                        g_mlss_col_name[n] = texture << 8 ^ r, g_mlss_col_reg[n] = (uint8_t)r, g_mlss_col_va[n] = at, g_mlss_col_cur[n++] = v; /* a stage's constant colour, or the noise's phases */
+                }
+                i += 2u + extra;
+                i += i & 1u;
+            }
+            base = next;
+        }
+    }
+    if (is_last) { /* the step's own, kept for the next step's images */
+        memcpy(g_mlss_col_prev, g_mlss_col_cur, n * 4u), memcpy(g_mlss_col_prev_name, g_mlss_col_name, n * 4u), g_mlss_col_prev_n = n;
+        return;
+    }
+    float alpha;
+    memcpy(&alpha, &alpha_bits, 4);
+    for (uint32_t k = 0; k < n; ++k) {
+        uint32_t turn = 0u, w = 0u;
+        for (uint32_t j = 0; j < k; ++j) turn += g_mlss_col_name[j] == g_mlss_col_name[k];
+        while (w < g_mlss_col_prev_n && (g_mlss_col_prev_name[w] != g_mlss_col_name[k] || turn--)) ++w;
+        if (w == g_mlss_col_prev_n) continue;
+        const uint32_t p = g_mlss_col_prev[w], c = g_mlss_col_cur[k];
+        if (p == c) continue;
+        uint32_t v = 0u, jumps = 0u; /* a component that jumps is another thing's colour, or a flash */
+        if (g_mlss_col_reg[k] < 0xC0u) { /* a made-up texture's noise (the darkened skies): amplitude, then phase (a 16-bit float) */
+            const float pf = mlss_half(p >> 16), cf = mlss_half(c >> 16);
+            jumps = (p ^ c) & 0xFFFFu || cf - pf > 0.5f || pf - cf > 0.5f;
+            v = (c & 0xFFFFu) | mlss_to_half(pf + (cf - pf) * alpha) << 16;
+        } else for (uint32_t s = 0; s < 32u; s += 8u) {
+            const int pb = (int)(p >> s & 0xFFu), cb = (int)(c >> s & 0xFFu);
+            jumps |= cb - pb > 100 || pb - cb > 100;
+            v |= (uint32_t)(uint8_t)(pb + (cb - pb) * alpha + 0.5f) << s;
+        }
+        if (jumps) continue;
+        g_mlss_col_kept_va[g_mlss_col_kept_n] = g_mlss_col_va[k], g_mlss_col_kept[g_mlss_col_kept_n++] = c; /* put back after the image */
+        mem_write32(ctx, g_mlss_col_va[k], v);
+    }
+}
+
+static void mlss_colours_back(Context *ctx) {
+    for (uint32_t k = 0; k < g_mlss_col_kept_n; ++k) mem_write32(ctx, g_mlss_col_kept_va[k], g_mlss_col_kept[k]);
+    g_mlss_col_kept_n = 0u;
+}
 
 /* The sprites (f_00153550, f_00153A1C: an animation player r0, one of its nodes r1, drawn at the player's time
  * +0x1280) are written into draw entries of 0x94 bytes taken one after the other ([[player+0x1180]+0x10]), each
  * entry's matrix sent later from the entry (0x001552B4). An entry's place is only its rank in the image: when one
  * sprite goes (the oldest firework of the title), all those after it move up one, and the host, following matrices
  * by address, would place each between two different sprites. So each sprite gets a name kept from step to step:
- * the same player and node at the latest time not after its own (an animation runs forward), or the only one of
+ * the same player, node and particle (its own state, [player+0x1190]: many drawn at the same time 0 exchanged their
+ * names when one died, and jumped) at the latest time not after its own (an animation runs forward), or the only one of
  * them (a loop starting again); a new name otherwise. Its entries are followed by that name (native 77). */
 enum { MLSS_SPR_MAX = 1024, MLSS_SPR_SUB = 64, MLSS_ENTRY = 0x94u };
-typedef struct { uint32_t player, node, time, name, from, to; } MlssSpr;
+typedef struct { uint32_t player, node, part, time, name, from, to, turned; } MlssSpr;
 static MlssSpr g_spr_cur[MLSS_SPR_MAX], g_spr_prev[MLSS_SPR_MAX]; /* this image's, the last step's last image's */
 static uint8_t g_spr_taken[MLSS_SPR_MAX];
 static uint32_t g_spr_ncur, g_spr_nprev, g_spr_next;
+static uint32_t g_spr_key_turned; /* the sprite of the last mlss_spr_key is one turned along its move */
 
 static void mlss_spr_begin(void) {
     g_spr_ncur = 0u;
@@ -119,13 +208,13 @@ static void mlss_spr_commit(void) {
     g_spr_nprev = g_spr_ncur;
 }
 
-static uint32_t mlss_spr_name(uint32_t player, uint32_t node, uint32_t time) {
+static uint32_t mlss_spr_name(uint32_t player, uint32_t node, uint32_t part, uint32_t time) {
     uint32_t best = MLSS_SPR_MAX, alone = MLSS_SPR_MAX, same = 0u;
     for (uint32_t i = 0; i < g_spr_nprev; ++i) {
         const MlssSpr *p = &g_spr_prev[i];
         if (p->player != player || p->node != node) continue;
         ++same, alone = i;
-        if (g_spr_taken[i] || p->time > time) continue;
+        if (g_spr_taken[i] || p->part != part || p->time > time) continue;
         if (best == MLSS_SPR_MAX || p->time > g_spr_prev[best].time) best = i;
     }
     if (best == MLSS_SPR_MAX && same == 1u && !g_spr_taken[alone]) best = alone;
@@ -141,9 +230,9 @@ static int mlss_spr_draw(Context *ctx, uint32_t fn) {
     const uint32_t player = ctx->r[0], node = ctx->r[1];
     const uint32_t alloc = mem_read32(ctx, player + 0x1180u), from = mem_read32(ctx, alloc + 0x10u);
     MlssSpr *s = &g_spr_cur[g_spr_ncur++];
-    s->player = player, s->node = node, s->time = mem_read32(ctx, player + 0x1280u);
-    s->name = mlss_spr_name(player, node, s->time);
-    s->from = s->to = from;
+    s->player = player, s->node = node, s->part = mem_read32(ctx, player + 0x1190u), s->time = mem_read32(ctx, player + 0x1280u);
+    s->name = mlss_spr_name(player, node, s->part, s->time);
+    s->from = s->to = from, s->turned = 0u;
     if (!mlss_call_arm(ctx, fn)) return 0;
     s->to = mem_read32(ctx, alloc + 0x10u);
     return 1;
@@ -152,12 +241,14 @@ static int mlss_spr_draw(Context *ctx, uint32_t fn) {
 /* the name an entry's matrix is followed by, 0 for none: the latest sprite holding it (the entries are taken again
  * from the start when the game starts over) */
 static uint32_t mlss_spr_key(uint32_t entry) {
+    g_spr_key_turned = 0u;
     for (uint32_t i = g_spr_ncur; i-- > 0u;) {
         const MlssSpr *s = &g_spr_cur[i];
         if (entry < s->from || entry >= s->to) continue;
         const uint32_t sub = (entry - s->from) / MLSS_ENTRY;
         /* shortcut: a sprite of more than 64 entries, or an entry not on the 0x94 grid, keeps its address */
         if (sub >= MLSS_SPR_SUB || (entry - s->from) % MLSS_ENTRY) return 0u;
+        g_spr_key_turned = s->turned;
         return 0xF0000000u | ((s->name + sub) & 0x0FFFFFFFu);
     }
     return 0u;
@@ -255,9 +346,16 @@ static int mlss_image(Context *ctx, uint32_t self, uint32_t stereo, uint32_t is_
     if (!mlss_virtual(ctx, self, 0x30u, list, 0u)) return 0;
     /* the bottom screen, at the step's last image only (native 75: the host shows the last one made) */
     if (is_last) {
-        if (!mlss_screen_begin(ctx, self, list, 0x401u, mem_read8(ctx, self + 0x40u))) return 0;
-        if (!mlss_virtual(ctx, self, 0x34u, list, 0u)) return 0;
+        g_mlss_clear_self = self, g_mlss_clear = 0u, g_mlss_bottom = 1u;
+        const int drawn = mlss_screen_begin(ctx, self, list, 0x401u, mem_read8(ctx, self + 0x40u)) &&
+                          mlss_virtual(ctx, self, 0x34u, list, 0u);
+        g_mlss_bottom = 0u;
+        if (!drawn) return 0;
         if (!mlss_screen_end(ctx, self, list, 0x401u, index)) return 0;
+    } else if (g_mlss_clear && g_mlss_clear_self == self) {
+        /* the bottom screen clears the picture both are drawn in: without it each image was drawn over the one before
+         * (the field's shadows and text boxes, half clear, darker at each image of a step) */
+        if (!mlss_call(ctx, 0x0040C624, g_mlss_clear, list + 8u, g_mlss_clear_what, 0u)) return 0;
     }
     if (!mlss_virtual(ctx, self, 0x38u, list, 0u)) return 0;
     if (!mlss_virtual(ctx, self, 0x3Cu, list, 0u)) return 0;
@@ -275,8 +373,12 @@ static int mlss_image(Context *ctx, uint32_t self, uint32_t stereo, uint32_t is_
 
     /* run, waited for, shown (0x00140C44.., 0x00140EF8..) */
     mem_write32(ctx, self + 0x184u, list);
-    if (!mlss_call(ctx, 0x002F1F34u, list, 1u, 0u, 0u)) return 0;
-    if (!mlss_call_arm(ctx, 0x002F1838u)) return 0;
+    g_mlss_image_run = 1u;
+    const int ran = mlss_call(ctx, 0x002F1F34u, list, 1u, 0u, 0u);
+    g_mlss_image_run = 0u;
+    const int waited = ran && mlss_call_arm(ctx, 0x002F1838u);
+    mlss_colours_back(ctx);
+    if (!waited) return 0;
     mem_write32(ctx, self + 0x198u, mem_read32(ctx, list + 0x78u));
     mlss_free(ctx, self, list);
     mem_write32(ctx, self + 0x184u, 0u);
@@ -361,12 +463,17 @@ RECOMP_OVERRIDE(0x00140448) {
         ctx->r[12] = 52u;
         SVC(0x00140448u, 0xF0u);
         const uint32_t is_last = ctx->r[1];
+        g_mlss_alpha = ctx->r[0];
 
         g_mlss_draw = 1u, g_mlss_between = !is_last;
         mlss_spr_begin();
         const int ok = mlss_image(ctx, self, stereo, is_last, mode);
         if (ok && is_last) mlss_spr_commit();
         g_mlss_draw = 0u, g_mlss_between = 0u;
+        while (g_trail_n) {
+            --g_trail_n;
+            for (uint32_t w = 0; w < 4u; ++w) mem_write32(ctx, g_trail_at[g_trail_n] + w * 4u, g_trail[g_trail_n][w]);
+        }
         ctx->r[12] = 53u;
         SVC(0x00140448u, 0xF0u);
         if (!ok) return;
@@ -398,11 +505,46 @@ RECOMP_OVERRIDE(0x00140448) {
     RETURN_TO(saved_lr);
 }
 
+/* a sprite standing in the tilted scene (its height goes to y and to the depth alike, its own depth is flat): its 3x3
+ * rows 1 and 2 lean together, which the host takes for a table sent as a matrix and leaves as it is */
+static int mlss_leans(Context *ctx, uint32_t m) {
+    float v[2][3], d = 0.0f, n1 = 0.0f, n2 = 0.0f;
+    for (uint32_t k = 0; k < 3u; ++k) {
+        const uint32_t a = mem_read32(ctx, m + 16u + k * 4u), b = mem_read32(ctx, m + 32u + k * 4u);
+        memcpy(&v[0][k], &a, 4), memcpy(&v[1][k], &b, 4);
+        d += v[0][k] * v[1][k], n1 += v[0][k] * v[0][k], n2 += v[1][k] * v[1][k];
+    }
+    return d * d > 0.2f * n1 * n2;
+}
+
+/* f_0040C624(target + 0x24, list + 8, what, 0): the target cleared, put into the list */
+RECOMP_OVERRIDE(0x0040C624) {
+    if (g_mlss_bottom) g_mlss_clear = ctx->r[0], g_mlss_clear_what = ctx->r[2];
+    CALL(RECOMP_ORIGINAL(0x0040C624));
+}
+
 /* a 3x4 matrix written into a list after its index (r0 = the place, r1 = the matrix, r2 = the header word): while
  * the override draws, the host writes it where the matrix read from that address is at the image's time */
 RECOMP_OVERRIDE(0x002D5EF8) {
-    if (g_mlss_draw) {
+    static uint32_t inside = 0u;
+    if (g_mlss_draw && !inside) {
         const uint32_t key = ctx->r[14] == 0x001552B4u ? mlss_spr_key(ctx->r[1] - 0x10u) : 0u; /* a sprite's entry */
+        if (key && (g_spr_key_turned || mlss_leans(ctx, ctx->r[1]))) { /* no turn and scale: placed number by number */
+            const uint32_t at = ctx->r[0], from = ctx->r[1], head = ctx->r[2], lr = ctx->r[14];
+            ctx->r[0] = from, ctx->r[1] = 12u, ctx->r[2] = 0x102u, ctx->r[3] = key, ctx->r[12] = 82u;
+            SVC(0x002D5EF8u, 0xF0u);
+            ctx->r[0] = at, ctx->r[1] = from, ctx->r[2] = head;
+            inside = 1u;
+            const int ok = mlss_call_arm(ctx, 0x002D5EF8u);
+            inside = 0u;
+            const uint32_t r0 = ctx->r[0];
+            ctx->r[12] = 69u;
+            SVC(0x002D5EF8u, 0xF0u);
+            if (!ok) return;
+            ctx->r[0] = r0;
+            RETURN_TO(lr);
+            return;
+        }
         ctx->r[3] = key;
         ctx->r[12] = key ? 77u : 71u;
         SVC(0x002D5EF8u, 0xF0u);
@@ -439,6 +581,24 @@ RECOMP_OVERRIDE(0x00153A1C) {
     const int ok = mlss_spr_draw(ctx, 0x00153A1Cu);
     inside = 0u;
     if (ok) RETURN_TO(lr);
+}
+
+/* f_002D426C(player, out, node, kind, matrix): a sprite's matrix turned to the camera. Kind 7 turns it along its move
+ * since it was last drawn (12 bytes and a first-time flag at [player+0x1190], written by the draw): drawn again in the
+ * same step it had not moved, and the sparks of the images after the first stood upright. At an image between two steps
+ * the place is put back once the image is drawn: the step's last image is the game's own, once, as on the console. */
+RECOMP_OVERRIDE(0x002D426C) {
+    if (g_mlss_draw && ctx->r[3] == 7u && g_spr_ncur) g_spr_cur[g_spr_ncur - 1u].turned = 1u;
+    if (g_mlss_between && ctx->r[3] == 7u) {
+        const uint32_t at = mem_read32(ctx, ctx->r[0] + 0x1190u);
+        uint32_t i = 0u;
+        while (i < g_trail_n && g_trail_at[i] != at) ++i;
+        if (i == g_trail_n && i < MLSS_TRAIL_MAX) { /* shortcut: past 512 of them in an image, the rest stand upright */
+            g_trail_at[i] = at, ++g_trail_n;
+            for (uint32_t w = 0; w < 4u; ++w) g_trail[i][w] = mem_read32(ctx, at + w * 4u);
+        }
+    }
+    CALL(RECOMP_ORIGINAL(0x002D426C));
 }
 
 /* the same for a 4x4 matrix (the projection) */
@@ -518,15 +678,27 @@ RECOMP_OVERRIDE(0x0014FC54) {
 
 /* f_002F1F34(list, flush): the renderer's run noted */
 RECOMP_OVERRIDE(0x002F1F34) {
-    const uint32_t was = g_mlss_from_render;
-    g_mlss_from_render = ctx->r[14] == MLSS_RENDER_RUN_LR;
-    CALL(RECOMP_ORIGINAL(0x002F1F34));
+    static uint32_t again = 0u; /* nested: the note taken back even when the time slice ends inside */
+    const uint32_t lr = ctx->r[14], was = g_mlss_from_render;
+    if (again) {
+        again = 0u;
+        CALL(RECOMP_ORIGINAL(0x002F1F34));
+        return;
+    }
+    again = 1u;
+    g_mlss_from_render = lr == MLSS_RENDER_RUN_LR;
+    const int ok = mlss_call_arm(ctx, 0x002F1F34u);
     g_mlss_from_render = was;
+    if (ok) RETURN_TO(lr);
 }
 
 /* nngxRunCmdlist(cl) */
 RECOMP_OVERRIDE(0x002F165C) {
     const uint32_t saved_lr = ctx->r[14];
+    if (g_mlss_image_run && !g_mlss_reenter) { /* mlss_image's list, closed: its fade colours placed at the image's time */
+        g_mlss_image_run = 0u; /* once an image */
+        mlss_colours(ctx, ctx->r[0], g_mlss_alpha, !g_mlss_between);
+    }
     if (g_mlss_reenter || !g_mlss_from_render || saved_lr != 0x002F1F78u) {
         CALL(RECOMP_ORIGINAL(0x002F165C));
         return;
@@ -540,118 +712,21 @@ RECOMP_OVERRIDE(0x002F165C) {
     SVC(0x002F165Cu, 0xF0u);
     const uint32_t enabled = ctx->r[12] ? ctx->r[0] : 0u;
 
-    const uint32_t saved_20 = cl ? mem_read32(ctx, cl + 0x20u) : 0u;
-    const uint32_t saved_24 = cl ? mem_read32(ctx, cl + 0x24u) : 0u;
-    const uint32_t saved_28 = cl ? mem_read32(ctx, cl + 0x28u) : 0u;
-    enum { MLSS_REQS = 64, MLSS_REQ_WORDS = 7 };
-    const uint32_t req_arr = cl ? mem_read32(ctx, cl + 0x18u) : 0u;
-    if (!enabled || !cl || !req_arr || mem_read8(ctx, MLSS_G_NNGX + 0x11u) || saved_20 > MLSS_REQS || saved_24 ||
-        saved_28 || !saved_20) {
+    if (!enabled || !cl || mem_read8(ctx, MLSS_G_NNGX + 0x11u)) {
         ctx->r[0] = cl;
         ctx->r[14] = saved_lr;
         CALL(RECOMP_ORIGINAL(0x002F165C));
         return;
     }
-
-    /* The list's requests (28 bytes each: kind, then for a transfer, kind 3, source, destination, sizes in and out):
-     * the top screen's first transfer, the right eye's (its second, to another picture), the bottom screen's (320 wide
-     * out). Left out as in Dream Team: the bottom screen's after the top screen's last transfer at every image but the
-     * step's last (60 pictures a second there, the host shows the last bottom picture made), the right eye's at every
-     * image while the 3D slider is at 0. Nothing is left out when the list is not laid out so. */
-    uint32_t reqs[MLSS_REQS * MLSS_REQ_WORDS];
-    for (uint32_t i = 0; i < saved_20 * MLSS_REQ_WORDS; ++i) reqs[i] = mem_read32(ctx, req_arr + i * 4u);
-    int32_t top[2] = {-1, -1};
-    uint32_t tops = 0u, bot_from = 0u, bot_to = 0u, right_from = 0u, right_to = 0u;
-    for (uint32_t i = 0; i < saved_20; ++i) {
-        const uint32_t *r = reqs + i * MLSS_REQ_WORDS;
-        if ((r[0] & 0xFFu) != 3u) continue;
-        if ((r[4] >> 16) == 0x0140u) { /* the bottom screen's */
-            if (tops) bot_from = (uint32_t)top[tops > 1u] + 1u, bot_to = i + 1u;
-            if (tops == 2u && !mem_read32(ctx, 0x1FF81080u) && reqs[top[0] * MLSS_REQ_WORDS + 2] != reqs[top[1] * MLSS_REQ_WORDS + 2] &&
-                reqs[top[0] * MLSS_REQ_WORDS + 4] == reqs[top[1] * MLSS_REQ_WORDS + 4])
-                right_from = (uint32_t)top[0] + 1u, right_to = (uint32_t)top[1] + 1u;
-            break;
-        }
-        if (tops == 2u) break; /* not the layout known */
-        top[tops++] = (int32_t)i;
-    }
-
-    const uint32_t saved_2c = mem_read32(ctx, cl + 0x2Cu);
-    const uint32_t saved_30 = mem_read32(ctx, cl + 0x30u);
-    const uint32_t saved_34 = mem_read32(ctx, cl + 0x34u);
-    const uint8_t saved_18 = mem_read8(ctx, MLSS_G_NNGX + 0x18u);
-    uint32_t mgr[0x30u / 4u]; /* the manager's buffer index and shown entries (+0xB8..+0xE8), put back after */
-    for (uint32_t w = 0; w < 0x30u / 4u; ++w) mgr[w] = mem_read32(ctx, MLSS_MGR + 0xB8u + w * 4u);
-    uint32_t slot[2]; /* nngx's framebuffer slot of each screen, put back after */
-    for (uint32_t w = 0; w < 2u; ++w) slot[w] = mem_read32(ctx, MLSS_G_NNGX + 0x14Cu + w * 4u);
-
-    if (bot_to) {
-        ctx->r[12] = 75u;
-        SVC(0x002F165Cu, 0xF0u);
-    }
-    if (ctrn_bottom_every()) bot_from = bot_to = 0u; /* the host still shows the last bottom made: this image's */
-
-    ctx->r[0] = 3u; /* a replayed list, one image per refresh of the display */
-    ctx->r[12] = 51u;
+    g_mlss_reenter = 1u;
+    ctx->r[0] = cl;
+    int ok = mlss_call_arm(ctx, MLSS_RUN);      /* nngxRunCmdlist */
+    if (ok) ok = mlss_call_arm(ctx, MLSS_WAIT); /* nngxWaitCmdlistDone */
+    g_mlss_reenter = 0u;
+    if (!ok) return;
+    ctx->r[0] = 7u; /* the game's own image, shown once */
+    ctx->r[12] = 54u;
     SVC(0x002F165Cu, 0xF0u);
-    const uint32_t sub_count = ctx->r[0] ? ctx->r[0] : 1u;
-
-    for (uint32_t sub = 0; sub < sub_count; ++sub) {
-        ctx->r[0] = sub;
-        ctx->r[1] = sub_count;
-        ctx->r[12] = 52u;
-        SVC(0x002F165Cu, 0xF0u);
-        const uint32_t is_last = ctx->r[1];
-
-        uint32_t n = 0u; /* the list without the requests run for nothing */
-        for (uint32_t i = 0; i < saved_20; ++i) {
-            /* memory fills (kind 2) kept: a buffer cleared there for the next picture */
-            if (!is_last && i >= bot_from && i < bot_to && (reqs[i * MLSS_REQ_WORDS] & 0xFFu) != 2u) continue;
-            if (i >= right_from && i < right_to) continue;
-            for (uint32_t w = 0; w < MLSS_REQ_WORDS; ++w)
-                mem_write32(ctx, req_arr + (n * MLSS_REQ_WORDS + w) * 4u, reqs[i * MLSS_REQ_WORDS + w]);
-            ++n;
-        }
-        mem_write32(ctx, cl + 0x20u, n);
-        mem_write32(ctx, cl + 0x24u, saved_24);
-        mem_write32(ctx, cl + 0x28u, saved_28);
-        mem_write32(ctx, cl + 0x2Cu, saved_2c);
-        mem_write32(ctx, cl + 0x30u, saved_30);
-        mem_write32(ctx, cl + 0x34u, saved_34);
-        mem_write8(ctx, MLSS_G_NNGX + 0x18u, saved_18);
-        mem_write8(ctx, MLSS_G_NNGX + 0x11u, 0u);
-        mem_write8(ctx, MLSS_G_NNGX + 0x12u, 0u);
-
-        g_mlss_reenter = 1u;
-        ctx->r[0] = cl;
-        int ok = mlss_call_arm(ctx, MLSS_RUN);        /* nngxRunCmdlist */
-        if (ok) ok = mlss_call_arm(ctx, MLSS_WAIT);   /* nngxWaitCmdlistDone */
-        g_mlss_reenter = 0u;
-
-        ctx->r[12] = 53u; /* subframe_end */
-        SVC(0x002F165Cu, 0xF0u);
-        if (!ok) return;
-
-        /* the pictures made shown (f_002F1D78), the manager's and nngx's swap state put back (the renderer's own show
-         * after the step shows the same buffers) */
-        ctx->r[0] = MLSS_MGR;
-        ctx->r[1] = 0u;
-        ctx->r[2] = 1u;
-        if (!mlss_call_arm(ctx, MLSS_SHOW)) return;
-        for (uint32_t w = 0; w < 0x30u / 4u; ++w) mem_write32(ctx, MLSS_MGR + 0xB8u + w * 4u, mgr[w]);
-        for (uint32_t w = 0; w < 2u; ++w) mem_write32(ctx, MLSS_G_NNGX + 0x14Cu + w * 4u, slot[w]);
-
-        ctx->r[0] = 2u; /* into the host's queue, shown from there at the display's own pace */
-        ctx->r[12] = 54u;
-        SVC(0x002F165Cu, 0xF0u);
-
-        if (!is_last) { /* straight to the last image when late */
-            ctx->r[12] = 63u;
-            SVC(0x002F165Cu, 0xF0u);
-            if (ctx->r[2] && sub + 1u < sub_count - 1u) sub = sub_count - 2u;
-        }
-    }
-    /* the list left as the last image ran it (done: the renderer's wait right after returns at once) */
     for (uint32_t w = 0; w < 8u; ++w) ctx->r[4 + w] = keep[w];
     ctx->r[13] = keep[8];
     RETURN_TO(saved_lr);

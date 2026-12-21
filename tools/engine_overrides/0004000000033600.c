@@ -14,31 +14,17 @@ static int ctrn_bottom_every(void) {
 }
 
 /*
- * The Legend of Zelda: Ocarina of Time 3D (EUR Rev 1, 0004000000033600)
- * Native Engine-Level 144 Hz Pure GPU Replay + Metronomic Present Ring
+ * The Legend of Zelda: Ocarina of Time 3D (EUR Rev 1, 0004000000033600) - the game draws every image itself (Super
+ * Mario 3D Land's way)
  *
- * Grezzo gzw engine architecture:
- *   - f_00417014(gs): GameState::Update() — runs ONCE per exact native 30 Hz tick.
- *   - f_00418B88(app, gs): RenderFrame() — runs ONCE per exact native 30 Hz tick!
- *       * ZERO 5x-speed text typing / cutscene / fade / HUD blink bugs.
- *       * ZERO 5x-speed lens flare / moon halo / grass / particle state corruption.
- *       * ZERO duplicate CPU scene traversal (~5x less CPU work!).
- *   - f_003FD27C(app, mask, wait_vsync): SwapAndWaitVSync()
- *       * At entry, RenderFrame() has just recorded the entire frame (Top L/R + Bottom 3D/HUD +
- *         DisplayTransfers into db[app->top_idx], dbR[app->topR_idx], dbBot[app->bot_idx])
- *         into pair->cl[pair->cur] (pair = app + 0x50).
- *       * We flush cur_cl and clear prev_cl via f_00310264(app + 0x50), bind the exact target
- *         displaybuffers that cur_cl transfers into, then replay cur_cl K times (K=5 @ 144 Hz,
- *         K=4 @ 120 Hz) via nngxStartCmdlist (0x00311954) + nngxWaitCmdlistDone (0x004884AC):
- *           - EngineInterp::cmdlist_begin() SLERP-interpolates every moving PICA200 0x2C1 float32
- *             matrix with the zero-alloc per-tick pre-decomposed fast patch cache (~0 misses).
- *           - picanative's subframe texture cache skips redundant 4x upscaling on sub >= 1.
- *           - Static bottom-screen DisplayTransfers skip redundant GPU readback/upload on sub >= 1.
- *           - Each sub-frame is published via nngxSwapbuffers (0x00415908) and enqueued into
- *             picanative's non-blocking metronomic GPU present-pacing ring (SVC 54 r0=2).
- *       * After the K sub-frames finish, we run exact original 3D-slider update, flip displaybuffer
- *         slots for the next tick, wait native 30 Hz VBlank (f_003101DC), update frame timing /
- *         fade counter, flip & bind the next cleared command list, and call f_0031BB84(app).
+ * Grezzo's gzw: each step, RenderFrame f_00418B88(app, gs) makes the cameras and advances what moves with the picture
+ * (to 0x004192D8), then draws: the left eye (from f_00300588(app, 0x400) at 0x004192E0), the right one (0x410, 3D
+ * slider on), the bottom screen (0x401), and calls SwapAndWaitVSync f_003FD27C at 0x004198C8.
+ * Here the part from 0x004192D8 to the swap runs once per image shown: the swap runs the image's list, waits for it,
+ * shows it, empties the list and goes back to 0x004192D8 with the frame's registers and locals as they were there, until
+ * the step's last image, after which it does what the game's own does. Each matrix and value sent is put where it is
+ * at the image's time while the game reads it.
+ * A step with nothing to place (engine mode off, no list bound) is the game's own image, once.
  */
 
 static inline int oot_call_arm_inner(Context *ctx, uint32_t entry) {
@@ -110,27 +96,94 @@ static inline int oot_bind_displaybuffers(Context *ctx, uint32_t app,
     return 1;
 }
 
-/* SwapAndWaitVSync(r0 = app, r1 = display_mask (0x402), r2 = wait_vsync (1)) */
+/* ---- the step's images drawn by the game ---- */
+enum { OOT_DRAW = 0x004192D8u, OOT_DRAW_LR = 0x004192E4u, OOT_SWAP_LR = 0x004198CCu, OOT_FRAME = 0x980u, OOT_G_NNGX = 0x005A6F30u,
+       OOT_CURSOR = 0x0054CC4Cu, OOT_BOTTOM_LR = 0x004197F0u, OOT_AFTER_BOTTOM = 0x004198B4u, OOT_PRE = 256u };
+static uint32_t g_oot_draw, g_oot_sub, g_oot_count, g_oot_last; /* between a step's first image and its swap */
+static struct {
+    uint32_t sp, r[8], vfp[32], fpscr, frame[OOT_FRAME / 4u]; /* RenderFrame's, at 0x004192D8 */
+    uint32_t pre[OOT_PRE], pre_n; /* what it wrote into the list before */
+    uint8_t list_on;              /* nngx's +0x18 */
+} g_oot_at;
+
+static void oot_host(Context *ctx, uint32_t native, uint32_t r0, uint32_t r1) {
+    ctx->r[0] = r0, ctx->r[1] = r1, ctx->r[12] = native;
+    ctx->host->svc(ctx, 0xF0u);
+}
+/* 0x004192E0: the first image begins (the frame kept), or a further one */
+static void oot_begin(Context *ctx) {
+    const uint32_t app = ctx->r[4], sp = ctx->r[13];
+    if (!g_oot_draw) {
+        const uint32_t cl = mem_read32(ctx, OOT_G_NNGX + 0x9Cu);
+        oot_host(ctx, 50u, 0u, 0u); /* engine mode on? (marks it used by the game) */
+        if (!(ctx->r[12] && ctx->r[0]) || !mem_read8(ctx, app + 4u) || !cl) return;
+        /* the words since the list's last request (+0x14): what it asked before is done by the first image */
+        const uint32_t from = mem_read32(ctx, cl + 4u) + mem_read32(ctx, cl + 0x14u);
+        g_oot_at.pre_n = (mem_read32(ctx, OOT_CURSOR) - from) / 4u;
+        if (g_oot_at.pre_n > OOT_PRE) return; /* never seen: the game's own image, once */
+        oot_host(ctx, 51u, 12u, 0u); /* the game draws every image, one per refresh of the display */
+        g_oot_count = ctx->r[0] ? ctx->r[0] : 1u;
+        oot_host(ctx, 75u, 0u, 0u); /* the host shows the last bottom picture made */
+        g_oot_draw = 1u, g_oot_sub = 0u;
+        g_oot_at.sp = sp, g_oot_at.fpscr = *ctx->fpscr;
+        memcpy(g_oot_at.r, ctx->r + 4, sizeof g_oot_at.r);
+        memcpy(g_oot_at.vfp, ctx->vfp, sizeof g_oot_at.vfp);
+        memcpy(g_oot_at.frame, FASTMEM(ctx) + sp, OOT_FRAME);
+        for (uint32_t w = 0; w < g_oot_at.pre_n; ++w) g_oot_at.pre[w] = mem_read32(ctx, from + w * 4u);
+        g_oot_at.list_on = mem_read8(ctx, OOT_G_NNGX + 0x18u);
+    }
+    oot_host(ctx, 52u, g_oot_sub, g_oot_count);
+    g_oot_last = ctx->r[1];
+}
+
+/* the swap of a drawn image, its list closed and bound: run, waited for and shown. 1: the next one is to be drawn from
+ * OOT_DRAW, 0: it was the step's last, -1: the thread stopped */
+static int oot_image(Context *ctx, uint32_t cl, uint32_t cl_id, uint32_t swap, uint32_t mask) {
+    mem_write8(ctx, OOT_G_NNGX + 0x11u, 0u);
+    mem_write8(ctx, OOT_G_NNGX + 0x12u, 0u);
+    if (!oot_call_arm(ctx, 0x00311954u) || !oot_call_arm(ctx, 0x004884ACu)) return -1; /* nngxStartCmdlist, its end waited for */
+    oot_host(ctx, 53u, 0u, 0u);
+    const uint32_t swap0 = mem_read32(ctx, swap + 0x14Cu), swap1 = mem_read32(ctx, swap + 0x150u);
+    ctx->r[0] = mask;
+    if (!oot_call_arm(ctx, 0x00415908u)) return -1; /* nngxSwapbuffers */
+    if (!g_oot_last) mem_write32(ctx, swap + 0x14Cu, swap0), mem_write32(ctx, swap + 0x150u, swap1);
+    oot_host(ctx, 54u, 5u, 0u); /* into the host's queue */
+    if (g_oot_last) {
+        g_oot_draw = 0u;
+        return 0;
+    }
+    oot_host(ctx, 63u, 0u, 0u); /* the time left before the next image, or straight to the last one when late */
+    const uint32_t late = ctx->r[2];
+    if (!late && (ctx->r[0] || ctx->r[1])) {
+        ctx->host->svc(ctx, 0x0Au); /* svcSleepThread */
+        if (ctx->exit) return -1;
+    }
+    g_oot_sub = late && g_oot_sub + 1u < g_oot_count - 1u ? g_oot_count - 1u : g_oot_sub + 1u;
+    /* the list emptied, the part written before the images put back, and RenderFrame as it was */
+    mem_write8(ctx, OOT_G_NNGX + 0x18u, g_oot_at.list_on);
+    ctx->r[0] = cl_id;
+    if (!oot_call_arm(ctx, 0x003120D4u) || !oot_call_arm(ctx, 0x003048D4u)) return -1;
+    const uint32_t from = mem_read32(ctx, cl + 4u);
+    for (uint32_t w = 0; w < g_oot_at.pre_n; ++w) mem_write32(ctx, from + w * 4u, g_oot_at.pre[w]);
+    mem_write32(ctx, OOT_CURSOR, from + g_oot_at.pre_n * 4u);
+    memcpy(FASTMEM(ctx) + g_oot_at.sp, g_oot_at.frame, OOT_FRAME);
+    memcpy(ctx->r + 4, g_oot_at.r, sizeof g_oot_at.r);
+    memcpy(ctx->vfp, g_oot_at.vfp, sizeof g_oot_at.vfp);
+    *ctx->fpscr = g_oot_at.fpscr, ctx->r[13] = g_oot_at.sp;
+    return 1;
+}
+
+/* SwapAndWaitVSync(r0 = app, r1 = display_mask (0x402), r2 = wait_vsync (1)): an image the game has just drawn
+ * (0x004192D8 to here) shown, and the next one drawn; the rest of it at the step's last image. A step not drawn that way
+ * (engine mode off, nothing to place) is the game's own, one image. */
 RECOMP_OVERRIDE(0x003FD27C) {
-    const uint32_t app = ctx->r[0];
-    const uint32_t mask = ctx->r[1];
-    const uint32_t wait_vsync = ctx->r[2];
-    const uint32_t saved_lr = ctx->r[14];
-
-    /* Query host: is CTRN_ENGINE_HZ enabled? (marks used_by_game) */
-    ctx->r[12] = 50u;
-    SVC(0x003FD27Cu, 0xF0u);
-    const uint32_t enabled = ctx->r[12] ? ctx->r[0] : 0u;
-
-    const uint8_t active = mem_read8_in(FASTMEM(ctx), app + 0x04u);
-    if (!enabled || !active || mask != 0x00000402u || !wait_vsync) {
-        ctx->r[0] = app;
-        ctx->r[1] = mask;
-        ctx->r[2] = wait_vsync;
-        ctx->r[14] = saved_lr;
+    if (!g_oot_draw) {
         CALL(RECOMP_ORIGINAL(0x003FD27C));
         return;
     }
+    const uint32_t app = ctx->r[0];
+    const uint32_t mask = ctx->r[1];
+    const uint32_t saved_lr = ctx->r[14];
 
     const uint32_t pair = app + 0x50u;
     const uint32_t cur_top  = mem_read32_in(FASTMEM(ctx), app + 0x1Cu);
@@ -154,125 +207,10 @@ RECOMP_OVERRIDE(0x003FD27C) {
     const uint32_t g_nngx_swap = mem_read32(ctx, 0x00415AA0u);
     const uint32_t cur_cl      = g_nngx ? mem_read32(ctx, g_nngx + 0x9Cu) : 0u;
 
-    const uint32_t saved_20 = cur_cl ? mem_read32(ctx, cur_cl + 0x20u) : 0u;
-    const uint32_t saved_24 = cur_cl ? mem_read32(ctx, cur_cl + 0x24u) : 0u;
-    const uint32_t saved_28 = cur_cl ? mem_read32(ctx, cur_cl + 0x28u) : 0u;
-    const uint32_t saved_30 = cur_cl ? mem_read32(ctx, cur_cl + 0x30u) : 0u;
-    const uint32_t saved_34 = cur_cl ? mem_read32(ctx, cur_cl + 0x34u) : 0u;
-    const uint8_t  saved_18 = g_nngx ? mem_read8(ctx, g_nngx + 0x18u) : 0u;
-
-    const int has_reqs = cur_cl &&
-        ((int32_t)saved_28 < (int32_t)saved_20) &&
-        ((int32_t)saved_24 < (int32_t)saved_20);
-
-    /* The bottom screen once a step, at the step's first image, as soon as it showed before (60 pictures a second at most; the game makes 30):
-     * its requests are the ones after the top screen's transfer up to its own transfer (320 x 240), left out of the
-     * list for the other images. The host shows the last bottom picture made (native 75). Nothing is left out when
-     * the list is not laid out that way. */
-    enum { OOT_REQS = 64, OOT_REQ_WORDS = 7 };
-    uint32_t reqs[OOT_REQS * OOT_REQ_WORDS];
-    const uint32_t req_arr = cur_cl ? mem_read32(ctx, cur_cl + 0x18u) : 0u;
-    uint32_t bot_from = 0u, bot_to = 0u;
-    if (has_reqs && req_arr && saved_20 <= OOT_REQS && !saved_24 && !saved_28) {
-        int32_t prev = -1;
-        for (uint32_t i = 0; i < saved_20 * OOT_REQ_WORDS; ++i) reqs[i] = mem_read32(ctx, req_arr + i * 4u);
-        for (uint32_t i = 0; i < saved_20; ++i) {
-            if ((reqs[i * OOT_REQ_WORDS] & 0xFFu) != 3u) continue;
-            if (reqs[i * OOT_REQ_WORDS + 3u] == 0x014000F0u) {
-                if (prev >= 0) bot_from = (uint32_t)prev + 1u, bot_to = i + 1u;
-                break;
-            }
-            prev = (int32_t)i;
-        }
-    }
-    if (bot_to) {
-        ctx->r[12] = 75u;
-        SVC(0x003FD27Cu, 0xF0u);
-    }
-    if (ctrn_bottom_every()) bot_from = bot_to = 0u; /* the host still shows the last bottom made: this image's */
-
-    if (has_reqs) {
-        /* Enable cmdlist_mode (r0=1) and get sub-frame count K (K=5 @ 144 Hz, K=4 @ 120 Hz) */
-        ctx->r[0] = 3u; /* a replayed list, one image per refresh of the display */
-        ctx->r[12] = 51u;
-        SVC(0x003FD27Cu, 0xF0u);
-        const uint32_t sub_count = ctx->r[0] ? ctx->r[0] : 1u;
-
-        /* 3. Replay cur_cl K times on GPU (0 duplicate CPU RenderFrame calls!) */
-        for (uint32_t sub = 0; sub < sub_count; ++sub) {
-            ctx->r[0] = sub;
-            ctx->r[1] = sub_count;
-            ctx->r[12] = 52u;
-            SVC(0x003FD27Cu, 0xF0u);
-            const uint32_t is_last = ctx->r[1];
-
-            if (bot_to) { /* the list whole at the step's first image, then without the bottom screen's requests */
-                uint32_t n = 0u;
-                for (uint32_t i = 0; i < saved_20; ++i) {
-                    if (sub && i >= bot_from && i < bot_to) continue;
-                    for (uint32_t w = 0; w < OOT_REQ_WORDS; ++w)
-                        mem_write32(ctx, req_arr + (n * OOT_REQ_WORDS + w) * 4u, reqs[i * OOT_REQ_WORDS + w]);
-                    ++n;
-                }
-                mem_write32(ctx, cur_cl + 0x20u, n);
-            } else
-            mem_write32(ctx, cur_cl + 0x20u, saved_20);
-            mem_write32(ctx, cur_cl + 0x24u, saved_24);
-            mem_write32(ctx, cur_cl + 0x28u, saved_28);
-            mem_write32(ctx, cur_cl + 0x30u, saved_30);
-            mem_write32(ctx, cur_cl + 0x34u, saved_34);
-            mem_write8(ctx, g_nngx + 0x18u, saved_18);
-            mem_write8(ctx, g_nngx + 0x11u, 0u);
-            mem_write8(ctx, g_nngx + 0x12u, 0u);
-
-            int ok = oot_call_arm(ctx, 0x00311954u);     /* nngxStartCmdlist */
-            if (ok) ok = oot_call_arm(ctx, 0x004884ACu); /* nngxWaitCmdlistDone */
-
-            ctx->r[12] = 53u; /* subframe_end */
-            SVC(0x003FD27Cu, 0xF0u);
-            if (!ok) return;
-
-            /* Publish rendered displaybuffers to GSP FramebufferInfo */
-            const uint32_t swap0 = (!is_last && g_nngx_swap) ? mem_read32(ctx, g_nngx_swap + 0x14Cu) : 0u;
-            const uint32_t swap1 = (!is_last && g_nngx_swap) ? mem_read32(ctx, g_nngx_swap + 0x150u) : 0u;
-            ctx->r[0] = mask;
-            if (!oot_call_arm(ctx, 0x00415908u)) return; /* nngxSwapbuffers(0x402) */
-            if (!is_last && g_nngx_swap) {
-                mem_write32(ctx, g_nngx_swap + 0x14Cu, swap0);
-                mem_write32(ctx, g_nngx_swap + 0x150u, swap1);
-            }
-
-            /* The image is queued for its refresh, and the next one drawn when its time comes (the thread sleeps until then), as
-             * Super Mario 3D Land's. Drawn all five at once at the start of the step and queued, their work piled up
-             * on the GPU and the window, asked for a picture or handed one, waited behind it 13 to 40 ms with the
-             * renderer kept: the game's next requests waited too (30 to 50 steps a 100 s over 1.25 times their time). */
-            ctx->r[0] = 2u; /* into the host's queue, shown from there at the display's own pace */
-            ctx->r[12] = 54u;
-            SVC(0x003FD27Cu, 0xF0u);
-
-            if (!is_last) {
-                ctx->r[12] = 63u; /* the time left before the next image, or straight to the last one when late */
-                SVC(0x003FD27Cu, 0xF0u);
-                const uint32_t sleep_lo = ctx->r[0], sleep_hi = ctx->r[1];
-                if (ctx->r[2] && sub + 1u < sub_count - 1u) {
-                    sub = sub_count - 2u;
-                } else if (sleep_lo || sleep_hi) {
-                    ctx->r[0] = sleep_lo;
-                    ctx->r[1] = sleep_hi;
-                    SVC(0x003FD27Cu, 0x0Au); /* svcSleepThread: the other threads run meanwhile */
-                }
-            }
-        }
-        if (bot_to) { /* the list as the game left it */
-            for (uint32_t i = 0; i < saved_20 * OOT_REQ_WORDS; ++i) mem_write32(ctx, req_arr + i * 4u, reqs[i]);
-        }
-    } else {
-        /* Empty command list: run once & swap cleanly */
-        if (!oot_call_arm(ctx, 0x00311954u)) return;
-        if (!oot_call_arm(ctx, 0x004884ACu)) return;
-        ctx->r[0] = mask;
-        if (!oot_call_arm(ctx, 0x00415908u)) return;
-    }
+    /* 3. The image run and shown; the next one: the scene drawn again */
+    const int more = oot_image(ctx, cur_cl, cur_cl_id, g_nngx_swap, mask);
+    if (more < 0) return;
+    if (more) RETURN_TO(OOT_DRAW);
 
     /* 4. Exact original 3D slider state update (0x003FD298..0x003FD2CC) */
     {
@@ -360,7 +298,131 @@ RECOMP_OVERRIDE(0x003FD27C) {
     RETURN_TO(saved_lr);
 }
 
+/* f_00300588(app, target): a picture begins; RenderFrame's first is where an image begins */
+RECOMP_OVERRIDE(0x00300588) {
+    if (ctx->r[14] == OOT_DRAW_LR && ctx->r[1] == 0x400u) {
+        const uint32_t r0 = ctx->r[0], r1 = ctx->r[1];
+        oot_begin(ctx);
+        ctx->r[0] = r0, ctx->r[1] = r1;
+    } else if (g_oot_draw && !g_oot_last && ctx->r[14] == OOT_BOTTOM_LR && !ctrn_bottom_every()) {
+        RETURN_TO(OOT_AFTER_BOTTOM); /* the bottom screen at the step's last image only */
+    }
+    CALL(RECOMP_ORIGINAL(0x00300588));
+}
+
+/* ---- what moves, put on its way where the game reads it ----
+ * The cameras first: all the draw computes from them (the views by the models, the lights' directions, the pictures
+ * facing the eye) is then of one camera. The rest is placed before the camera is mixed in: worlds, bones, lights,
+ * materials. */
+enum { OOT_SENTINEL = 0x003FD280u };
+
+/* native 68 (matrices: register, vec4s, where, name) or 82 (values: where, words, kind, name), ended by 69 */
+static void oot_place(Context *ctx, uint32_t native, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t name) {
+    const uint32_t a0 = ctx->r[0], a1 = ctx->r[1], a2 = ctx->r[2], a3 = ctx->r[3], a12 = ctx->r[12], lr = ctx->r[14];
+    ctx->r[0] = r0, ctx->r[1] = r1, ctx->r[2] = r2, ctx->r[3] = name, ctx->r[12] = native;
+    ctx->host->svc(ctx, 0xF0u);
+    ctx->r[0] = a0, ctx->r[1] = a1, ctx->r[2] = a2, ctx->r[3] = a3, ctx->r[12] = a12, ctx->r[14] = lr;
+}
+
+/* the game's function with `n` things placed around it, then as it was */
+#define OOT_END(address, n) do { \
+    const int done = oot_call_arm(ctx, (address)); \
+    for (uint32_t k = (n); k; --k) oot_place(ctx, 69u, 0u, 0u, 0u, 0u); \
+    if (!done) return; \
+    RETURN_TO(back); \
+} while (0)
+#define OOT_BEGIN(address) \
+    const uint32_t back = ctx->r[14]; \
+    if (!g_oot_draw || back == OOT_SENTINEL) { CALL(RECOMP_ORIGINAL(address)); return; }
+
+/* f_002FC300, f_002FC258(app, camera): the projection, the view, what is made of it (+0x70) and the right eye's offset */
+static void oot_camera(Context *ctx, uint32_t camera, uint32_t name) {
+    oot_place(ctx, 68u, 0u, 4u, camera, name);
+    oot_place(ctx, 68u, 0x40u, 3u, camera + 0x40u, name);
+    oot_place(ctx, 68u, 0x4Cu, 3u, camera + 0x70u, name);
+    oot_place(ctx, 68u, 4u, 3u, camera + 0xA0u, name);
+}
+RECOMP_OVERRIDE(0x002FC300) {
+    OOT_BEGIN(0x002FC300);
+    oot_camera(ctx, ctx->r[1], back);
+    OOT_END(0x002FC300u, 4u);
+}
+RECOMP_OVERRIDE(0x002FC258) {
+    OOT_BEGIN(0x002FC258);
+    oot_camera(ctx, ctx->r[1], back);
+    OOT_END(0x002FC258u, 4u);
+}
+
+/* f_002DD5D4, f_002DD628(pose, where, bones, their numbers): a piece of model's bones, in the world, copied into the
+ * model before f_00452934 turns them by the view and f_00466F78 writes them in its piece of list */
+static uint32_t g_oot_bones = 0u;
+static void oot_bones(Context *ctx, uint32_t entry) {
+    const uint32_t back = ctx->r[14], where = ctx->r[1], many = ctx->r[2], numbers = ctx->r[3];
+    if (!oot_call_arm(ctx, entry)) return;
+    oot_place(ctx, 68u, numbers & 0xFFFFu, many * 3u, where, 0u), g_oot_bones = 1u;
+    RETURN_TO(back);
+}
+RECOMP_OVERRIDE(0x002DD5D4) {
+    if (g_oot_draw && ctx->r[14] == 0x00452A9Cu) oot_bones(ctx, 0x002DD5D4u);
+    else CALL(RECOMP_ORIGINAL(0x002DD5D4));
+}
+RECOMP_OVERRIDE(0x002DD628) {
+    if (g_oot_draw && ctx->r[14] == 0x00452A54u) oot_bones(ctx, 0x002DD628u);
+    else CALL(RECOMP_ORIGINAL(0x002DD628));
+}
+RECOMP_OVERRIDE(0x00466F78) {
+    const uint32_t back = ctx->r[14];
+    if (!g_oot_bones || back == OOT_SENTINEL) {
+        CALL(RECOMP_ORIGINAL(0x00466F78));
+        return;
+    }
+    const int done = oot_call_arm(ctx, 0x00466F78u);
+    oot_place(ctx, 69u, 0u, 0u, 0u, 0u), g_oot_bones = 0u;
+    if (!done) return;
+    RETURN_TO(back);
+}
+
+/* f_003130A4(lights, ...): three, 0x60 bytes each: two colours at +0x88, the direction at +0xC8 */
+RECOMP_OVERRIDE(0x003130A4) {
+    OOT_BEGIN(0x003130A4);
+    for (uint32_t i = 0; i < 3u; ++i) oot_place(ctx, 82u, ctx->r[0] + i * 0x60u + 0x88u, 19u, 2u, 0u);
+    OOT_END(0x003130A4u, 3u);
+}
+
+/* a model's animated materials (f_00452B40), written in its pieces of list: the values, copies on the stack, are named
+ * by the piece. f_00467088(model's piece, 8 floats: its colours, the list's piece) */
+RECOMP_OVERRIDE(0x00467088) {
+    OOT_BEGIN(0x00467088);
+    oot_place(ctx, 82u, ctx->r[1], 8u, 0x102u, mem_read32(ctx, ctx->r[0]) ^ ctx->r[2] << 3);
+    OOT_END(0x00467088u, 1u);
+}
+/* f_002DD4C0(model's piece, which, a texture's matrix, the list's piece) */
+RECOMP_OVERRIDE(0x002DD4C0) {
+    OOT_BEGIN(0x002DD4C0);
+    oot_place(ctx, 82u, ctx->r[2], 12u, 0x100u, (mem_read32(ctx, ctx->r[0]) ^ ctx->r[3] << 3) + ctx->r[1]);
+    OOT_END(0x002DD4C0u, 1u);
+}
+/* f_00466F48(model's piece, a combiner's colour, the list's piece) */
+RECOMP_OVERRIDE(0x00466F48) {
+    OOT_BEGIN(0x00466F48);
+    oot_place(ctx, 82u, ctx->r[1], 4u, 0x102u, mem_read32(ctx, ctx->r[0]) ^ ctx->r[2] << 3);
+    OOT_END(0x00466F48u, 1u);
+}
+
+/* f_003FBBA8(drawer): a shape of the game's own (the effects, the 2D): its place +0xC, its colours +0xF0 and +0x17C,
+ * its textures' matrices +0x110 */
+RECOMP_OVERRIDE(0x003FBBA8) {
+    OOT_BEGIN(0x003FBBA8);
+    const uint32_t shape = mem_read32(ctx, ctx->r[0] + 0x354u);
+    oot_place(ctx, 68u, 0u, 3u, shape + 0xCu, 0u);
+    oot_place(ctx, 82u, shape + 0xF0u, 8u, 2u, 0u);
+    oot_place(ctx, 82u, shape + 0x110u, 24u, 0u, 0u);
+    oot_place(ctx, 82u, shape + 0x17Cu, 24u, 2u, 0u);
+    OOT_END(0x003FBBA8u, 4u);
+}
+
 /* Legacy hooks kept as direct pass-throughs so incremental module rebuild needs 0 re-translation */
 RECOMP_OVERRIDE(0x00418B88) { CALL(RECOMP_ORIGINAL(0x00418B88)); }
 RECOMP_OVERRIDE(0x00415908) { CALL(RECOMP_ORIGINAL(0x00415908)); }
 RECOMP_OVERRIDE(0x00307C94) { CALL(RECOMP_ORIGINAL(0x00307C94)); }
+

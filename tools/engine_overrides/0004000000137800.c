@@ -1,37 +1,70 @@
 #include "overrides.h"
-#include <stdio.h>
-#include <stdlib.h>
 
 /*
- * Puzzle & Dragons Z + Super Mario Bros. Edition (EUR, 0004000000137800) - engine mode: the step's command list replayed,
- * the added images drawn before the game's own run, which stays untouched (Pokemon Rumble World's scheme, 0004000000185A00.c:
- * the same engine, nngx of the 2012 SDK, two command lists in turn).
+ * Puzzle & Dragons Z + Super Mario Bros. Edition (EUR, 0004000000137800) - engine mode: the game draws each image itself
+ * (30 steps a second, nngx of the 2012 SDK; Pokemon Rumble World's engine, 0004000000185A00.c).
  *
- * nngx's state is 0x002B6F18 (+0x11 running, +0x12, +0x18, +0x9C the bound list, +0xA0 the list run, the list's +0x18 its
- * requests, +0x20 their count, +0x24 issued, +0x28 done, +0x2C 0x300), the list's processor 0x001A9D60 (it issues the
- * requests, at most a few ahead of the GPU's interrupts), nngxRunCmdlist 0x00125F4C (called with a tail branch from
- * 0x001ADD18 and so not overridden: its start of the processor, return 0x00125FA0, is), nngxWaitCmdlistDone 0x001B1550.
- * One step (30 a second) starts its list of 12 requests (a fill, commands, the top screen's picture twice for the two
- * eyes, a fill, commands, the bottom screen's picture) with nngxRunCmdlist, goes on with the game's logic, then the
- * render end f_00122768 appends the list's end (nngxSplitDrawCmdlist, 0x001AADE0, called at 0x0012278C), waits for the list (the wait's return
- * is 0x00122794) and stops it.
+ * The scene's draw f_00109940 is called once for the step's own image, at its place, then once more for each image added
+ * between the step before and this one. Those write their commands after the step's in the same buffer; their requests are
+ * kept and taken off the list, so the game sees its own list only. At the list's start by the frame end (the processor
+ * f_001A9D60 from nngxRunCmdlist 0x00125F4C, return 0x00125FA0) the added images are run first, in order, request by
+ * request (native 80: none of their interrupts given to the game) and shown through the host's queue (54, r0 7), then the
+ * game's own run goes on as without the engine mode; its picture is shown once waited for (f_00122768).
+ * What moves is followed by where the game reads it: matrices (21, 22, 27), vectors and colours (82), 2D panes (64, 82).
  *
- * Here, at that start the added images are drawn first, each from the list's requests handed to the host one by one
- * (native 80: run at once, none of their interrupts given to the game, as the console never drew them), its moving
- * matrices placed at its time by the host; each picture its transfer made is shown through the host's queue (native 54,
- * r0 7). Then the game's own run, as with the engine mode off: the game sees the same requests, interrupts and times.
- * Its picture is shown when the game has waited for it (0x00122794).
- * Before (the list run K times through nested calls of the processor and of the wait): the first image's interrupts never
- * came, the wait never ended.
+ * The draw also moves the step on (animations, particles, 2D layers) and records the scene's models in a list of its own,
+ * called by reference: the first are skipped when an image is drawn again, the second goes to the other step's list, free
+ * then, its content kept for the run.
  *
- * The requests (28 bytes: kind, then its words) made into the GPU queue's own (id, its 7 words): 1 commands (address, size)
- * -> 0x01; 2 a fill -> 0x02; 3 a transfer (in, out, in dims, out dims, nngx's flags) -> 0x03 with the GX flags the processor
- * makes of them (f_001A9E7C). Another kind: no added image that step.
- * shortcut: In an added image every request but the bottom screen's transfer runs (the last bottom picture made is shown,
- * native 75; the right eye's transfer the host leaves out with the 3D slider down).
+ * nngx's state is 0x002B6F18 (+0x11 running, +0x12, +0x18, +0x9C the bound list, +0xA0 the list run; a list: +4 its
+ * buffer, +8 its size, +0xC written so far, +0x14 the last split, +0x18 its requests, +0x20 their count, +0x24 issued,
+ * +0x28 done, +0x2C 0x300). A request (28 bytes: kind, then its words) becomes the GPU queue's own: 1 commands -> 0x01,
+ * 2 a fill -> 0x02, 3 a transfer -> 0x03 with the flags the processor makes (f_001A9E7C). Another kind: no added image.
+ * shortcut: the bottom screen shows the step's own picture alone (native 75), 30 a second, as the console.
  */
 
-enum { RW_G_NNGX = 0x002B6F18u, RW_WAIT_LR = 0x00122794u, RW_REQS = 64, RW_REQ_WORDS = 7 };
+enum {
+    RW_G_NNGX = 0x002B6F18u, RW_GFX = 0x0027436Cu, RW_CURSOR = 0x002763CCu, RW_DRAW = 0x00109940u, RW_DRAW_LR = 0x00107348u,
+    RW_KICK_LR = 0x00125FA0u, RW_RENDERED = 0x00122768u, RW_SENTINEL = 0x00125FA8u, RW_FORGET = 0x0010D0D4u, RW_REQS = 64, RW_REQ_WORDS = 7,
+    RW_HEADER = 0x40
+};
+
+static uint32_t g_rw_shown = 1u; /* the step's own picture shown (at the wait for its run) */
+static uint32_t g_rw_inner = 0u; /* the override's own call of the draw: the game's code runs as it is */
+static uint32_t g_rw_draw = 0u;  /* the draw is under way: the values sent are the host's to place */
+static int g_rw_again = 0;       /* an image of the step drawn after its own */
+static uint32_t g_rw_sent = 0u;  /* what the step's own image sent to be placed: none, no image is added */
+static uint32_t g_rw_gen = 0u;   /* the draw's number: the ranks below start again at each */
+
+static inline int rw_call_arm(Context *ctx, uint32_t entry) {
+    uint32_t gone = 0; /* a slice ended in this call: the frames below it are the run loop's */
+    ctx->r[14] = RW_SENTINEL;
+    ctx->thumb = entry & 1u;
+    ctx->r[15] = entry & (ctx->thumb ? ~1u : ~3u);
+    for (;;) {
+        ctx->exit = 0;
+        recomp_call(ctx);
+        if (ctx->exit == EXIT_BUDGET) {
+            ctx->exit = 0;
+            ctx->host->svc(ctx, 0xFFu);
+            if (ctx->exit) return 0;
+            gone = 1;
+            continue;
+        }
+        if (ctx->r[15] == RW_SENTINEL && !ctx->thumb) {
+            ctx->exit = 0;
+            if (gone) ctx->host->svc(ctx, 0xFEu);
+            return 1;
+        }
+        if (ctx->exit == EXIT_UNWIND && ctx->host->lookup(ctx, ctx->r[15] | ctx->thumb)) {
+            gone = 1;
+            ctx->host->svc(ctx, 0xFEu);
+            continue;
+        }
+        if (ctx->exit) return 0;
+        if (gone) ctx->host->svc(ctx, 0xFEu);
+    }
+}
 
 /* the GX flags of a transfer request, as the processor (f_001A9E7C) makes them from nngx's word r[5] and the two dimensions */
 static uint32_t pdz_flags(const uint32_t *r) {
@@ -46,8 +79,6 @@ static uint32_t pdz_flags(const uint32_t *r) {
     f = (f & ~0x20u) | ((w >> 6) & 0x20u);
     return f;
 }
-
-static uint32_t g_rw_shown = 1u; /* the step's own picture shown (at the wait for its run) */
 
 /* a request of the list as the GPU queue's own (id, its 7 words); 0: not one of the known ones */
 static int rw_job(const uint32_t *r, uint32_t *j) {
@@ -69,99 +100,305 @@ static int rw_job(const uint32_t *r, uint32_t *j) {
     return 0;
 }
 
-/* nngxRunCmdlist(): at the step's own start of its list, the added images, then the game's own run */
-RECOMP_OVERRIDE(0x001A9D60) {
-    const uint32_t saved_lr = ctx->r[14];
-    if (saved_lr != 0x00125FA0u) {
-        CALL(RECOMP_ORIGINAL(0x001A9D60));
-        return;
-    }
-    ctx->r[12] = 50u; /* engine mode on? (marks it used by the game) */
-    SVC(0x001A9D60u, 0xF0u);
-    const uint32_t enabled = ctx->r[12] ? ctx->r[0] : 0u;
+/* the images before the last, drawn into the list's command buffer past the step's own commands, their requests
+ * kept here until the step's list starts */
+enum { RW_IMAGES = 8 };
+static uint32_t g_rw_kept[RW_IMAGES][RW_REQS * RW_REQ_WORDS], g_rw_kept_n[RW_IMAGES];
+static uint32_t g_rw_pending = 0u, g_rw_count = 1u;
 
-    const uint32_t list = mem_read32(ctx, RW_G_NNGX + 0x9Cu);
-    const uint32_t n = list ? mem_read32(ctx, list + 0x20u) : 0u, arr = list ? mem_read32(ctx, list + 0x18u) : 0u;
-    if (!enabled || !list || !arr || n > RW_REQS || !mem_read8(ctx, RW_G_NNGX + 0x11u) ||
-        mem_read32(ctx, list + 0x2Cu) != 0x300u || (int32_t)mem_read32(ctx, list + 0x24u) >= (int32_t)n ||
-        (int32_t)mem_read32(ctx, list + 0x28u) >= (int32_t)n || !g_rw_shown) {
-        ctx->r[14] = saved_lr;
-        CALL(RECOMP_ORIGINAL(0x001A9D60));
-        return;
-    }
-
-    /* the jobs of an added image: the whole list but the bottom screen's transfer */
-    static uint32_t jobs[RW_REQS][8];
-    uint32_t nj = 0u, tops = 0u, ok = 1u;
-    for (uint32_t i = 0; i < n && ok; ++i) {
-        uint32_t r[RW_REQ_WORDS];
-        for (uint32_t w = 0; w < RW_REQ_WORDS; ++w) r[w] = mem_read32(ctx, arr + (i * RW_REQ_WORDS + w) * 4u);
+/* the jobs of an image before the last: its requests, every one but the bottom screen's transfer; 0: not the kind laid
+ * out, or no top screen's picture (a loading) */
+static uint32_t g_rw_jobs[RW_REQS][8];
+static uint32_t rw_jobs(const uint32_t *reqs, uint32_t n) {
+    uint32_t nj = 0u, tops = 0u;
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t *r = reqs + i * RW_REQ_WORDS;
         const int top = (r[0] & 0xFFu) == 3u && (r[4] >> 16) == 0x0190u;
         if ((r[0] & 0xFFu) == 3u && !top) continue; /* the bottom screen's */
-        if (!rw_job(r, jobs[nj])) ok = 0u;
+        if (!rw_job(r, g_rw_jobs[nj])) return 0u;
         ++nj;
         tops += top;
     }
-    if (!tops) { /* no picture of the top screen in this list: not a step's */
-        ctx->r[14] = saved_lr;
-        CALL(RECOMP_ORIGINAL(0x001A9D60));
-        return;
-    }
-    const uint32_t r0 = ctx->r[0], r1 = ctx->r[1], r2 = ctx->r[2], r3 = ctx->r[3];
-
-    ctx->r[12] = 75u; /* the bottom screen: the last picture made */
-    SVC(0x001A9D60u, 0xF0u);
-    ctx->r[0] = 3u; /* a replayed list, one image per refresh of the display */
-    ctx->r[12] = 51u;
-    SVC(0x001A9D60u, 0xF0u);
-    const uint32_t count = ok && tops ? (ctx->r[0] ? ctx->r[0] : 1u) : 1u;
-
-    const uint32_t scratch = (ctx->r[13] - 0x80u) & ~7u; /* below the stack's top: the words handed to native 80 */
-    for (uint32_t sub = 0; sub + 1u < count; ++sub) {
-        ctx->r[0] = sub;
-        ctx->r[1] = count;
-        ctx->r[12] = 52u;
-        SVC(0x001A9D60u, 0xF0u);
-        for (uint32_t k = 0; k < nj; ++k) {
-            for (uint32_t w = 0; w < 8u; ++w) mem_write32(ctx, scratch + w * 4u, jobs[k][w]);
-            ctx->r[0] = scratch;
-            ctx->r[12] = 80u;
-            SVC(0x001A9D60u, 0xF0u);
-        }
-        ctx->r[12] = 53u; /* subframe_end */
-        SVC(0x001A9D60u, 0xF0u);
-        ctx->r[0] = 7u; /* the picture this image's transfer made, into the host's queue */
-        ctx->r[12] = 54u;
-        SVC(0x001A9D60u, 0xF0u);
-        ctx->r[12] = 63u; /* straight to the last image when late */
-        SVC(0x001A9D60u, 0xF0u);
-        if (ctx->r[2] && sub + 2u < count) sub = count - 2u;
-    }
-    ctx->r[0] = count - 1u; /* the step's own image: the game's run */
-    ctx->r[1] = count;
-    ctx->r[12] = 52u;
-    SVC(0x001A9D60u, 0xF0u);
-    g_rw_shown = 0u;
-
-    ctx->r[0] = r0, ctx->r[1] = r1, ctx->r[2] = r2, ctx->r[3] = r3;
-    ctx->r[14] = saved_lr;
-    CALL(RECOMP_ORIGINAL(0x001A9D60));
+    return tops ? nj : 0u;
 }
 
-/* nngxWaitCmdlistDone(): the game waits for the step's list at the next step (return 0x00122794): its picture is made,
- * shown now */
-RECOMP_OVERRIDE(0x001B1550) {
-    const uint32_t saved_lr = ctx->r[14];
-    CALL(RECOMP_ORIGINAL(0x001B1550));
-    if (saved_lr == RW_WAIT_LR && !g_rw_shown) {
-        g_rw_shown = 1u;
-        const uint32_t r0 = ctx->r[0], r1 = ctx->r[1], r2 = ctx->r[2], r3 = ctx->r[3], r12 = ctx->r[12];
-        ctx->r[12] = 53u; /* subframe_end */
-        SVC(0x001B1550u, 0xF0u);
-        ctx->r[0] = 7u;
-        ctx->r[12] = 54u;
-        SVC(0x001B1550u, 0xF0u);
-        ctx->r[0] = r0, ctx->r[1] = r1, ctx->r[2] = r2, ctx->r[3] = r3, ctx->r[12] = r12;
+/* The scene's models are recorded apart from the step's list, which calls them where they lie: one list of 1 MiB a step,
+ * of two ([gfx+0x28]+0x44, f_00125FAC empties it at each draw; a draw takes up to 0x38000 bytes). The images drawn again
+ * are recorded into the other one, done with since the step before was waited for; what each wrote there is kept here and
+ * put back as it starts. */
+enum { RW_REC_WORDS = 0x100000 / 4 };
+static uint32_t g_rw_rec[RW_IMAGES][RW_REC_WORDS], g_rw_rec_n[RW_IMAGES], g_rw_rec_at;
+static void rw_rec_keep(Context *ctx, uint32_t k, uint32_t list) {
+    const uint32_t used = mem_read32(ctx, list + 0xCu);
+    g_rw_rec_at = mem_read32(ctx, list + 4u);
+    g_rw_rec_n[k] = used / 4u < RW_REC_WORDS ? used / 4u : RW_REC_WORDS;
+    for (uint32_t w = 0; w < g_rw_rec_n[k]; ++w) g_rw_rec[k][w] = mem_read32(ctx, g_rw_rec_at + w * 4u);
+}
+static void rw_rec_back(Context *ctx, uint32_t k) {
+    for (uint32_t w = 0; w < g_rw_rec_n[k]; ++w) mem_write32(ctx, g_rw_rec_at + w * 4u, g_rw_rec[k][w]);
+}
+/* the list of a name (nngx's table at +0x1C, 32 chains, next +0x40) */
+static uint32_t rw_list(Context *ctx, uint32_t name) {
+    uint32_t l = mem_read32(ctx, RW_G_NNGX + 0x1Cu + (name & 0x1Fu) * 4u);
+    while (l && mem_read32(ctx, l) != name) l = mem_read32(ctx, l + 0x40u);
+    return l;
+}
+
+/* What a draw writes into the list, given to the host while the draw is under way: r0 the list's place, r1 the value,
+ * r2 its index command. Followed by the address it is read at; a copy on the stack has none: named by the call that
+ * sends it and its rank among that call's in this draw. A texture's (f_001E4D78), by the model too: by rank alone, a model
+ * appearing or leaving gave the others its place for a step, the map's tiles torn. */
+enum { RW_CALLS = 1024 };
+static uint32_t g_rw_call_lr[RW_CALLS], g_rw_call_gen[RW_CALLS], g_rw_call_n[RW_CALLS];
+static uint32_t rw_stack_name(Context *ctx) { /* 0: not on the stack */
+    uint32_t lr = ctx->r[14];
+    if (ctx->r[1] - (ctx->r[13] - 0x20000u) >= 0x40000u) return 0u;
+    if (lr == 0x001E5334u) lr ^= mem_read32(ctx, ctx->r[13] + 0x130u) * 0xC2B2AE3Du; /* its r2, the model, pushed */
+    uint32_t h = lr * 2654435761u >> 22;
+    for (uint32_t probe = 0; probe < 32u; ++probe, h = (h + 1u) & (RW_CALLS - 1u)) {
+        if (g_rw_call_gen[h] != g_rw_gen) g_rw_call_gen[h] = g_rw_gen, g_rw_call_lr[h] = lr, g_rw_call_n[h] = 0u;
+        else if (g_rw_call_lr[h] != lr) continue;
+        return ((lr * 0x9E3779B1u) ^ (++g_rw_call_n[h] * 0x85EBCA77u)) | 1u;
     }
+    return 0u;
+}
+/* a matrix: 1 when the host wrote it */
+static int rw_matrix(Context *ctx, uint32_t native, uint32_t keyed) {
+    if (!g_rw_draw) return 0;
+    ++g_rw_sent;
+    const uint32_t key = rw_stack_name(ctx);
+    if (key && !keyed) return 0;
+    ctx->r[3] = key;
+    ctx->r[12] = key ? keyed : native;
+    ctx->host->svc(ctx, 0xF0u);
+    return ctx->r[12] != 0;
+}
+RECOMP_OVERRIDE(0x00195C28) { /* a 3x4 matrix */
+    if (rw_matrix(ctx, 21u, 77u)) RETURN_TO(ctx->r[14]);
+    CALL(RECOMP_ORIGINAL(0x00195C28));
+}
+RECOMP_OVERRIDE(0x00195CAC) { /* a 4x4 one */
+    if (rw_matrix(ctx, 22u, 0u)) RETURN_TO(ctx->r[14]);
+    CALL(RECOMP_ORIGINAL(0x00195CAC));
+}
+RECOMP_OVERRIDE(0x00195BF0) { /* a bone of a palette */
+    if (rw_matrix(ctx, 27u, 0u)) RETURN_TO(ctx->r[14]);
+    CALL(RECOMP_ORIGINAL(0x00195BF0));
+}
+
+/* The steps taken inside the draw, once a step, at the step's own image; an image drawn again leaves all where it is:
+ * the scene's animations (f_001221D0, from f_0010B56C), its particles (f_001D4594, from the same: their clock and
+ * double buffers), the 2D layers' animations (f_001AFC1C, r0 the layer: their frames, then their panes' places). */
+RECOMP_OVERRIDE(0x001221D0) {
+    if (g_rw_again && ctx->r[14] == 0x0010B5A4u) RETURN_TO(0x0010B5A4u);
+    CALL(RECOMP_ORIGINAL(0x001221D0));
+}
+RECOMP_OVERRIDE(0x001D4594) {
+    if (g_rw_again && ctx->r[14] == 0x0010B5ECu) RETURN_TO(0x0010B5ECu);
+    CALL(RECOMP_ORIGINAL(0x001D4594));
+}
+RECOMP_OVERRIDE(0x001AFC1C) {
+    if (g_rw_again) RETURN_TO(ctx->r[14]);
+    CALL(RECOMP_ORIGINAL(0x001AFC1C));
+}
+
+static void rw_host(Context *ctx, uint32_t native, uint32_t r0, uint32_t r1) {
+    ctx->r[0] = r0, ctx->r[1] = r1, ctx->r[12] = native;
+    ctx->host->svc(ctx, 0xF0u);
+}
+static uint32_t g_rw_engine = 0u;
+
+/* one draw of the scene: f_00109940; again: one more of the same step, which moves nothing on */
+static int rw_draw(Context *ctx, int again) {
+    ++g_rw_gen;
+    g_rw_inner = 1u, g_rw_draw = 1u, g_rw_again = again;
+    const int ok = rw_call_arm(ctx, RW_DRAW);
+    g_rw_draw = 0u, g_rw_inner = 0u, g_rw_again = 0;
+    return ok;
+}
+
+/* the scene's draw (the main loop calls it at 0x00107344) */
+RECOMP_OVERRIDE(0x00109940) {
+    const uint32_t saved_lr = ctx->r[14];
+    if (g_rw_inner || saved_lr != RW_DRAW_LR) {
+        CALL(RECOMP_ORIGINAL(0x00109940));
+        return;
+    }
+    rw_host(ctx, 50u, 0u, 0u); /* engine mode on? (marks it used by the game) */
+    g_rw_engine = ctx->r[12] ? ctx->r[0] : 0u;
+    const uint32_t gfx = mem_read32(ctx, RW_GFX), list = mem_read32(ctx, RW_G_NNGX + 0x9Cu);
+    /* the list under way already: each of its requests starts as it is made (the game's first steps) */
+    const int running = list && mem_read32(ctx, RW_G_NNGX + 0xA0u) == list && mem_read8(ctx, RW_G_NNGX + 0x12u);
+    if (!g_rw_engine || !list || !gfx || running) {
+        ctx->r[14] = saved_lr;
+        CALL(RECOMP_ORIGINAL(0x00109940));
+        return;
+    }
+
+    /* the step before's list waited for, emptied, and its picture shown before this step's images begin: what the frame
+     * end does first after this draw (f_00122768; nothing left to do there then) */
+    if (!g_rw_shown) {
+        ctx->r[0] = mem_read32(ctx, gfx + 0x28u);
+        if (!rw_call_arm(ctx, RW_RENDERED)) return;
+        g_rw_shown = 1u;
+        rw_host(ctx, 53u, 0u, 0u); /* subframe_end */
+        rw_host(ctx, 54u, 7u, 0u);
+    }
+    rw_host(ctx, 51u, 2u, 0u); /* the game draws each image */
+    const uint32_t count = ctx->r[0] ? (ctx->r[0] < RW_IMAGES ? ctx->r[0] : RW_IMAGES) : 1u;
+
+    /* the frame's marks for the game's own timings (8 of 0x20 bytes, two a draw, never grown: a fifth draw's fell on the
+     * list's names) */
+    const uint32_t marks = mem_read32(ctx, gfx + 0x28u), marks_from = mem_read32(ctx, marks + 0x28u);
+
+    /* the step's own image first, drawn where the console draws it */
+    rw_host(ctx, 52u, count - 1u, count);
+    g_rw_sent = 0u;
+    if (!rw_draw(ctx, 0)) return;
+
+    /* the images before it, each after it in the command buffer and the requests; all put back as the step's own draw
+     * left them */
+    uint32_t header[RW_HEADER / 4u];
+    for (uint32_t w = 0; w < RW_HEADER / 4u; ++w) header[w] = mem_read32(ctx, list + w * 4u);
+    const uint32_t marks_end = mem_read32(ctx, marks + 0x28u);
+    uint32_t mark[16];
+    for (uint32_t w = 0; w < 16u && marks_from + w * 4u < marks_end; ++w) mark[w] = mem_read32(ctx, marks_from + w * 4u);
+    const uint32_t cursor = mem_read32(ctx, RW_CURSOR), base = header[1], room = header[2], own_n = header[8];
+    uint32_t at = (header[3] + 0xFFu) & ~0xFFu; /* where the next image writes its commands */
+    g_rw_pending = 0u, g_rw_count = count;
+    const uint32_t recs = mem_read32(ctx, marks + 0x44u), rec0 = mem_read32(ctx, recs), rec1 = mem_read32(ctx, recs + 4u);
+    const uint32_t other = rw_list(ctx, mem_read32(ctx, marks + 0x14u) ? rec0 : rec1);
+    mem_write32(ctx, recs, rec1), mem_write32(ctx, recs + 4u, rec0);
+    for (uint32_t sub = 0; other && g_rw_sent && sub + 1u < count && at < room - room / 4u && header[3] == header[5]; ++sub) {
+        rw_host(ctx, 52u, sub, count);
+        mem_write32(ctx, list + 0xCu, at), mem_write32(ctx, list + 0x14u, at);
+        mem_write32(ctx, RW_CURSOR, base + at);
+        mem_write32(ctx, marks + 0x28u, marks_from);
+        ctx->r[0] = mem_read32(ctx, gfx + 4u); /* the renderer forgets what it has sent, as the frame end has it do: the */
+        if (!rw_call_arm(ctx, RW_FORGET)) return; /* fog's table, the lights... are sent again (the rims had no light) */
+        if (!rw_draw(ctx, 1)) return;
+        const uint32_t n = mem_read32(ctx, list + 0x20u), arr = mem_read32(ctx, list + 0x18u), end = mem_read32(ctx, list + 0xCu);
+        const uint32_t mine = n > own_n ? n - own_n : 0u;
+        uint32_t *kept = g_rw_kept[g_rw_pending];
+        for (uint32_t i = 0; i < mine && mine <= RW_REQS; ++i)
+            for (uint32_t w = 0; w < RW_REQ_WORDS; ++w)
+                kept[i * RW_REQ_WORDS + w] = mem_read32(ctx, arr + ((own_n + i) * RW_REQ_WORDS + w) * 4u);
+        mem_write32(ctx, list + 0x20u, own_n);
+        if (!mine || mine > RW_REQS || mem_read32(ctx, list + 0x2Cu) != 0x300u || end >= room || !rw_jobs(kept, mine))
+            break; /* not a list laid out as this game's: the images before the last left out */
+        rw_rec_keep(ctx, g_rw_pending, other);
+        g_rw_kept_n[g_rw_pending++] = mine;
+        at = (end + 0xFFu) & ~0xFFu;
+    }
+    mem_write32(ctx, recs, rec0), mem_write32(ctx, recs + 4u, rec1);
+    for (uint32_t w = 0; w < RW_HEADER / 4u; ++w) mem_write32(ctx, list + w * 4u, header[w]);
+    mem_write32(ctx, RW_CURSOR, cursor);
+    mem_write32(ctx, marks + 0x28u, marks_end);
+    for (uint32_t w = 0; w < 16u && marks_from + w * 4u < marks_end; ++w) mem_write32(ctx, marks_from + w * 4u, mark[w]);
+    rw_host(ctx, 52u, count - 1u, count); /* the host told again: the step's own image is the one under way */
     RETURN_TO(saved_lr);
+}
+
+/* Values read in place by what sends them: the host puts them on their way between the two steps in the game's memory
+ * (native 82: r1 words at r0, kind 1 colours, 2 floats), and back after (69); followed by that address. */
+static void rw_place(Context *ctx, uint32_t at, uint32_t words, uint32_t kind) {
+    ctx->r[0] = at, ctx->r[1] = words, ctx->r[2] = kind, ctx->r[12] = 82u;
+    ctx->host->svc(ctx, 0xF0u);
+}
+static int rw_vector(Context *ctx, uint32_t entry, uint32_t words) { /* 1: sent, on its way */
+    const uint32_t r0 = ctx->r[0], r1 = ctx->r[1], r2 = ctx->r[2], back = ctx->r[14];
+    if (!g_rw_draw || back == RW_SENTINEL || r1 - (ctx->r[13] - 0x20000u) < 0x40000u) return 0;
+    rw_place(ctx, r1, words, 2u);
+    ctx->r[0] = r0, ctx->r[1] = r1, ctx->r[2] = r2;
+    if (!rw_call_arm(ctx, entry)) return 1; /* not CALL: it leaves when a slice ends inside, the 69 skipped */
+    const uint32_t result = ctx->r[0];
+    rw_host(ctx, 69u, 0u, 0u);
+    ctx->r[0] = result, ctx->r[14] = back;
+    return 1;
+}
+#define RW_VECTOR(entry, words) do { \
+    const uint32_t back = ctx->r[14]; \
+    if (rw_vector(ctx, entry, words)) { if (ctx->exit) return; RETURN_TO(back); } \
+    CALL(RECOMP_ORIGINAL(entry)); \
+} while (0)
+/* a vec4 sent, two, a vec3, two (each without its index command, and with) */
+RECOMP_OVERRIDE(0x00195B68) { RW_VECTOR(0x00195B68, 4u); }
+RECOMP_OVERRIDE(0x00195B80) { RW_VECTOR(0x00195B80, 4u); }
+RECOMP_OVERRIDE(0x00195B9C) { RW_VECTOR(0x00195B9C, 8u); }
+RECOMP_OVERRIDE(0x00195BC4) { RW_VECTOR(0x00195BC4, 8u); }
+RECOMP_OVERRIDE(0x00195CF8) { RW_VECTOR(0x00195CF8, 3u); }
+RECOMP_OVERRIDE(0x00195D14) { RW_VECTOR(0x00195D14, 3u); }
+RECOMP_OVERRIDE(0x00195D34) { RW_VECTOR(0x00195D34, 6u); }
+RECOMP_OVERRIDE(0x00195D60) { RW_VECTOR(0x00195D60, 6u); }
+
+/* A 2D pane drawn (nw::lyt; r0 = the pane: its size at +0x48, its matrix at +0x80, its opacity at +0xB5), by its kind:
+ * the colours of a picture's corners are at +0x140, its material's seven from the material's +0x10, a text's two at
+ * +0xD8. The texture places (n vec4s) are worked out from the material inside the draw that first needs them: noted
+ * after the step's own image, placed in the others. */
+static void rw_pane(Context *ctx, uint32_t entry, uint32_t colours, uint32_t n_colours, uint32_t material, uint32_t uv) {
+    ++g_rw_sent;
+    const uint32_t back = ctx->r[14], pane = ctx->r[0], r1 = ctx->r[1], r2 = ctx->r[2], r3 = ctx->r[3];
+    uint32_t place[3], placed = 1u, still = 1u;
+    for (uint32_t i = 0; i < 3u; ++i) place[i] = mem_read32(ctx, pane + 0x8Cu + i * 0x10u);
+    ctx->r[1] = 2u, ctx->r[2] = 0x80u, ctx->r[3] = 0xB5u, ctx->r[12] = 64u;
+    ctx->host->svc(ctx, 0xF0u);
+    /* a matrix that turns too far in a step (an attack's glow) the host leaves as it is: its place moves all the same */
+    for (uint32_t i = 0; i < 3u; ++i) still &= place[i] == mem_read32(ctx, pane + 0x8Cu + i * 0x10u);
+    for (uint32_t i = 0; still && i < 3u; ++i) rw_place(ctx, pane + 0x8Cu + i * 0x10u, 1u, 2u), ++placed;
+    rw_place(ctx, pane + 0x48u, 2u, 2u);
+    if (n_colours) rw_place(ctx, pane + colours, n_colours, 1u), ++placed;
+    const uint32_t mat = material ? mem_read32(ctx, pane + material) : 0u;
+    if (mat) rw_place(ctx, mat + 0x10u, 7u, 1u), ++placed;
+    const uint32_t letters = material ? 0u : mem_read32(ctx, pane + 0x100u); /* a text's letters: two colours more */
+    if (letters) rw_place(ctx, letters + 0x10u, 2u, 1u), ++placed;
+    if (uv && g_rw_again) rw_place(ctx, pane + uv + 4u, mem_read32(ctx, pane + uv) * 4u, 2u), ++placed;
+    ctx->r[0] = pane, ctx->r[1] = r1, ctx->r[2] = r2, ctx->r[3] = r3;
+    if (!rw_call_arm(ctx, entry)) return;
+    const uint32_t result = ctx->r[0];
+    if (uv && !g_rw_again) rw_place(ctx, pane + uv + 4u, mem_read32(ctx, pane + uv) * 4u, 2u), ++placed;
+    while (placed--) rw_host(ctx, 69u, 0u, 0u);
+    rw_host(ctx, 65u, 0u, 0u);
+    ctx->r[0] = result;
+    RETURN_TO(back);
+}
+RECOMP_OVERRIDE(0x00206BFC) { /* a picture */
+    if (g_rw_draw && ctx->r[14] != RW_SENTINEL) rw_pane(ctx, 0x00206BFCu, 0x140u, 4u, 0x13Cu, 0xD8u);
+    else CALL(RECOMP_ORIGINAL(0x00206BFC));
+}
+RECOMP_OVERRIDE(0x00206F2C) { /* a text */
+    if (g_rw_draw && ctx->r[14] != RW_SENTINEL) rw_pane(ctx, 0x00206F2Cu, 0xD8u, 2u, 0u, 0u);
+    else CALL(RECOMP_ORIGINAL(0x00206F2C));
+}
+RECOMP_OVERRIDE(0x00205D60) { /* a window */
+    if (g_rw_draw && ctx->r[14] != RW_SENTINEL) rw_pane(ctx, 0x00205D60u, 0u, 0u, 0x164u, 0xD4u);
+    else CALL(RECOMP_ORIGINAL(0x00205D60));
+}
+
+/* the start of the step's list by the frame end (nngxRunCmdlist's of its processor), past the game's wait for the
+ * display's refresh: the images before the step's last run and shown first, then the step's own, its picture shown once
+ * the game has waited for it */
+RECOMP_OVERRIDE(0x001A9D60) {
+    const uint32_t saved_lr = ctx->r[14];
+    if (saved_lr == RW_KICK_LR && g_rw_pending) {
+        const uint32_t r0 = ctx->r[0], r1 = ctx->r[1], r2 = ctx->r[2], r3 = ctx->r[3];
+        const uint32_t scratch = (ctx->r[13] - 0x80u) & ~7u; /* below the stack's top: the words handed to native 80 */
+        const uint32_t pending = g_rw_pending;
+        g_rw_pending = 0u;
+        for (uint32_t k = 0; k < pending; ++k) {
+            rw_host(ctx, 52u, k, g_rw_count);
+            const uint32_t nj = rw_jobs(g_rw_kept[k], g_rw_kept_n[k]);
+            rw_rec_back(ctx, k);
+            rw_host(ctx, 75u, 0u, 0u); /* the bottom screen: the last picture made */
+            for (uint32_t j = 0; j < nj; ++j) {
+                for (uint32_t w = 0; w < 8u; ++w) mem_write32(ctx, scratch + w * 4u, g_rw_jobs[j][w]);
+                rw_host(ctx, 80u, scratch, 0u);
+            }
+            rw_host(ctx, 53u, 0u, 0u); /* subframe_end */
+            rw_host(ctx, 54u, 7u, 0u); /* the picture this image's transfer made, into the host's queue (it paces them) */
+        }
+        rw_host(ctx, 52u, g_rw_count - 1u, g_rw_count); /* the step's own image again */
+        ctx->r[0] = r0, ctx->r[1] = r1, ctx->r[2] = r2, ctx->r[3] = r3, ctx->r[14] = saved_lr;
+    }
+    if (saved_lr == RW_KICK_LR && g_rw_engine) g_rw_shown = 0u;
+    CALL(RECOMP_ORIGINAL(0x001A9D60));
 }
